@@ -1,0 +1,147 @@
+name: CI
+
+# Full release gate, run on every push and every pull request.
+# Split into parallel jobs so one slow check never weakens another:
+#   test          — full test suite, Linux (gate item 1)
+#   lint          — clippy + fmt, Linux (gate items 2-3)
+#   audit         — cargo audit + cargo deny (gate item 4)
+#   coverage      — cargo llvm-cov report (gate item 5)
+#   build-windows — Windows x86_64 build + clippy + fmt (REQUIRED)
+# Every job must pass for the gate to pass; a red Windows job is a red
+# gate. No caching anywhere: each job installs its toolchain/tools and
+# builds/tests from scratch, so a cache can never mask a failure.
+#
+# The audit and coverage steps install their tools on the runner with
+# `cargo install` when not already present. If an install or a check
+# fails, the step fails loudly — there is no `continue-on-error` and no
+# `|| true` anywhere in this file, so a check is never skipped silently.
+# Coverage has NO pass threshold: the numbers are reported honestly as
+# an artifact and in the job summary. Do not add a fake 100% threshold.
+#
+# The test job's steps are named one per test kind so they are easy to
+# split or retarget. A separate testing agent owns the exact test
+# commands: when new test targets land (property-based, fuzz-style,
+# concurrency/stress), split the single suite step below into one step
+# per kind — do not drop a kind silently.
+#
+# Windows note: the Windows job runs build + clippy + fmt, NOT the full
+# test suite. The integration tests exercise Unix-only paths (systemd
+# `enable`/`disable`, /proc-based process-liveness, Unix signals) that
+# have never been evaluated on Windows; requiring `cargo test` on
+# Windows before that evaluation would hold the whole gate hostage to
+# unexamined failures. The testing/implementation agent owns evaluating
+# the suite on Windows and adding a Windows test step — do not add it
+# silently, and do not drop the Windows build job to get green.
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: tests (release, Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable)
+        run: rustup toolchain install stable --profile minimal
+
+      # Kinds covered by this one command today: unit, integration,
+      # property-based, fuzz-style, concurrency/stress. Split into one
+      # step per kind when the testing agent defines per-kind commands.
+      - name: Run full test suite (all kinds)
+        run: cargo test --release
+
+  lint:
+    name: clippy + fmt (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable + clippy + rustfmt)
+        run: rustup toolchain install stable --profile minimal --component clippy rustfmt
+
+      - name: Clippy (release, all targets, warnings deny)
+        run: cargo clippy --release --all-targets -- -D warnings
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+  build-windows:
+    name: build + clippy + fmt (Windows x86_64, required)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable + clippy + rustfmt) + MSVC target
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy rustfmt
+          rustup target add x86_64-pc-windows-msvc
+
+      - name: Build release binary (Windows x86_64)
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Clippy (release, all targets, warnings deny)
+        run: cargo clippy --release --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+  audit:
+    name: cargo audit + cargo deny
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable)
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Install cargo-audit (if not present)
+        run: command -v cargo-audit >/dev/null || cargo install cargo-audit --locked
+
+      - name: cargo audit (advisories; must pass, never skipped)
+        run: cargo audit
+
+      - name: Install cargo-deny (if not present)
+        run: command -v cargo-deny >/dev/null || cargo install cargo-deny --locked
+
+      - name: cargo deny check (advisories, licenses, bans, sources; must pass, never skipped)
+        run: cargo deny check
+
+  coverage:
+    name: coverage report (cargo llvm-cov)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable + llvm-tools)
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup component add llvm-tools-preview
+
+      - name: Install cargo-llvm-cov (if not present)
+        run: command -v cargo-llvm-cov >/dev/null || cargo install cargo-llvm-cov --locked
+
+      # No threshold is enforced: the numbers are reported, not gated.
+      # This re-runs the test suite under instrumentation; that is
+      # inherent to coverage and is why it is a separate parallel job.
+      - name: Coverage report
+        run: |
+          cargo llvm-cov --release --summary-only | tee coverage-summary.txt
+          cat coverage-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage summary
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-summary
+          path: coverage-summary.txt
+          if-no-files-found: error
