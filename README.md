@@ -1,4 +1,4 @@
-# pc-control-mcp
+# pcms - PC Control MCP Server
 
 Expose one PC's capabilities — shell, filesystem, background processes,
 system stats, screenshots, UI control, and file transfer — to **any MCP
@@ -7,7 +7,7 @@ custom agents — anything that speaks the
 [Model Context Protocol](https://modelcontextprotocol.io)) over streamable
 HTTP.
 
-`pc-control-mcp` is a single-binary Rust server, `pcms`, that exposes one
+`pcms` is a single-binary Rust server that exposes one
 PC's capabilities over MCP: 15 MCP tools, configuration through a single
 TOML file (`~/.config/pcms/conf.toml`), and a `/health` endpoint — with
 no daemon and no shipped installer.
@@ -28,8 +28,7 @@ restarts it — you re-run `pcms start`. Start-on-login is opt-in via
 
 - Single binary: the server is one Rust binary, `pcms`, built with
   `cargo build --release`.
-- Names: the project is `pc-control-mcp`; the binary is `pcms` (not
-  `pc-control-mcp`); the MCP server name and the `/health` `server`
+- Names: the product is `pcms`; the binary is `pcms`; the MCP server name and the `/health` `server`
   field are `pc-control-mcp`; version is `0.8.0`.
 - Launcher: there is no daemon, no `install.sh`, no shipped systemd
   unit, and no Windows autostart. The **only** launcher is the `pcms`
@@ -226,7 +225,7 @@ in the repo — `pcms enable` generates it. The unit it writes is:
 
 ```ini
 [Unit]
-Description=pc-control-mcp server
+Description=pcms server
 After=network-online.target
 Wants=network-online.target
 
@@ -742,7 +741,7 @@ decisions, safety model, and what is verified vs unverified.
 
 ## License
 
-`pc-control-mcp` is released under the MIT licence. The licence text is in
+`pcms` is released under the MIT licence. The licence text is in
 [LICENSE](LICENSE).
 
 MIT — see [LICENSE](LICENSE).
