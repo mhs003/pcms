@@ -37,6 +37,44 @@ cargo run -- serve
   random token, lowered caps, and fresh temp XDG config/state dirs
   holding a generated `conf.toml`.
 
+## Git identity
+
+- Every commit uses the user's global git config (`git config --global
+  user.name` / `user.email`). Never author or commit as "Lotus" /
+  `lotus@local`. Check the identity before committing if unsure.
+
+## Workstation safety — standing rule (outranks speed and completeness)
+
+- Work only in scratch space you created yourself: temp dirs (mktemp-style
+  under /tmp), temp XDG_CONFIG_HOME/XDG_STATE_HOME, and this repo. Never
+  read, write, move, or delete anything in the user's home directory
+  outside those and the repo — no ~/Documents, ~/Downloads, no dotfiles,
+  no other projects, no system paths. Exceptions, already approved:
+  reading the original repo (read-only), a read-only /health GET on port
+  8765, and `git push` to the pcms remote at the end.
+- Destructive tools are tested only on files the test itself created in
+  its own scratch dir. Delete/move/overwrite tests never target real user
+  files, never target anything outside the scratch dir, and never run with
+  a recursive flag against a non-scratch path. A "big tree" is generated
+  inside scratch and only that scratch dir is deleted afterwards.
+- No system changes: no sudo, no package installs, no systemctl changes
+  to real services, no `pcms enable` against the real HOME (enable tests
+  use a temp HOME/XDG only), no display-manager/session interaction, no
+  reboots, no network configuration changes. If a step would need one,
+  stop and record it as unverified instead.
+- Bounded everything: cap test file sizes (kilobytes to small megabytes,
+  never hundreds of MB), cap test process counts and runtimes, cap disk
+  usage; check `df` before any write-heavy test. Clean up every temp dir,
+  probe file, test server, and background process when its check finishes
+  — verify with pgrep/ss that nothing is left.
+- End-of-run workstation check (mandatory before reporting): original repo
+  untouched (`git status` exactly as found), production server on 8765
+  healthy (read-only /health), no stray pcms/test processes or listeners,
+  no unexpected files in the home directory, and this tree clean with its
+  commits. If anything about the machine's state looks different from when
+  you started (other than the intended repo changes), say so explicitly —
+  do not hide it.
+
 ## Safety invariants — never break these
 
 - **Auth on everything except `/health`.** Every route except the exact
@@ -53,6 +91,19 @@ cargo run -- serve
   bytes). Use `Redactor::safe_error` (`ClassName: message`) for tool and
   server errors. Never log or return a raw token, home path, or
   state-dir path.
+- **Token rotation is reload, never restart.** `pcms rotate-token`
+  rewrites only the `token` line in `conf.toml` (atomic, 0600) and the
+  running server reloads it: SIGHUP to the single server PID on Unix
+  (direct `libc::kill(pid, SIGHUP)`, never the process-group
+  `signal_pid`), and on every platform — including Windows, where
+  SIGHUP does not exist — the server's config-file watcher, which
+  polls `conf.toml`'s mtime every 2 s. The server swaps the live
+  token in the redactor; the old token is rejected (401) as soon as
+  the reload lands and background jobs keep running. `rotate-token`
+  verifies both from inside the command (retrying briefly to cover
+  the watcher delay) and exits 1 if verification fails. The new token
+  is printed exactly once by `rotate-token` and nowhere else; after a
+  swap the new token is the one redacted and the old token is not.
   Exception: command text is logged raw by `shell_exec` / `start_process`
   (truncated to 200 chars) — never put a secret in a command string.
 - **Resource caps (`conf.toml` key → default).** Never raise these without a
@@ -102,23 +153,27 @@ cargo run -- serve
 - (Agents) Never run `pcms enable --now` against the production port.
   `enable` installs a start-on-login service; it is an operator action,
   not a test step.
+- `~/.ssh/` — NEVER read, list, or open anything under it, for any
+  reason, not even to "check" it. (Running `git push` over SSH is fine —
+  ssh uses the key itself. If a push fails on auth, report it to the
+  user; do not go digging in `~/.ssh/` to debug it.)
 
 ## Repo layout
 
 - `Cargo.toml` — crate `pcms` 0.8.0, single binary + library.
 - `src/main.rs` — thin binary; all behaviour lives in the library.
 - `src/lib.rs` — module list, `SERVER_NAME` / `VERSION` constants.
-- `src/config.rs` — `conf.toml` (TOML) loading, defaults, XDG config/state-dir resolution, token generation, the `init` template.
+- `src/config.rs` — `conf.toml` (TOML) loading, defaults, XDG config/state-dir resolution, token generation, the `init` template, in-place token replacement (`rotate_token_in_file`).
 - `src/auth.rs` — bearer-token check + Host allowlist (pure decision fn).
-- `src/redact.rs` — error sanitisation (pure).
+- `src/redact.rs` — error sanitisation; also the live token store (`token()` / `set_token()`, swapped on SIGHUP).
 - `src/logging.rs` — `server.log` setup, size-based rotation.
 - `src/screen.rs` — pure screen-space math (scale / size / mapping).
 - `src/keys.rs` — pure keyboard event builders + Windows-only sender.
 - `src/process_registry.rs` — `<state dir>/procs.json` persistence + GC.
 - `src/mcp.rs` — JSON-RPC 2.0 dispatch for `POST /mcp`.
-- `src/server.rs` — axum app, routes, auth middleware, rebind loop.
+- `src/server.rs` — axum app, routes, auth middleware (reads the live token from the redactor), rebind loop, token reload (SIGHUP on Unix, config-file mtime watch on every platform).
 - `src/cli.rs` — `pcms` subcommands (`init`/`start`/`status`/`logs`/`stop`/
-  `serve`/`restart`/`enable`/`disable`).
+  `serve`/`restart`/`rotate-token`/`enable`/`disable`).
 - `src/tools/` — one module per tool family + `mod.rs` (tool list,
   schemas, dispatch).
 - `tests/integration.rs` — black-box tests against the real release
@@ -147,6 +202,25 @@ cargo run -- serve
 3. Add an integration test in `tests/integration.rs` (the CLI
    `start`/`status`/`stop` cycle test is the pattern to copy).
 4. Update README.md and ARCHITECTURE.md in the same change.
+
+## Commit discipline — every commit is a verified green state
+
+- Before ANY commit: `cargo build --release`, `cargo test --release`
+  (full suite), `cargo clippy --release --all-targets -- -D warnings`,
+  `cargo fmt --check` — all green, plus `git status` showing only
+  intended files. Never commit a red state, never commit with failing or
+  skipped tests, never commit "WIP" or "fix later" — if it is not green,
+  keep working in the working tree until it is.
+- Small, atomic, reviewable commits: one logical change per commit (one
+  fix, one tool, one feature), with a clear message saying what and why
+  (conventional style: `area: what changed`). A reviewer must be able to
+  read the history top to bottom and understand the project evolving.
+- Commit early and often — but only green states. Do not hoard a day's
+  work into one giant commit; land each finished piece as soon as it is
+  green.
+- No junk in commits: no scratch files, no probe scripts, no temp
+  configs, no commented-out code, no unrelated drive-by edits. Check
+  `git status` and `git diff --stat` before every commit.
 
 ## Docs
 
