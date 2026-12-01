@@ -5,15 +5,72 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 This file records releases of `pc-control-mcp` from 0.7.0 onward.
 
+## [0.8.0] — 2026-12-02
+
+Breaking change: configuration moves from environment variables and a
+`.env` file to a single TOML file. See the README's Configuration
+section (including "Migrating from 0.7.0").
+
+### Added
+
+- `pcms init`: creates the config dir and writes `conf.toml` with a
+  securely generated random token (32 bytes from the OS CSPRNG, hex)
+  and all other settings at their defaults, commented. File 0600,
+  parent dir 0700. Refuses to overwrite an existing file and never
+  prints the token.
+- `pcms serve` / `start` with a missing `conf.toml` fail with an error
+  naming the exact path and pointing at `pcms init`.
+
+### Changed
+
+- Configuration is now `$XDG_CONFIG_HOME/pcms/conf.toml` (else
+  `~/.config/pcms/conf.toml`). Same setting names and defaults, in TOML
+  form (`token`, `host`, `port`, `allowed_hosts`, `max_shell_timeout`,
+  `max_read_bytes`, `max_write_bytes`, `max_download_bytes`,
+  `screen_max_edge`, `screen_max_pixels`). Unknown keys are rejected.
+- No `.env` anywhere: `.env.example` is deleted, no dotenv loading, no
+  environment variable is read. Legacy variables from the old setup,
+  if present, are ignored with a one-line note — they can no longer
+  leak another server's settings into this binary.
+- Runtime state moves out of the project directory to
+  `$XDG_STATE_HOME/pcms/` (else `~/.local/state/pcms/`): `run.pid`,
+  `run.log`, `procs.json`, `server.log`. Nothing runtime-written lives
+  in the checkout anymore.
+- `pcms enable` writes a systemd user unit with no `EnvironmentFile`
+  and no project-directory reference: `ExecStart=<absolute path>
+  serve`, `WorkingDirectory=<state dir>`, `Restart=on-failure`. The
+  state dir as working directory is what the PID-ownership guard
+  checks, so `pcms status` / `stop` recognise the service-started
+  server.
+- `pcms --version` prints `pcms 0.8.0`; `/health` and `system_info`
+  report version `0.8.0`.
+- Package description rewritten to describe `pcms` standalone.
+
+### Removed
+
+- Environment-variable / `.env` configuration entirely (see above).
+
+### Migration from 0.7.0
+
+- Run `pcms init`, then copy your settings from `.env` into
+  `~/.config/pcms/conf.toml` — same names, without the prefix (`token`,
+  `host`, `port`, ...); `allowed_hosts` takes a list, e.g.
+  `allowed_hosts = ["my-host.example.ts.net"]`, or a comma-separated
+  string. Delete `.env` afterwards. Old variables are ignored, so an
+  unmigrated setup fails loudly at startup instead of silently serving
+  with defaults.
+- If you used `pcms enable`, re-run it: the old unit referenced the
+  project directory's `.env` file and must be replaced.
+
+
 ## [0.7.0] — 2026-12-01
 
 Initial release.
 
 ### Added
 
-- New implementation in Rust: a single server binary, `pcms`,
-  built with `cargo build --release`. No interpreter, virtualenv,
-  or pip packaging.
+- A single server binary, `pcms`, built with `cargo build --release`.
+  No runtime to install.
 - Hand-rolled JSON-RPC 2.0 transport over axum (stateless, JSON responses,
   no sessions), chosen for exact control over the wire format.
 - `pcms` CLI (clap) built into the binary — the only launcher — with
@@ -61,26 +118,24 @@ Initial release.
   server runs only as a temporary background session started by
   `pcms start` unless the user opts in to start-on-login with
   `pcms enable`; a reboot or logout ends it.
-- The `REMOTE_PC_MCP_VENV` / `REMOTE_PC_MCP_PYTHON` overrides are not
-  recognised: there is no interpreter or virtualenv, so they have no
-  effect.
+- The server is a single self-contained binary; the `pcms`
+  CLI has no build step.
 
 ### Compatibility
 
-- All 15 MCP tools with the same names, parameters, defaults, and return
+- All 15 MCP tools, with their names, parameters, defaults, and return
   shapes: `shell_exec`, `read_file`, `write_file`, `list_directory`,
   `system_info`, `start_process`, `get_process_output`, `kill_process`,
   `download_file`, `take_screenshot`, `click`, `move_mouse`, `type_text`,
   `press_key`, `scroll`.
-- All `REMOTE_PC_MCP_*` environment variable names and defaults,
-  including the resource caps and the screen limits
-  (`REMOTE_PC_MCP_SCREEN_MAX_EDGE`, `REMOTE_PC_MCP_SCREEN_MAX_PIXELS`,
+- All configuration keys and defaults, including the resource caps
+  and the screen limits (`screen_max_edge`, `screen_max_pixels`,
   `0` disables).
 - Auth: bearer token required at startup, constant-time comparison,
   `/health` the only unauthenticated route, HTTP 401
   `{"error": "Unauthorized"}` otherwise; DNS-rebinding protection off by
-  default, opt-in via `REMOTE_PC_MCP_ALLOWED_HOSTS`.
-- Error sanitisation (home directory → `~`, app directory →
+  default, opt-in via `allowed_hosts`.
+- Error sanitisation (home directory → `~`, server directory →
   `<server-dir>`, token → `<token>`, 500-character cap) and the
   unsanitised-success-data behaviour.
 - The process registry (`.state/procs.json`): atomic persistence via
@@ -122,7 +177,7 @@ Initial release.
   test results belong to the implementation work; this changelog records
   scope and compatibility only.
 - Open questions from the implementation spec (invalid
-  numeric env values, auth-vs-host-check ordering, `/health` methods,
+  numeric config values, auth-vs-host-check ordering, `/health` methods,
   `get_process_output` `tail_lines` edge cases, exact JSON-RPC error
   codes for malformed requests) are listed in the README's
   "Open questions" section rather than decided here.

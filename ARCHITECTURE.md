@@ -1,6 +1,6 @@
 # ARCHITECTURE.md — pc-control-mcp (`pcms`)
 
-Design record for `pc-control-mcp` 0.7.0: a single Rust binary, `pcms`,
+Design record for `pc-control-mcp` 0.8.0: a single Rust binary, `pcms`,
 that exposes one PC's capabilities — shell, filesystem, background
 processes, system stats, screenshots, UI control, and file transfer —
 as 15 MCP tools over streamable HTTP, plus a `/health` endpoint.
@@ -15,6 +15,8 @@ as 15 MCP tools over streamable HTTP, plus a `/health` endpoint.
 - tokio (async runtime) + axum (HTTP routing) for the server.
 - clap (derive) for the `pcms` CLI.
 - serde / serde_json for the JSON-RPC wire format.
+- toml for the `conf.toml` configuration file; rand for `pcms init`'s
+  token generation (32 random bytes, hex-encoded).
 - No MCP framework crate: the JSON-RPC layer is hand-rolled (see
   "Design decisions").
 
@@ -27,17 +29,17 @@ Dependency direction: `main` → `cli` → `server` → `mcp` → `tools` →
 | Module | Owns | Must NOT depend on |
 |---|---|---|
 | `main` | Binary entry point only; calls `cli::run_cli` | Anything except `cli` |
-| `lib` | Module list; `SERVER_NAME` (`pc-control-mcp`) and `VERSION` (`0.7.0`) constants | — |
-| `config` | Env / `.env` loading, defaults, app-dir resolution (`REMOTE_PC_MCP_HOME`, else cwd), `state_dir()` / `procs_file()` / `log_file()` paths | `server`, `cli`, `tools` |
+| `lib` | Module list; `SERVER_NAME` (`pc-control-mcp`) and `VERSION` (`0.8.0`) constants | — |
+| `config` | `conf.toml` (TOML) loading, defaults, XDG config/state-dir resolution, token generation, the `init` template; `config_path()` / `procs_file()` / `log_file()` paths | `server`, `cli`, `tools` |
 | `auth` | Pure auth decision: bearer-token check, Host allowlist, `/health` exemption | Everything (pure function over path + headers + token + allowlist) |
-| `redact` | Pure sanitiser: home → `~`, app dir → `<server-dir>`, token → `<token>`, 500-char cap | Everything |
+| `redact` | Pure sanitiser: home → `~`, server dir (state dir) → `<server-dir>`, token → `<token>`, 500-char cap | Everything |
 | `logging` | `tracing` setup: `server.log` (size-rotating writer, 10 MiB × 5) + stderr, `<ts> <LEVEL> <target> <msg>` local-time format | `server`, `tools` |
 | `screen` | Pure screen-space math: `scale_for`, `image_size`, `to_desktop`, round-half-to-even | Any display access |
 | `keys` | Pure keyboard event builders (`text_events`, `combo_events`, named-key table, extended-key set); Windows-only `send` (one SendInput batch) behind a cfg gate | Any display access (builders); `send` is Windows-only |
-| `process_registry` | `.state/procs.json` persistence, atomic save, startup GC, liveness via `/proc` (Unix) | `server`, `tools`, `cli` |
+| `process_registry` | `<state dir>/procs.json` persistence, atomic save, startup GC, liveness via `/proc` (Unix) | `server`, `tools`, `cli` |
 | `mcp` | JSON-RPC 2.0 dispatch for `POST /mcp`: `initialize`, `tools/list`, `tools/call`, `ping`, notifications; argument validation; result/error rendering | `cli` |
 | `server` | axum app (`GET /health`, `POST /mcp`), auth middleware, shared `AppState` (config, redactor, UI lock, registry), listener rebind loop, graceful shutdown | `cli` |
-| `cli` | `pcms` subcommands: `start`, `status`, `logs`, `stop`, `serve`, `restart`, `enable [--now]`, `disable`; PID-ownership guard; systemd user unit | `mcp`, `tools` (except through `server`) |
+| `cli` | `pcms` subcommands: `init`, `start`, `status`, `logs`, `stop`, `serve`, `restart`, `enable [--now]`, `disable`; PID-ownership guard; systemd user unit | `mcp`, `tools` (except through `server`) |
 | `tools/mod` | Tool registry: the 15 `ToolDef`s (name, description, input schema), `required_args`, `dispatch`, shared arg helpers and error formatting | `cli`, `mcp` |
 | `tools/shell` | `shell_exec`; shared blocking shell runner used by screenshot capture | `cli`, `mcp` |
 | `tools/fs` | `read_file`, `write_file`, `list_directory` | `cli`, `mcp` |
@@ -149,7 +151,7 @@ blocking threads.
 ### 5. Process-registry persistence: `procs.json`, atomic save, GC, reap-after-read
 
 Background processes started by `start_process` are tracked in
-`<app dir>/.state/procs.json` (keys are PID strings; values hold pid,
+`<state dir>/procs.json` (keys are PID strings; values hold pid,
 command, stdout/stderr temp-file paths, `started_at`). Saves are
 atomic — serialise to `procs.tmp`, then rename onto `procs.json` — so
 a crash mid-write never leaves a half-written registry. Missing or
@@ -223,36 +225,47 @@ discards partial output. On Windows the tree kill is `taskkill /T`
 
 ### 7. CLI design: `serve` is the server, `start` is a launcher
 
+- `init` creates the config dir and writes `conf.toml` with a fresh
+  random token (32 bytes from the OS CSPRNG, hex-encoded) and all other
+  settings at their defaults, commented out. File permissions 0600,
+  parent dir 0700. It refuses to overwrite an existing file and never
+  prints the token.
 - `serve` runs the MCP server in the foreground. Startup order:
   config load → strict token check (missing AND placeholder refused)
   → state-dir creation → logging init → registry load + GC → serve.
   A refused token therefore leaves no log or state side effects and
   never opens a listener.
-- `start` spawns `pcms serve` detached (own process group, cwd = app
+- `start` spawns `pcms serve` detached (own process group, cwd = state
   dir, stdin `/dev/null`, stdout/stderr appended to
-  `.state/run.log`, PID in `.state/run.pid`) and polls `/health` for
-  ~20 s (80 × 250 ms). It refuses a second instance, refuses when the
-  port is already in use, and on failure prints the last 20 lines of
-  `.state/run.log`, stops the process if still alive, removes the PID
-  file, and exits 1. `start` does not build the binary.
+  `<state dir>/run.log`, PID in `<state dir>/run.pid`) and polls
+  `/health` for ~20 s (80 × 250 ms). It refuses a second instance,
+  refuses when the port is already in use, and on failure prints the
+  last 20 lines of `<state dir>/run.log`, stops the process if still
+  alive, removes the PID file, and exits 1. `start` does not build the
+  binary.
 - The PID-ownership guard (`is_our_pid`) counts a PID as this server
   only if it is alive, its process name is `pcms`, its command line
-  points at this checkout's `pcms` binary, and (on Unix) its working
-  directory is this app dir — so a server from another home on the
-  same host is never stopped by this home's `stop`.
+  points at this `pcms` binary, and (on Unix) its working
+  directory is this config's state dir — so a server from another
+  config home on the same host is never stopped by this home's `stop`.
 - `status` exits 0 (running), 1 (process exists but `/health` is not
   responding), 3 (stopped). `logs` prints the last 100 lines of
-  `.state/run.log` and `server.log`, then follows new output until
-  Ctrl-C. `stop` sends SIGTERM to the process group, waits up to 10 s,
-  then SIGKILLs stragglers. `restart` is `stop` then `start`.
+  `<state dir>/run.log` and `<state dir>/server.log`, then follows new
+  output until Ctrl-C. `stop` sends SIGTERM to the process group, waits
+  up to 10 s, then SIGKILLs stragglers. `restart` is `stop` then `start`.
 - `enable` writes a systemd user unit to
   `~/.config/systemd/user/pcms.service` (`ExecStart=<absolute path>
-  serve`, `EnvironmentFile=<app dir>/.env`,
-  `WorkingDirectory=<app dir>`, `Restart=on-failure`,
-  `RestartSec=5s`), runs `systemctl --user daemon-reload` + `enable`,
-  and with `--now` also starts the service. `disable` stops and
-  disables it, leaving the unit file in place. Lingering is never
-  changed by `pcms`; it only prints a hint when lingering is off.
+  serve`, `WorkingDirectory=<state dir>`, `Restart=on-failure`,
+  `RestartSec=5s`) — no `EnvironmentFile` and no reference to the
+  project directory, because the service reads its configuration from
+  the config file. `WorkingDirectory` is the state dir deliberately:
+  `serve` runs with cwd = state dir, which is what the PID-ownership
+  guard checks, so `pcms status` / `stop` recognise the
+  service-started server as ours. `enable` runs
+  `systemctl --user daemon-reload` + `enable`, and with `--now` also
+  starts the service. `disable` stops and disables it, leaving the
+  unit file in place. Lingering is never changed by `pcms`; it only
+  prints a hint when lingering is off.
 - Why systemd for start-on-login instead of a built-in supervisor:
   restart-on-crash and start-on-login are the operating system's job;
   a supervisor inside `pcms` would duplicate systemd badly (and
@@ -263,20 +276,29 @@ discards partial output. On Windows the tree kill is `taskkill /T`
   takeover of unsupervised servers — more code, more hidden state,
   and silent restarts mask failures.
 
-### 8. Configuration: env wins, then `.env`, then defaults
+### 8. Configuration: one TOML file, the single source of truth
 
-Resolution per variable: a value set in the environment (when present, even if
-empty) wins over `.env`, which wins over the built-in default. The
-`.env` file is parsed, never sourced: last matching line wins, one
-leading/trailing quote pair stripped, inline comments NOT stripped.
-Missing `.env` is silently ignored. App dir is `REMOTE_PC_MCP_HOME`
-when set and non-empty, else the current directory.
+The config file is `$XDG_CONFIG_HOME/pcms/conf.toml` (else
+`~/.config/pcms/conf.toml`); a relative `XDG_CONFIG_HOME` is ignored.
+It holds every setting — `token` (required), `host`, `port`,
+`allowed_hosts`, `max_shell_timeout`, `max_read_bytes`,
+`max_write_bytes`, `max_download_bytes`, `screen_max_edge`,
+`screen_max_pixels` — with the same names and defaults as before, in
+TOML form (see the README for the full example). Missing keys take the
+built-in defaults; unknown keys are rejected so a typo fails loudly
+instead of silently doing nothing. A missing file fails startup with
+an error naming the exact path and pointing at `pcms init`.
 
 Defaults: bind `0.0.0.0`, port `8765`, no Host allowlist (protection
-off), caps as listed in AGENTS.md. A non-numeric numeric variable
-fails startup fast with `ERROR: <VAR> is not a valid integer:
-<value>` and exit code 1; a port above 65535 is rejected explicitly
-instead of being silently truncated.
+off), caps as listed in AGENTS.md. A wrong-typed value fails startup
+with a TOML parse error naming the file and exit code 1; a port above
+65535 is rejected explicitly instead of being silently truncated.
+
+Environment variables configure nothing. Legacy environment variables
+from the old setup, if present, are ignored: loading the config prints
+a one-line stderr note and never reads them. That is deliberate — a
+shell that exports another server's variables must not leak them into
+this binary.
 
 ## Safety model
 
@@ -295,14 +317,14 @@ What the server does protect:
   /health`, constant-time comparison, `Bearer ` prefix case-sensitive.
   Auth is checked before the Host allowlist (both failing → 401).
 - **Host allowlist (optional, off by default):**
-  `REMOTE_PC_MCP_ALLOWED_HOSTS` non-empty rejects Host headers not on
+  `allowed_hosts` in `conf.toml` non-empty rejects Host headers not on
   the list (400 `{"error": "Invalid Host header"}`). Off by default
   because the intended use is a private network where the hostname
   varies.
-- **Redaction:** token, home directory, and app directory are
-  scrubbed from client-facing errors and logs, capped at 500
-  characters. Order matters (home first — it is a prefix of the app
-  dir). The token is only redacted when non-empty.
+- **Redaction:** token, home directory, and server directory (the
+  state dir) are scrubbed from client-facing errors and logs, capped at
+  500 characters. Order matters (home first — it is a prefix of the
+  state dir). The token is only redacted when non-empty.
 - **Resource caps:** shell timeout, read/write/download byte caps,
   screenshot size caps (see AGENTS.md). `download_file` streams in
   8 KiB chunks, never writes the over-cap chunk, and deletes the
@@ -314,7 +336,7 @@ What the server does protect:
   directly to the public internet.
 - **`/health` is unauthenticated by design:** it answers liveness
   only (`{"status": "ok", "server": "pc-control-mcp", "version":
-  "0.7.0"}`) and reveals nothing else.
+  "0.8.0"}`) and reveals nothing else.
 - **Logging discipline:** `server.log` rotates at 10 MiB × 5 backups
   and never contains the token (redaction); command text is logged
   raw, truncated to 200 chars — never put a secret in a command.
@@ -324,28 +346,31 @@ What the server deliberately does NOT protect against:
 - A token holder running arbitrary commands, reading/writing any file
   the server user can reach, or driving the UI — that is the tool set.
 - A caller that already has the token exfiltrating it further; token
-  custody is the operator's job (`.env` only, never committed, never
-  shared).
+  custody is the operator's job (`conf.toml` only, 0600, never committed,
+  never shared).
 - Network-level attackers if the operator exposes the plain-HTTP port
   publicly. The Host allowlist is not a substitute for network
   isolation.
 
-## Runtime files (all under the app directory)
+## Runtime files (config + state dirs; nothing in the checkout)
+
+Config dir is `$XDG_CONFIG_HOME/pcms` (else `~/.config/pcms`); state
+dir is `$XDG_STATE_HOME/pcms` (else `~/.local/state/pcms`).
 
 | File | Contents |
 |---|---|
-| `.env` | Configuration, including the token (git-ignored, never committed) |
-| `server.log` (+ `.1` … `.5`) | App + HTTP-server log, 10 MiB rotation, 5 backups |
-| `.state/procs.json` | Background-process registry |
-| `.state/procs.tmp` | Transient atomic-write temp file |
-| `.state/run.pid` | PID file written by `pcms start` (not the server) |
-| `.state/run.log` | Launcher log: the server process's stdout/stderr |
+| `<config dir>/conf.toml` | Configuration, including the token (0600, never committed) |
+| `<state dir>/server.log` (+ `.1` … `.5`) | App + HTTP-server log, 10 MiB rotation, 5 backups |
+| `<state dir>/procs.json` | Background-process registry |
+| `<state dir>/procs.tmp` | Transient atomic-write temp file |
+| `<state dir>/run.pid` | PID file written by `pcms start` (not the server) |
+| `<state dir>/run.log` | Launcher log: the server process's stdout/stderr |
 
 ## What is verified vs explicitly unverified
 
 Verified (implementation work, counts confirmed from the source):
 
-- **79 tests pass: 55 unit + 24 integration** (counted from the
+- **85 tests pass: 59 unit + 26 integration** (counted from the
   test attributes in `src/` and `tests/integration.rs`). Clippy
   reports zero warnings (`-D warnings`); `cargo fmt --check` is clean.
 - **Live verification with a real MCP client on port 18765** (the
@@ -375,10 +400,16 @@ Explicitly unverified — do not claim otherwise:
 - **enigo input never driven against a live X server.** Integration
   tests assert validation errors only; no click, keypress, or typed
   text has been delivered to a real display.
-- **`pcms enable` / `disable` end-to-end not exercised.** No unit file
-  has been written or started. Note: `systemctl --user` DOES respond
-  on the workstation (systemd 262), so this is testable — it simply
-  has not been tested yet.
+- **`pcms enable` / `disable` verified end-to-end in 0.8.0** (live check,
+  not an automated test): `pcms init` + `pcms enable` wrote
+  `~/.config/systemd/user/pcms.service` with no `EnvironmentFile` and
+  no project-directory reference (`WorkingDirectory` is the state dir),
+  `systemctl --user is-enabled pcms` reported `enabled` with the service
+  loaded but inactive (never started — no `--now`), `pcms disable`
+  stopped/disabled it, and the unit file and test config were removed
+  afterwards. The service was never started during the check, so
+  start-on-login running behaviour is still only exercised by the unit
+  content, not by an observed boot/login.
 - **`pcms logs` and `pcms restart` have no automated test** (the
   `start`/`status`/`stop` cycle is the only CLI path covered by
   integration tests).

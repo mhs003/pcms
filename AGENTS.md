@@ -15,26 +15,27 @@ cargo fmt                                              # format
 cargo fmt --check                                      # verify formatting, no changes
 ```
 
-Development server (foreground, scratch home only — never the production home):
+Development server (foreground, scratch XDG dirs only — never the real home):
 
 ```bash
-mkdir -p /tmp/pcms-dev
-REMOTE_PC_MCP_TOKEN="$(openssl rand -hex 32)" \
-REMOTE_PC_MCP_HOST=127.0.0.1 REMOTE_PC_MCP_PORT=18765 \
-REMOTE_PC_MCP_HOME=/tmp/pcms-dev \
+export XDG_CONFIG_HOME=/tmp/pcms-dev/config
+export XDG_STATE_HOME=/tmp/pcms-dev/state
+./target/release/pcms init   # writes a throwaway token to /tmp/pcms-dev/config/pcms/conf.toml
+# set host = "127.0.0.1" and port = 18765 in that file
 cargo run -- serve
 ```
 
 - Test port is **18765**. Never test against port **8765** — that is the
   production default and a live server may be listening there.
-- Generate a fresh throwaway token for every test run
-  (`openssl rand -hex 32`). Never reuse, print, commit, or paste a real
-  token. Never write a real token into a file, a log, or a test.
+- `pcms init` generates a fresh throwaway token for every test run.
+  Never reuse, print, commit, or paste a real token. Test tokens live
+  only in temp XDG dirs, never in the repo, a log, or a test.
 - `pcms start` does **not** build the binary. Build first with
   `cargo build --release`, then run `./target/release/pcms start`.
 - The integration tests (`tests/integration.rs`) already follow this rule:
   each test spawns its own server on a free loopback port with a fresh
-  random token, lowered caps, and a fresh temp home directory.
+  random token, lowered caps, and fresh temp XDG config/state dirs
+  holding a generated `conf.toml`.
 
 ## Safety invariants — never break these
 
@@ -46,22 +47,23 @@ cargo run -- serve
   so a request failing both sees 401. `/health/` (trailing slash) is NOT
   exempt.
 - **Redaction on all client-facing errors and logs.** The redactor
-  replaces, in this order: home directory → `~`, app directory →
-  `<server-dir>`, token → `<token>` (only when the token is non-empty),
-  then truncates to **500 characters** (characters, not bytes). Use
-  `Redactor::safe_error` (`ClassName: message`) for tool and server
-  errors. Never log or return a raw token, home path, or app-dir path.
+  replaces, in this order: home directory → `~`, server directory (the
+  state dir) → `<server-dir>`, token → `<token>` (only when the token is
+  non-empty), then truncates to **500 characters** (characters, not
+  bytes). Use `Redactor::safe_error` (`ClassName: message`) for tool and
+  server errors. Never log or return a raw token, home path, or
+  state-dir path.
   Exception: command text is logged raw by `shell_exec` / `start_process`
   (truncated to 200 chars) — never put a secret in a command string.
-- **Resource caps (env var → default).** Never raise these without a
+- **Resource caps (`conf.toml` key → default).** Never raise these without a
   design decision recorded in ARCHITECTURE.md:
-  - `REMOTE_PC_MCP_MAX_SHELL_TIMEOUT` → `600` (seconds; `shell_exec`
+  - `max_shell_timeout` → `600` (seconds; `shell_exec`
     `timeout` defaults to 30 and is clamped to `[1, cap]`)
-  - `REMOTE_PC_MCP_MAX_READ_BYTES` → `50 MiB`
-  - `REMOTE_PC_MCP_MAX_WRITE_BYTES` → `50 MiB`
-  - `REMOTE_PC_MCP_MAX_DOWNLOAD_BYTES` → `2 GiB`
-  - `REMOTE_PC_MCP_SCREEN_MAX_EDGE` → `1568`
-  - `REMOTE_PC_MCP_SCREEN_MAX_PIXELS` → `1150000` (either screen limit
+  - `max_read_bytes` → `50 MiB`
+  - `max_write_bytes` → `50 MiB`
+  - `max_download_bytes` → `2 GiB`
+  - `screen_max_edge` → `1568`
+  - `screen_max_pixels` → `1150000` (either screen limit
     set to `0` disables that limit)
   - Log rotation: `server.log`, 10 MiB × 5 backups.
 - **Whole-tree kills.** On `shell_exec` timeout, kill the entire process
@@ -84,17 +86,18 @@ cargo run -- serve
 - **Blocking work off the async runtime.** Subprocess waits, file I/O,
   screenshots, and CPU sampling run on `spawn_blocking`. Never block a
   tokio worker thread: a blocked runtime stalls `/health`.
-- **`.env` is never committed.** It holds the bearer token and is
-  git-ignored, along with `.state/` and `*.log`. Never commit a token,
-  a `.env`, or a log file. The CLI refuses a missing token and refuses
-  the placeholder token (`change-me-to-a-long-random-string`).
+- **The config file is never committed.** `conf.toml` holds the bearer
+  token and lives outside the checkout (`~/.config/pcms/`); there is no
+  `.env` and no state in the repo. Never commit a token or a log file.
+  The CLI refuses a missing token and refuses the placeholder token
+  (`change-me-to-a-long-random-string`).
 
 ## Never touch
 
 - Any directory outside this repo checkout.
 - The production server on port 8765 — no testing, stopping, or
   restarting it.
-- Real tokens or a real `.env` — read them only through the config
+- Real tokens or a real `conf.toml` — read them only through the config
   loader, never copy or print them.
 - (Agents) Never run `pcms enable --now` against the production port.
   `enable` installs a start-on-login service; it is an operator action,
@@ -102,19 +105,19 @@ cargo run -- serve
 
 ## Repo layout
 
-- `Cargo.toml` — crate `pcms` 0.7.0, single binary + library.
+- `Cargo.toml` — crate `pcms` 0.8.0, single binary + library.
 - `src/main.rs` — thin binary; all behaviour lives in the library.
 - `src/lib.rs` — module list, `SERVER_NAME` / `VERSION` constants.
-- `src/config.rs` — env / `.env` loading, defaults, app-dir resolution.
+- `src/config.rs` — `conf.toml` (TOML) loading, defaults, XDG config/state-dir resolution, token generation, the `init` template.
 - `src/auth.rs` — bearer-token check + Host allowlist (pure decision fn).
 - `src/redact.rs` — error sanitisation (pure).
 - `src/logging.rs` — `server.log` setup, size-based rotation.
 - `src/screen.rs` — pure screen-space math (scale / size / mapping).
 - `src/keys.rs` — pure keyboard event builders + Windows-only sender.
-- `src/process_registry.rs` — `.state/procs.json` persistence + GC.
+- `src/process_registry.rs` — `<state dir>/procs.json` persistence + GC.
 - `src/mcp.rs` — JSON-RPC 2.0 dispatch for `POST /mcp`.
 - `src/server.rs` — axum app, routes, auth middleware, rebind loop.
-- `src/cli.rs` — `pcms` subcommands (`start`/`status`/`logs`/`stop`/
+- `src/cli.rs` — `pcms` subcommands (`init`/`start`/`status`/`logs`/`stop`/
   `serve`/`restart`/`enable`/`disable`).
 - `src/tools/` — one module per tool family + `mod.rs` (tool list,
   schemas, dispatch).

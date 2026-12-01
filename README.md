@@ -8,8 +8,8 @@ custom agents — anything that speaks the
 HTTP.
 
 `pc-control-mcp` is a single-binary Rust server, `pcms`, that exposes one
-PC's capabilities over MCP: 15 MCP tools, configuration through
-`REMOTE_PC_MCP_*` environment variables, and a `/health` endpoint — with
+PC's capabilities over MCP: 15 MCP tools, configuration through a single
+TOML file (`~/.config/pcms/conf.toml`), and a `/health` endpoint — with
 no daemon and no shipped installer.
 The binary itself is the only launcher: `pcms start` runs a temporary
 server — a reboot or logout ends it, and if the server crashes nothing
@@ -27,11 +27,10 @@ restarts it — you re-run `pcms start`. Start-on-login is opt-in via
 **Design**
 
 - Single binary: the server is one Rust binary, `pcms`, built with
-  `cargo build --release`. There is no interpreter, no virtualenv, and
-  no pip packaging.
+  `cargo build --release`.
 - Names: the project is `pc-control-mcp`; the binary is `pcms` (not
   `pc-control-mcp`); the MCP server name and the `/health` `server`
-  field are `pc-control-mcp`; version is `0.7.0`.
+  field are `pc-control-mcp`; version is `0.8.0`.
 - Launcher: there is no daemon, no `install.sh`, no shipped systemd
   unit, and no Windows autostart. The **only** launcher is the `pcms`
   CLI built into the binary itself: `pcms start` runs a temporary
@@ -45,14 +44,14 @@ restarts it — you re-run `pcms start`. Start-on-login is opt-in via
 **Interface guarantees**
 
 - All 15 tool names, parameter names, types, defaults, and return shapes.
-- All `REMOTE_PC_MCP_*` environment variable names and defaults.
+- All `conf.toml` keys and defaults (see [Configuration](#configuration)).
 - Auth: `Authorization: Bearer <token>` on every route except `/health`,
   constant-time comparison, HTTP 401 `{"error": "Unauthorized"}` otherwise.
 - `/health` response shape: `{"status": "ok", "server": "pc-control-mcp",
-  "version": "0.7.0"}`.
-- Error sanitisation (token / home directory / app directory redaction,
+  "version": "0.8.0"}`.
+- Error sanitisation (token / home directory / server directory redaction,
   500-character cap) and every resource cap and default.
-- The process registry (`.state/procs.json`), its atomic persistence,
+- The process registry (`<state dir>/procs.json`), its atomic persistence,
   startup garbage collection, and reap-after-read behaviour.
 - The screen-space math (screenshot sizing and image-to-desktop coordinate
   mapping) and the Windows keyboard event builders.
@@ -86,8 +85,8 @@ are defined in the sections below; see the per-tool notes in
 ### Screen coordinates
 
 `take_screenshot` shrinks the desktop to at most
-`REMOTE_PC_MCP_SCREEN_MAX_EDGE` pixels on the long edge and
-`REMOTE_PC_MCP_SCREEN_MAX_PIXELS` in total (defaults `1568` and `1150000`,
+`screen_max_edge` pixels on the long edge and
+`screen_max_pixels` in total (defaults `1568` and `1150000`,
 matching the Claude API's standard image limits, so the client does not
 shrink it again). It returns a JPEG image plus a JSON block with the image
 size, the scale, the desktop's geometry, and the path of the
@@ -116,16 +115,17 @@ current image are rejected with an error like
 ```bash
 git clone <this-repo>
 cd pc-control-mcp
-cp .env.example .env
+cargo build --release
+./target/release/pcms init
 ```
 
-Set a strong token in `.env`:
+`pcms init` writes `~/.config/pcms/conf.toml` with a fresh random token
+and every other setting at its default, commented out. The file is
+readable only by you (0600, directory 0700). It refuses to overwrite
+an existing file and never prints the token. Edit the file if you need
+a different host or port; `pcms init` prints the exact path it wrote.
 
-```
-REMOTE_PC_MCP_TOKEN=your-long-random-token-here
-```
-
-Generate one:
+To generate a token yourself (e.g. to rotate the one in `conf.toml`):
 
 ```bash
 # Linux / macOS
@@ -135,15 +135,14 @@ openssl rand -hex 32
 -join ((1..32) | ForEach-Object { '{0:x2}' -f (Get-Random -Maximum 256) })
 ```
 
-`.env` is loaded once at startup; changing it requires a restart. A
-variable already present in the process environment wins over `.env`, and
-a missing `.env` file is silently ignored. **Never commit a real token:**
-`.env` is git-ignored.
+`conf.toml` is read once at startup; changing it requires a restart.
+**Never commit a real token:** the config file lives outside the
+checkout and is never committed; never share a real token.
 
 If the token is unset or empty, the server refuses to start. Note the
 split of responsibilities: the server core itself refuses only an
 empty/missing token; the `pcms` CLI additionally refuses the
-`.env.example` placeholder value `change-me-to-a-long-random-string`
+placeholder value `change-me-to-a-long-random-string`
 in both `pcms start` and `pcms serve`. Since `pcms` is the only way to
 run the server, a placeholder token can never serve traffic — as long
 as you start it with `pcms`, never by any other means.
@@ -160,7 +159,7 @@ cargo build --release   # produces ./target/release/pcms
 `pcms` takes no arguments of its own: with no subcommand it prints help
 and exits 0. `pcms --help` lists every subcommand; `pcms <subcommand>
 --help` shows that subcommand's help. An unknown subcommand is a clap
-error, exit 2. `pcms --version` prints `pcms 0.7.0`.
+error, exit 2. `pcms --version` prints `pcms 0.8.0`.
 
 ### Temporary server only
 
@@ -180,11 +179,12 @@ process started by `pcms start`:
 
 | Command | What it does |
 |---------|--------------|
-| `pcms start` | Check the token (missing or placeholder is refused), refuse to start a second instance, launch the server detached in the background, then poll `/health` for ~20 s. On success it prints the PID, the URL, and the `logs` / `status` / `stop` hints, plus a reminder that this is not installed as a service. On failure it prints `ERROR: server did not come up.`, the last 20 lines of `.state/run.log` if any, stops the process if it is still alive, removes the PID file, and exits 1. |
-| `pcms status` | Reports whether the server started by this checkout is running (PID file + `/health`), is present but unhealthy, is responding but was not started by `pcms`, or is stopped. Exit codes: `0` running/responding, `1` process exists but `/health` is not responding, `3` stopped. |
-| `pcms stop` | Stops the server started from this checkout: SIGTERM to the whole process group, up to 10 s grace, then SIGKILL to any stragglers (announced on stderr). Prints `already stopped` and exits 0 when nothing is running. Never checks `/health` or the token. |
+| `pcms init` | Create the config file with a fresh random token (refuses if it already exists). |
+| `pcms start` | Check the token (missing or placeholder is refused), refuse to start a second instance, launch the server detached in the background, then poll `/health` for ~20 s. On success it prints the PID, the URL, and the `logs` / `status` / `stop` hints, plus a reminder that this is not installed as a service. On failure it prints `ERROR: server did not come up.`, the last 20 lines of `<state dir>/run.log` if any, stops the process if it is still alive, removes the PID file, and exits 1. |
+| `pcms status` | Reports whether the server started from this config is running (PID file + `/health`), is present but unhealthy, is responding but was not started by `pcms`, or is stopped. Exit codes: `0` running/responding, `1` process exists but `/health` is not responding, `3` stopped. |
+| `pcms stop` | Stops the server started from this config: SIGTERM to the whole process group, up to 10 s grace, then SIGKILL to any stragglers (announced on stderr). Prints `already stopped` and exits 0 when nothing is running. Never checks `/health` or the token. |
 | `pcms restart` | `stop` followed by `start`, sequentially. Restarting from stopped still starts. |
-| `pcms logs` | Prints the last 100 lines of `.state/run.log` (launcher log) and `server.log` (application log), if they exist, then follows new output until Ctrl-C. Exits 1 with a hint to start the server if neither log exists. |
+| `pcms logs` | Prints the last 100 lines of `<state dir>/run.log` (launcher log) and `<state dir>/server.log` (application log), if they exist, then follows new output until Ctrl-C. Exits 1 with a hint to start the server if neither log exists. |
 | `pcms serve` | Run the server in the foreground — this is what `start` spawns detached, and what the systemd unit created by `pcms enable` runs. It is the internal/server mode, not the normal way users start the server: it does the same strict token check as `start`, but has no PID file, no health poll, and no already-running or port-in-use check (Ctrl-C stops it). |
 | `pcms enable [--now]` | Write a systemd user unit (see below) and enable it, so the server starts on login. With `--now`, also start the service immediately. |
 | `pcms disable` | Stop the systemd service and disable it. The unit file is left in place. |
@@ -198,22 +198,22 @@ Notes on `start`:
 - Before launching, `pcms start` checks the token, then the
   already-running and port checks below. A missing or placeholder token
   fails the command before anything is launched.
-- If a server PID from this checkout exists and `/health` answers,
+- If a server PID from this config exists and `/health` answers,
   `start` prints that it is already running and exits 0 without
   starting another. If that PID exists but `/health` does not answer,
   `start` refuses with an error telling you to run `pcms stop` first —
-  it will not start a second instance while a same-checkout PID exists
+  it will not start a second instance while a same-config PID exists
   but is unhealthy. A PID only counts as "ours" if it is alive, its
   process name is `pcms`, and its command line points at this
-  checkout's `pcms` binary.
+  `pcms` binary.
 - If no PID from this checkout exists but `/health` already answers,
   `start` reports that a server is already responding (not started by
   this command) and exits 0 without starting or killing anything.
 - If the port is in use by anything else, `start` fails with an error
   naming the configured port.
 - `start` spawns `pcms serve` detached in its own process group, with
-  stdin `/dev/null` and stdout/stderr appended to `.state/run.log`,
-  records the PID in `.state/run.pid`, and polls `/health` for ~20 s
+  stdin `/dev/null` and stdout/stderr appended to `<state dir>/run.log`,
+  records the PID in `<state dir>/run.pid`, and polls `/health` for ~20 s
   (up to 80 probes, 0.25 s apart); a fast crash is noticed immediately
   via the PID check rather than after the full 20 s.
 
@@ -232,8 +232,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=<app directory>
-EnvironmentFile=<app directory>/.env
+WorkingDirectory=<state directory>
 ExecStart=<absolute path to pcms> serve
 Restart=on-failure
 RestartSec=5s
@@ -243,8 +242,14 @@ WantedBy=default.target
 ```
 
 That is, the service runs `pcms serve` in the foreground, reads its
-configuration from `<app directory>/.env`, and restarts on failure
-after 5 s. After writing the unit, `pcms enable` runs
+configuration from the config file (`~/.config/pcms/conf.toml`), and
+restarts on failure after 5 s. There is no `EnvironmentFile` and no
+reference to the project directory: the unit needs nothing but the
+binary. `WorkingDirectory` is the state directory deliberately —
+`serve` runs with its working directory set to the state dir, which is
+what the PID-ownership guard checks, so `pcms status` / `stop`
+recognise the service-started server. After writing the unit,
+`pcms enable` runs
 `systemctl --user daemon-reload` and `systemctl --user enable pcms`.
 With `--now` it also runs `systemctl --user start pcms` so the server
 starts immediately instead of at next login.
@@ -277,11 +282,11 @@ unaffected by lingering either way: it always ends at logout/reboot.
 
 ```bash
 curl http://localhost:18765/health
-# {"status":"ok","server":"pc-control-mcp","version":"0.7.0"}
+# {"status":"ok","server":"pc-control-mcp","version":"0.8.0"}
 ```
 
 (The example uses port `18765`; the default port is `8765`. Substitute your
-configured `REMOTE_PC_MCP_PORT`.)
+configured `port`.)
 
 ### Direct run (developers)
 
@@ -296,10 +301,9 @@ cargo run -- serve
 
 This is the same `pcms serve` that `start` spawns detached and that the
 systemd unit runs. It does the strict token check (missing or
-placeholder is refused), creates `.state/` if needed, and runs until
-Ctrl-C. Configuration is via env / `.env` only. The app directory is
-the directory it is started from, unless `REMOTE_PC_MCP_HOME` is set
-(`pcms start` sets it to the app directory when it spawns `serve`).
+placeholder is refused), creates the state dir if needed, and runs until
+Ctrl-C. Configuration comes from the config file; `pcms start` spawns
+`serve` with its working directory set to the state dir.
 
 ## Adding to your MCP client
 
@@ -349,27 +353,67 @@ refresh in MCP panel) or restart the client.
 
 ## Configuration
 
-All env vars are optional except `REMOTE_PC_MCP_TOKEN`. `.env` is loaded
-once at startup; changing `.env` requires a restart.
+All settings live in one file: `$XDG_CONFIG_HOME/pcms/conf.toml`, or
+`~/.config/pcms/conf.toml` when `XDG_CONFIG_HOME` is unset. Create it
+with `pcms init` (see [Setup](#setup)). Only `token` is required; every
+other key defaults as below. Unknown keys are rejected, so a typo fails
+startup with a clear error instead of silently doing nothing. The file
+is read once at startup; changing it requires a restart. Environment
+variables configure nothing: legacy variables from the old setup are
+ignored, with a one-line note on stderr.
 
-| Var | Default | Description |
+```toml
+# ~/.config/pcms/conf.toml — every setting at its default.
+# `pcms init` writes this file for you, with a fresh token.
+token = "<a-long-random-token>"
+
+# Bind address. 0.0.0.0 = all interfaces; set a Tailscale/LAN IP to restrict reach.
+host = "0.0.0.0"
+
+# Listen port.
+port = 8765
+
+# Allowlist for Host-header (DNS-rebinding) protection. Empty disables it.
+allowed_hosts = []
+
+# Hard cap (seconds) on a shell_exec timeout argument.
+max_shell_timeout = 600
+
+# Size caps in bytes.
+max_read_bytes = 52428800
+max_write_bytes = 52428800
+max_download_bytes = 2147483648
+
+# Screenshot size limits (pixels). 0 disables that limit.
+screen_max_edge = 1568
+screen_max_pixels = 1150000
+```
+
+| Key | Default | Description |
 |-----|---------|-------------|
-| `REMOTE_PC_MCP_TOKEN` | _(required)_ | Bearer token clients must present. Empty/unset → the server refuses to start. No format, length, or strength check is performed by the server; any non-empty string is accepted. |
-| `REMOTE_PC_MCP_HOST` | `0.0.0.0` | Bind address. `0.0.0.0` = all interfaces. Set to a Tailscale/LAN IP to restrict reach. |
-| `REMOTE_PC_MCP_PORT` | `8765` | Listen port. |
-| `REMOTE_PC_MCP_ALLOWED_HOSTS` | _(empty)_ | Comma-separated allowlist for DNS-rebinding (Host-header) protection. Empty disables it (default). See [Security](#security). |
-| `REMOTE_PC_MCP_MAX_SHELL_TIMEOUT` | `600` (s) | Hard cap on a `shell_exec` `timeout` argument. |
-| `REMOTE_PC_MCP_MAX_READ_BYTES` | `52428800` (50 MiB) | `read_file` size cap in bytes. |
-| `REMOTE_PC_MCP_MAX_WRITE_BYTES` | `52428800` (50 MiB) | `write_file` content cap in bytes. |
-| `REMOTE_PC_MCP_MAX_DOWNLOAD_BYTES` | `2147483648` (2 GiB) | `download_file` size cap in bytes. |
-| `REMOTE_PC_MCP_SCREEN_MAX_EDGE` | `1568` (px) | Longest edge of the `take_screenshot` image. `0` disables this limit. |
-| `REMOTE_PC_MCP_SCREEN_MAX_PIXELS` | `1150000` | Total pixels of the `take_screenshot` image. `0` disables this limit. |
-| `REMOTE_PC_MCP_HOME` | _(unset → working directory)_ | App directory (`.env`, `server.log`, `.state/`). Set by `pcms start` to the app directory when it spawns `pcms serve`. Empty counts as unset. |
+| `token` | _(required)_ | Bearer token clients must present. Empty/unset → the server refuses to start. No format, length, or strength check is performed by the server; any non-empty string is accepted. |
+| `host` | `0.0.0.0` | Bind address. `0.0.0.0` = all interfaces. Set to a Tailscale/LAN IP to restrict reach. |
+| `port` | `8765` | Listen port. |
+| `allowed_hosts` | _(empty)_ | Allowlist for DNS-rebinding (Host-header) protection: a list, or a comma-separated string. Empty disables it (default). See [Security](#security). |
+| `max_shell_timeout` | `600` (s) | Hard cap on a `shell_exec` `timeout` argument. |
+| `max_read_bytes` | `52428800` (50 MiB) | `read_file` size cap in bytes. |
+| `max_write_bytes` | `52428800` (50 MiB) | `write_file` content cap in bytes. |
+| `max_download_bytes` | `2147483648` (2 GiB) | `download_file` size cap in bytes. |
+| `screen_max_edge` | `1568` (px) | Longest edge of the `take_screenshot` image. `0` disables this limit. |
+| `screen_max_pixels` | `1150000` | Total pixels of the `take_screenshot` image. `0` disables this limit. |
 
-Not recognised: `REMOTE_PC_MCP_VENV` and `REMOTE_PC_MCP_PYTHON` have no
-effect — there is no interpreter or virtualenv, and the `pcms` CLI has no
-build step; build the binary yourself with `cargo build --release` (see
-[Running the server](#running-the-server)).
+### Migrating from 0.7.0
+
+0.7.0 configured the server with environment variables and a `.env`
+file in the project directory. That is gone: delete `.env` (and
+`.env.example`) after copying your settings into `conf.toml` — same
+names, without the prefix (`token`, `host`, `port`, ...), and
+`allowed_hosts` as a list, e.g.
+`allowed_hosts = ["my-host.example.ts.net"]` (a comma-separated string
+works too). Old variables are ignored, so an unmigrated setup fails
+loudly at startup (missing `conf.toml`) instead of silently serving
+with defaults. If you used `pcms enable`, re-run it: the old unit
+referenced the project directory's `.env` file and must be replaced.
 
 ## Protocol and compatibility
 
@@ -402,7 +446,7 @@ build step; build the binary yourself with `cargo build --release` (see
   It is the sole readiness signal used by `pcms start`.
 - **No TLS** in the server itself; TLS is expected from a reverse proxy if
   ever needed. The server binds one listener.
-- **`system_info`** reports `"server_version": "0.7.0"`.
+- **`system_info`** reports `"server_version": "0.8.0"`.
 
 ## Architecture
 
@@ -410,16 +454,16 @@ Single-binary crate. The library is organised by concern:
 
 | Module | Responsibility |
 |--------|---------------|
-| `config` | Environment / `.env` loading, defaults, app-directory resolution |
+| `config` | `conf.toml` loading, defaults, XDG config/state-dir resolution |
 | `auth` | Bearer-token check (constant-time compare), `/health` exemption |
-| `redact` | Error sanitisation: home → `~`, app dir → `<server-dir>`, token → `<token>`, 500-char cap |
-| `logging` | `server.log` setup (rotation, format) and the app log call sites |
+| `redact` | Error sanitisation: home → `~`, server dir → `<server-dir>`, token → `<token>`, 500-char cap |
+| `logging` | `<state dir>/server.log` setup (rotation, format) and the app log call sites |
 | `screen` | Pure screen-space math: screenshot scale / image size / image-to-desktop mapping |
 | `keys` | Pure keyboard event builders (text and combos) plus the Windows SendInput sender |
-| `process_registry` | `.state/procs.json`: atomic persistence, startup GC, reap-after-read |
+| `process_registry` | `<state dir>/procs.json`: atomic persistence, startup GC, reap-after-read |
 | `mcp` | Hand-rolled JSON-RPC 2.0 transport over axum (stateless, JSON responses) |
 | `tools/` | One module per tool family: shell, files, processes, system, download, screenshot, input |
-| `cli` | The `pcms` command-line interface: `start`, `status`, `logs`, `stop`, `serve`, `restart`, `enable`, `disable` (clap) |
+| `cli` | The `pcms` command-line interface: `init`, `start`, `status`, `logs`, `stop`, `serve`, `restart`, `enable`, `disable` (clap) |
 | `server` | The MCP server run by `serve`: startup checks, registry GC, listener with rebind backoff, graceful shutdown |
 
 Rules that matter:
@@ -442,16 +486,18 @@ Rules that matter:
 - **Startup order:** token check → process-registry garbage collection →
   startup log line → serve. A missing token exits before any state
   directory or log file is created and never opens a listener.
-- **Runtime files** (all under the app directory, i.e. the checkout root
-  when run from the checkout):
-  - `.env` — configuration
+- **Runtime files** (config under `$XDG_CONFIG_HOME/pcms`, state under
+  `$XDG_STATE_HOME/pcms` — defaults `~/.config/pcms` and
+  `~/.local/state/pcms`; nothing runtime-written lives in the checkout):
+  - `conf.toml` — configuration, including the token
   - `server.log` — application + HTTP-server log (10 MiB rotation,
-    5 backups)
-  - `.state/procs.json` — background-process registry
-  - `.state/procs.tmp` — transient atomic-write temp file
-  - `.state/run.pid` — PID file written by `pcms start` (not the server)
-  - `.state/run.log` — launcher log written by `pcms start`: the server
-    process's stdout/stderr (not the server itself)
+    5 backups), in the state dir
+  - `procs.json` — background-process registry, in the state dir
+  - `procs.tmp` — transient atomic-write temp file, in the state dir
+  - `run.pid` — PID file written by `pcms start` (not the server), in
+    the state dir
+  - `run.log` — launcher log written by `pcms start`: the server
+    process's stdout/stderr (not the server itself), in the state dir
 
 ## Security
 
@@ -459,11 +505,11 @@ Read this before exposing the server. `shell_exec` runs **any command**
 on the host as the user that started the server, so the bearer token is a
 root-equivalent credential.
 
-- **Token required at startup.** If `REMOTE_PC_MCP_TOKEN` is unset or
-  empty, the server exits with an error and never opens a listener.
-  Generate a 32-byte hex token (`openssl rand -hex 32`), store it only in
-  `.env` (git-ignored), and treat it like a password. `.env` is never
-  committed; never share a real token.
+- **Token required at startup.** If `token` is unset or
+  empty in `conf.toml`, the server exits with an error and never opens a listener.
+  Generate a 32-byte hex token (`openssl rand -hex 32` — or run
+  `pcms init`), store it only in `conf.toml`, and treat it like a password.
+  The config file is never committed; never share a real token.
 - **Constant-time comparison.** The presented token is compared with the
   configured token in constant time. The header must start with exactly
   `Bearer ` (capital B, one trailing space); anything else — missing
@@ -480,29 +526,28 @@ root-equivalent credential.
   A request with no/invalid auth never reaches the MCP layer.
 - **No token leakage in responses or logs.** Error strings returned to
   clients are sanitised: the home directory path is replaced with `~`, the
-  app directory with `<server-dir>`, and the bearer token with `<token>`,
+  server directory with `<server-dir>`, and the bearer token with `<token>`,
   in that order, then truncated to 500 characters. The log lines for
   `shell_exec` / `start_process` / `kill_process` record the command
   truncated to 200 characters, never the token. Note the limit of this:
   *success data is returned verbatim and unsanitised* — `shell_exec`
   stdout/stderr, `read_file` content, and `get_process_output` tails may
-  contain the token, home path, or app path if the command or file does.
+  contain the token, home path, or state-dir path if the command or file does.
   Only error strings are sanitised.
-- **Resource caps** (all overridable via env; see
+- **Resource caps** (all set in `conf.toml`; see
   [Configuration](#configuration)):
 
-  | Cap | Env var | Default | Applies to |
+  | Cap | Key | Default | Applies to |
   |-----|---------|---------|-----------|
-  | Shell timeout | `REMOTE_PC_MCP_MAX_SHELL_TIMEOUT` | `600` s | `shell_exec` `timeout` argument is clamped to `min(max(1, timeout), cap)`; 0/negative becomes 1 s |
-  | Read size | `REMOTE_PC_MCP_MAX_READ_BYTES` | `52428800` (50 MiB) | `read_file`; size checked before reading |
-  | Write size | `REMOTE_PC_MCP_MAX_WRITE_BYTES` | `52428800` (50 MiB) | `write_file`; checked on the encoded bytes before any write |
-  | Download size | `REMOTE_PC_MCP_MAX_DOWNLOAD_BYTES` | `2147483648` (2 GiB) | `download_file`; enforced incrementally while streaming |
-  | Screenshot long edge | `REMOTE_PC_MCP_SCREEN_MAX_EDGE` | `1568` px | `take_screenshot` image size; `0` disables the limit |
-  | Screenshot total pixels | `REMOTE_PC_MCP_SCREEN_MAX_PIXELS` | `1150000` | `take_screenshot` image size; `0` disables the limit |
+  | Shell timeout | `max_shell_timeout` | `600` s | `shell_exec` `timeout` argument is clamped to `min(max(1, timeout), cap)`; 0/negative becomes 1 s |
+  | Read size | `max_read_bytes` | `52428800` (50 MiB) | `read_file`; size checked before reading |
+  | Write size | `max_write_bytes` | `52428800` (50 MiB) | `write_file`; checked on the encoded bytes before any write |
+  | Download size | `max_download_bytes` | `2147483648` (2 GiB) | `download_file`; enforced incrementally while streaming |
+  | Screenshot long edge | `screen_max_edge` | `1568` px | `take_screenshot` image size; `0` disables the limit |
+  | Screenshot total pixels | `screen_max_pixels` | `1150000` | `take_screenshot` image size; `0` disables the limit |
 
 - **DNS-rebinding protection is OFF by default**, opt-in via
-  `REMOTE_PC_MCP_ALLOWED_HOSTS` (comma-separated allowlist, used for both
-  allowed hosts and allowed origins when set). Rationale: the bearer token
+  `allowed_hosts` in `conf.toml` (a list, or a comma-separated string). Rationale: the bearer token
   is the protection on a tailnet/LAN; DNS rebinding is the wrong threat
   model there, and the protection's default-on behaviour previously broke
   tailnet access with `400 "Invalid Host header"`. With the allowlist empty,
@@ -542,8 +587,8 @@ root-equivalent credential.
   is sent as one SendInput batch, so no other input can land between the
   modifier going down and the modified key.
 - **Process registry: atomic persistence, startup GC, reap-after-read.**
-  The registry is saved by writing `.state/procs.tmp` and renaming it over
-  `.state/procs.json`, so a crash mid-save leaves the previous registry
+  The registry is saved by writing `<state dir>/procs.tmp` and renaming it over
+  `<state dir>/procs.json`, so a crash mid-save leaves the previous registry
   intact. At startup, entries for dead processes are dropped and their temp
   files deleted. `get_process_output` returns a finished job's final output
   once, then drops the entry — the next poll for that PID reports it as
@@ -560,9 +605,9 @@ root-equivalent credential.
 - **Network posture.** Never expose the server to the public internet
   without TLS and a reverse proxy (nginx, Caddy, Cloudflare Tunnel). Use
   Tailscale (strongly recommended): bind to your Tailscale IP (set
-  `REMOTE_PC_MCP_HOST=100.x.x.x` in `.env`) so the listener is only
+  `host = "100.x.x.x"` in `conf.toml`) so the listener is only
   reachable from devices in your tailnet. LAN-only deployments with
-  `REMOTE_PC_MCP_HOST=0.0.0.0` are reasonable if you trust every device on
+  `host = "0.0.0.0"` are reasonable if you trust every device on
   the LAN and have a strong token; do not do this on an untrusted network.
 
 ### UI-driving tools
@@ -613,12 +658,13 @@ What is NOT verified:
 
 ## Logs and troubleshooting
 
-Two log files in the app directory:
+Two log files in the state dir (`$XDG_STATE_HOME/pcms`, else
+`~/.local/state/pcms`):
 
 | File | What's in it | Rotation |
 |------|--------------|----------|
 | `server.log` | App events + HTTP-server startup/access logs | 10 MiB × 5 |
-| `.state/run.log` | Launcher log — the server process's stdout/stderr (written by `pcms start`) | — |
+| `run.log` | Launcher log — the server process's stdout/stderr (written by `pcms start`) | — |
 
 There is no `daemon.log`: the daemon was dropped with the supervisor
 (see [CHANGELOG.md](CHANGELOG.md)).
@@ -634,17 +680,16 @@ pcms logs
 ```
 
 **Token missing / placeholder?** `pcms start` (and `pcms serve`)
-refuses with an error telling you to copy `.env.example` to `.env` and
-fill it in, or that the token is still the placeholder and to generate a
-real one with `openssl rand -hex 32`. A direct `pcms serve` launch with
-a missing token exits with
-`ERROR: REMOTE_PC_MCP_TOKEN not set. Copy .env.example → .env and
-fill it in.` — and the CLI refuses the placeholder token in both
-paths, so there is no way to serve traffic with the placeholder token.
+refuse with an error naming the config file: either there is no
+`conf.toml` yet (run `pcms init` to create it), the token is unset
+(edit the file and set `token`), or the token is still the placeholder
+(generate a real one with `openssl rand -hex 32`). The CLI refuses
+the placeholder token in both paths, so there is no way to serve
+traffic with the placeholder token.
 
 **Port in use?** `pcms start` fails with an error naming the
 configured port. Stop whatever is listening on it (or change
-`REMOTE_PC_MCP_PORT` in `.env`), then start again. Note the server itself
+`port` in `conf.toml`), then start again. Note the server itself
 retries a failed listener with backoff (see [Security](#security)), so a
 port clash can also surface as repeated rebind attempts in `server.log`.
 
@@ -667,9 +712,9 @@ include the log lines around the slow request.
 
 A few edge cases the implementation pins down explicitly:
 
-- A non-numeric `REMOTE_PC_MCP_PORT` / cap / screen-limit value fails
-  startup with a friendly message (`ERROR: <VAR> is not a valid integer:
-  <value>`) and exit code 1.
+- A wrong-typed value in `conf.toml` (e.g. `port = "abc"`) fails
+  startup with a TOML parse error naming the file, and a port above
+  65535 is rejected explicitly — both with exit code 1.
 - A request that fails *both* the bearer token check and the Host
   allowlist sees 401: auth is checked before the Host allowlist.
 - `/health` answers GET only.
