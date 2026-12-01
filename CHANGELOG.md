@@ -20,6 +20,19 @@ section (including "Migrating from 0.7.0").
   prints the token.
 - `pcms serve` / `start` with a missing `conf.toml` fail with an error
   naming the exact path and pointing at `pcms init`.
+- `pcms rotate-token`: generates a fresh token (32 random bytes from
+  the OS CSPRNG, hex), rewrites only the `token` line in `conf.toml`
+  in place (comments, other settings, and formatting preserved;
+  atomic write, file stays 0600; a malformed file is an error and is
+  left untouched), SIGHUPs a running server so it switches to the new
+  token immediately with no restart (background jobs undisturbed),
+  and verifies the new token works and the old one is rejected (401).
+  Prints the new token exactly once. With no server running it just
+  updates the file. The server reloads only the token: via SIGHUP on
+  Unix, and on every platform — including Windows, where SIGHUP does
+  not exist — via a background task that polls `conf.toml`'s mtime
+  every 2 s and reloads on change (rotation lands within ~2 s);
+  every other setting still requires a restart.
 
 ### Changed
 

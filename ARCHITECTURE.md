@@ -30,16 +30,16 @@ Dependency direction: `main` → `cli` → `server` → `mcp` → `tools` →
 |---|---|---|
 | `main` | Binary entry point only; calls `cli::run_cli` | Anything except `cli` |
 | `lib` | Module list; `SERVER_NAME` (`pc-control-mcp`) and `VERSION` (`0.8.0`) constants | — |
-| `config` | `conf.toml` (TOML) loading, defaults, XDG config/state-dir resolution, token generation, the `init` template; `config_path()` / `procs_file()` / `log_file()` paths | `server`, `cli`, `tools` |
+| `config` | `conf.toml` (TOML) loading, defaults, XDG config/state-dir resolution, token generation, the `init` template, in-place token replacement (`rotate_token_in_file`); `config_path()` / `procs_file()` / `log_file()` paths | `server`, `cli`, `tools` |
 | `auth` | Pure auth decision: bearer-token check, Host allowlist, `/health` exemption | Everything (pure function over path + headers + token + allowlist) |
-| `redact` | Pure sanitiser: home → `~`, server dir (state dir) → `<server-dir>`, token → `<token>`, 500-char cap | Everything |
+| `redact` | Sanitiser: home → `~`, server dir (state dir) → `<server-dir>`, token → `<token>`, 500-char cap; also the live token store (`token()` / `set_token()`, swapped on SIGHUP) | Everything |
 | `logging` | `tracing` setup: `server.log` (size-rotating writer, 10 MiB × 5) + stderr, `<ts> <LEVEL> <target> <msg>` local-time format | `server`, `tools` |
 | `screen` | Pure screen-space math: `scale_for`, `image_size`, `to_desktop`, round-half-to-even | Any display access |
 | `keys` | Pure keyboard event builders (`text_events`, `combo_events`, named-key table, extended-key set); Windows-only `send` (one SendInput batch) behind a cfg gate | Any display access (builders); `send` is Windows-only |
 | `process_registry` | `<state dir>/procs.json` persistence, atomic save, startup GC, liveness via `/proc` (Unix) | `server`, `tools`, `cli` |
 | `mcp` | JSON-RPC 2.0 dispatch for `POST /mcp`: `initialize`, `tools/list`, `tools/call`, `ping`, notifications; argument validation; result/error rendering | `cli` |
-| `server` | axum app (`GET /health`, `POST /mcp`), auth middleware, shared `AppState` (config, redactor, UI lock, registry), listener rebind loop, graceful shutdown | `cli` |
-| `cli` | `pcms` subcommands: `init`, `start`, `status`, `logs`, `stop`, `serve`, `restart`, `enable [--now]`, `disable`; PID-ownership guard; systemd user unit | `mcp`, `tools` (except through `server`) |
+| `server` | axum app (`GET /health`, `POST /mcp`), auth middleware (live token from the redactor), shared `AppState` (config, redactor, UI lock, registry), listener rebind loop, graceful shutdown, token reload (SIGHUP on Unix, config-file mtime watch on every platform) | `cli` |
+| `cli` | `pcms` subcommands: `init`, `start`, `status`, `logs`, `stop`, `serve`, `restart`, `rotate-token`, `enable [--now]`, `disable`; PID-ownership guard; systemd user unit | `mcp`, `tools` (except through `server`) |
 | `tools/mod` | Tool registry: the 15 `ToolDef`s (name, description, input schema), `required_args`, `dispatch`, shared arg helpers and error formatting | `cli`, `mcp` |
 | `tools/shell` | `shell_exec`; shared blocking shell runner used by screenshot capture | `cli`, `mcp` |
 | `tools/fs` | `read_file`, `write_file`, `list_directory` | `cli`, `mcp` |
@@ -253,6 +253,19 @@ discards partial output. On Windows the tree kill is `taskkill /T`
   `<state dir>/run.log` and `<state dir>/server.log`, then follows new
   output until Ctrl-C. `stop` sends SIGTERM to the process group, waits
   up to 10 s, then SIGKILLs stragglers. `restart` is `stop` then `start`.
+- `rotate-token` generates a fresh token (32 random bytes, hex) and
+  rewrites only the `token` line in `conf.toml` in place (comments,
+  other settings, and formatting preserved; atomic temp-file +
+  rename; file stays 0600; a malformed file is an error and is left
+  untouched). If a server from this config is running — started by
+  `pcms start` or by the systemd service, found via the PID-ownership
+  guard — it reloads it (SIGHUP to that PID only, never the process
+  group, on Unix; the config-file watcher on platforms without
+  SIGHUP — see §9) and verifies from inside the command that the new
+  token works and the old one is rejected (401), retrying briefly to
+  cover the watcher delay; a failed verification exits 1 and says so.
+  The new token is printed exactly once. With no server running it
+  just updates the file.
 - `enable` writes a systemd user unit to
   `~/.config/systemd/user/pcms.service` (`ExecStart=<absolute path>
   serve`, `WorkingDirectory=<state dir>`, `Restart=on-failure`,
@@ -299,6 +312,48 @@ from the old setup, if present, are ignored: loading the config prints
 a one-line stderr note and never reads them. That is deliberate — a
 shell that exports another server's variables must not leak them into
 this binary.
+
+### 9. Token rotation without restart (SIGHUP + config watch)
+
+- The live bearer token is held in the `Redactor`, not re-read from
+  `Config` per request: `Config.token` is the startup snapshot, and
+  the redactor must hold the token anyway to redact it, so it is the
+  single live token store. The auth middleware reads it via
+  `Redactor::token()`; `Redactor::set_token()` swaps it atomically
+  (a `std::sync::RwLock<String>` — no new dependency). After a swap
+  the new token is authorised and redacted, and the old token is
+  neither.
+- `AppState` and `Config` gain no new fields: their struct literals
+  are constructed in `mcp.rs` tests, so a new field would break
+  compilation there; the interior mutability lives in the redactor
+  instead.
+- Two reload triggers, one mechanism (`reload_token`, which re-reads
+  the token from the config file on the same load path as startup
+  and swaps it in). Only the token is reloaded — host, port, caps,
+  and the allowlist still require a restart. A failed reload
+  (missing/malformed file, empty token) is logged and the old token
+  keeps serving. The listener, the process registry, and in-flight
+  requests are untouched: no restart, no dropped jobs.
+- Unix fast path: `serve` spawns a background task that listens for
+  SIGHUP (tokio signal handling; registering the listener also stops
+  SIGHUP from killing the process, its default disposition). On
+  SIGHUP it reloads immediately. `rotate-token` sends SIGHUP to the
+  single server PID with a direct `libc::kill(pid, SIGHUP)` — never
+  the process group, and never `signal_pid`, which group-kills on
+  purpose for `stop`.
+- Portable path: SIGHUP does not exist on Windows, so `serve` also
+  spawns a background task on every platform that polls
+  `conf.toml`'s mtime every 2 s and reloads when it changes — this
+  is what makes rotation work on Windows, within ~2 s and with no
+  signal. The poll is a single `stat` per interval (no file contents
+  read until the mtime actually changes), and no new dependency was
+  added for it (no `notify` crate: a filesystem watcher would be
+  heavier and platform-specific in behaviour, while a 2 s poll is
+  trivially portable and the rotation latency it adds is covered by
+  `rotate-token`'s retrying verification). A rotation that arrives
+  via both triggers is harmless: `reload_token` is idempotent, so
+  the second reload swaps in the same token. A file that disappears
+  is skipped silently until it reappears with a new mtime.
 
 ## Safety model
 
@@ -370,7 +425,7 @@ dir is `$XDG_STATE_HOME/pcms` (else `~/.local/state/pcms`).
 
 Verified (implementation work, counts confirmed from the source):
 
-- **85 tests pass: 59 unit + 26 integration** (counted from the
+- **100 tests pass: 70 unit + 30 integration** (counted from the
   test attributes in `src/` and `tests/integration.rs`). Clippy
   reports zero warnings (`-D warnings`); `cargo fmt --check` is clean.
 - **Live verification with a real MCP client on port 18765** (the
@@ -378,8 +433,11 @@ Verified (implementation work, counts confirmed from the source):
 - **All 15 tools** are implemented and listed by `tools/list`;
   integration tests cover auth, host allowlist, shell/files/process/
   download/system tools, registry survival across restart,
-  concurrency (`/health` stays fast), and the `pcms
-  start`/`status`/`stop` cycle.
+  concurrency (`/health` stays fast), the `pcms
+  start`/`status`/`stop` cycle, the `pcms rotate-token` full cycle
+  (old token 401, new token works, pre-rotation background job still
+  tracked, server PID unchanged), and the config-watch reload (token
+  swapped with no SIGHUP sent, as on Windows).
 - Screenshot and input tools are covered only for behaviour that
   needs no display: the exact no-tool error, key-validation errors,
   empty text, and out-of-range coordinates.

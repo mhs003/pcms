@@ -1249,3 +1249,209 @@ async fn cli_start_status_stop_cycle() {
     let _ = std::fs::remove_dir_all(&config_home);
     let _ = std::fs::remove_dir_all(&state_home);
 }
+
+/// The `New token: ...` line printed by `pcms rotate-token`.
+fn new_token_from_stdout(stdout: &str) -> String {
+    stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("New token: "))
+        .expect("rotate-token must print the new token")
+        .trim()
+        .to_string()
+}
+
+#[tokio::test]
+async fn rotate_token_full_cycle() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let server_pid = s.child.as_ref().map(|c| c.id());
+    let old_token = s.token.clone();
+    // A background job started BEFORE the rotation must stay tracked.
+    let r = s
+        .call("start_process", json!({"command": "sleep 30"}))
+        .await;
+    let job_pid = sc(&r)["pid"].as_i64().unwrap();
+    let env = cli_env(&s.config_home, &s.state_home);
+    let conf_path = s.config_home.join("pcms").join("conf.toml");
+
+    let (ok, stdout, stderr) = run_cli_with_env(&["rotate-token"], &env);
+    assert!(ok, "pcms rotate-token failed: {stdout} {stderr}");
+    let new_token = new_token_from_stdout(&stdout);
+    assert_eq!(
+        stdout.matches(&new_token).count(),
+        1,
+        "new token must be printed exactly once: {stdout}"
+    );
+    assert_eq!(new_token.len(), 64, "new token must be 32 bytes hex");
+    assert!(new_token.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_ne!(new_token, old_token);
+    assert!(
+        !stdout.contains(&old_token),
+        "old token must not be printed: {stdout}"
+    );
+    assert!(
+        !stderr.contains(&new_token),
+        "new token must not be logged: {stderr}"
+    );
+    assert!(
+        stdout.contains("Verified"),
+        "rotate-token should report verification: {stdout}"
+    );
+    // The file holds the new token, still 0600.
+    assert_eq!(token_from_conf(&conf_path), new_token);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&conf_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "conf.toml must stay 0600 after rotation");
+    }
+    // The server process was NOT restarted: same PID, still alive.
+    assert_eq!(s.child.as_ref().map(|c| c.id()), server_pid);
+    assert!(
+        s.child.as_mut().unwrap().try_wait().unwrap().is_none(),
+        "server must still be running after rotation"
+    );
+    // Old token is dead, new token works.
+    let (status, _) = s
+        .mcp_raw(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+            Some(&old_token),
+        )
+        .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED,
+        "old token must be 401 after rotation"
+    );
+    let (status, body) = s
+        .mcp_raw(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+            Some(&new_token),
+        )
+        .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "new token must work: {body}"
+    );
+    assert!(
+        body["result"]["tools"].is_array(),
+        "tools/list must return tools: {body}"
+    );
+    // The pre-rotation background job is still tracked, with the new token.
+    s.token = new_token;
+    let r = s.call("get_process_output", json!({"pid": job_pid})).await;
+    assert_eq!(
+        sc(&r)["running"],
+        true,
+        "job started before rotation must still be tracked: {}",
+        sc(&r)
+    );
+    let r = s.call("kill_process", json!({"pid": job_pid})).await;
+    assert_eq!(sc(&r)["killed"], true);
+}
+
+#[tokio::test]
+async fn rotate_token_without_server_updates_file() {
+    let config_home = unique_dir("rotate-no-server-xdg-config");
+    let state_home = unique_dir("rotate-no-server-xdg-state");
+    let env = cli_env(&config_home, &state_home);
+    let conf_path = config_home.join("pcms").join("conf.toml");
+    let (ok, _, stderr) = run_cli_with_env(&["init"], &env);
+    assert!(ok, "pcms init failed: {stderr}");
+    // Point the generated config at a free loopback port: the template
+    // defaults to 8765, where a production server may answer /health,
+    // and this test needs nothing listening at all.
+    let port = free_port();
+    let mut conf = std::fs::read_to_string(&conf_path).unwrap();
+    conf.push_str(&format!("host = \"127.0.0.1\"\nport = {port}\n"));
+    std::fs::write(&conf_path, conf).unwrap();
+    let old_token = token_from_conf(&conf_path);
+    let (ok, stdout, stderr) = run_cli_with_env(&["rotate-token"], &env);
+    assert!(
+        ok,
+        "pcms rotate-token without a server must succeed: {stdout} {stderr}"
+    );
+    let new_token = new_token_from_stdout(&stdout);
+    assert_ne!(new_token, old_token);
+    assert_eq!(token_from_conf(&conf_path), new_token);
+    assert!(
+        stdout.contains("No server is running"),
+        "rotate-token should say no server is running: {stdout}"
+    );
+    assert!(
+        !stderr.contains(&new_token),
+        "new token must not be logged: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&config_home);
+    let _ = std::fs::remove_dir_all(&state_home);
+}
+
+#[tokio::test]
+async fn rotate_token_missing_config_fails_naming_path_and_init() {
+    let config_home = unique_dir("rotate-missing-xdg-config");
+    let state_home = unique_dir("rotate-missing-xdg-state");
+    let env = cli_env(&config_home, &state_home);
+    let conf_path = config_home.join("pcms").join("conf.toml");
+    let (ok, stdout, stderr) = run_cli_with_env(&["rotate-token"], &env);
+    assert!(!ok, "rotate-token with no config file must fail: {stdout}");
+    assert!(
+        stderr.contains(&conf_path.display().to_string()),
+        "error must name the exact config path: {stderr}"
+    );
+    assert!(
+        stderr.contains("pcms init"),
+        "error must point at pcms init: {stderr}"
+    );
+    assert!(
+        !stdout.contains("New token:"),
+        "must not print a token on failure: {stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&config_home);
+    let _ = std::fs::remove_dir_all(&state_home);
+}
+
+#[tokio::test]
+async fn config_watch_reloads_token_without_sighup() {
+    // Proves the portable reload path: rewrite conf.toml in place (as
+    // rotate-token does) WITHOUT signalling the server, and the server
+    // must still pick the new token up. This is the only reload
+    // trigger on platforms without SIGHUP.
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let server_pid = s.child.as_ref().map(|c| c.id());
+    let old_token = s.token.clone();
+    let new_token = random_token();
+    let conf_path = s.config_home.join("pcms").join("conf.toml");
+    let conf = std::fs::read_to_string(&conf_path).unwrap();
+    let new_conf = conf.replacen(&old_token, &new_token, 1);
+    assert_ne!(new_conf, conf, "test setup: token line must be replaced");
+    std::fs::write(&conf_path, new_conf).unwrap();
+    // Poll for the swap: the config watch runs every ~2 s.
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}});
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut swapped = false;
+    while Instant::now() < deadline {
+        let (status, _) = s.mcp_raw(list.clone(), Some(&new_token)).await;
+        if status == reqwest::StatusCode::OK {
+            swapped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(
+        swapped,
+        "server must pick the new token up via the config watch"
+    );
+    let (status, _) = s.mcp_raw(list, Some(&old_token)).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED,
+        "old token must be 401 after the watch reload"
+    );
+    assert_eq!(
+        s.child.as_ref().map(|c| c.id()),
+        server_pid,
+        "server must not have restarted"
+    );
+}

@@ -124,7 +124,11 @@ readable only by you (0600, directory 0700). It refuses to overwrite
 an existing file and never prints the token. Edit the file if you need
 a different host or port; `pcms init` prints the exact path it wrote.
 
-To generate a token yourself (e.g. to rotate the one in `conf.toml`):
+To rotate the token, run `pcms rotate-token` (see
+[Rotating the token](#rotating-the-token)) — it generates a fresh token,
+rewrites the `token` line in `conf.toml` in place, and reloads a running
+server with no restart. To generate a token yourself (e.g. to put in
+`conf.toml` by hand):
 
 ```bash
 # Linux / macOS
@@ -134,7 +138,10 @@ openssl rand -hex 32
 -join ((1..32) | ForEach-Object { '{0:x2}' -f (Get-Random -Maximum 256) })
 ```
 
-`conf.toml` is read once at startup; changing it requires a restart.
+`conf.toml` is read at startup; changing any setting other than the
+token requires a restart (`pcms restart`). The token is the exception:
+`pcms rotate-token` reloads it into a running server with no restart
+(see below).
 **Never commit a real token:** the config file lives outside the
 checkout and is never committed; never share a real token.
 
@@ -183,11 +190,43 @@ process started by `pcms start`:
 | `pcms status` | Reports whether the server started from this config is running (PID file + `/health`), is present but unhealthy, is responding but was not started by `pcms`, or is stopped. Exit codes: `0` running/responding, `1` process exists but `/health` is not responding, `3` stopped. |
 | `pcms stop` | Stops the server started from this config: SIGTERM to the whole process group, up to 10 s grace, then SIGKILL to any stragglers (announced on stderr). Prints `already stopped` and exits 0 when nothing is running. Never checks `/health` or the token. |
 | `pcms restart` | `stop` followed by `start`, sequentially. Restarting from stopped still starts. |
+| `pcms rotate-token` | Generate a fresh token (32 random bytes, hex), rewrite only the `token` line in `conf.toml` in place (every other setting, comment, and formatting preserved; file stays 0600), reload a running server so it switches to the new token with no restart (SIGHUP on Unix; the server's config-file watcher, within ~2 s, on platforms without SIGHUP), and verify the new token works and the old one is rejected (401). Prints the new token exactly once — save it now. With no server running it just updates the file; the new token takes effect on the next start. If the server does not pick the new token up, it exits 1 and says so. |
 | `pcms logs` | Prints the last 100 lines of `<state dir>/run.log` (launcher log) and `<state dir>/server.log` (application log), if they exist, then follows new output until Ctrl-C. Exits 1 with a hint to start the server if neither log exists. |
 | `pcms serve` | Run the server in the foreground — this is what `start` spawns detached, and what the systemd unit created by `pcms enable` runs. It is the internal/server mode, not the normal way users start the server: it does the same strict token check as `start`, but has no PID file, no health poll, and no already-running or port-in-use check (Ctrl-C stops it). |
 | `pcms enable [--now]` | Write a systemd user unit (see below) and enable it, so the server starts on login. With `--now`, also start the service immediately. |
 | `pcms disable` | Stop the systemd service and disable it. The unit file is left in place. |
 | `pcms --help` | Print help, exit 0. |
+
+### Rotating the token
+
+```bash
+pcms rotate-token
+```
+
+This generates a fresh token, rewrites only the `token` line in
+`conf.toml` in place (comments, other settings, and formatting are
+preserved byte-for-byte; the write is atomic and the file stays 0600),
+and — if a server from this config is running, whether started by
+`pcms start` or by the systemd service — reloads it so it switches to
+the new token with no restart and no dropped background jobs: SIGHUP
+on Unix (immediately), and on platforms without SIGHUP the server's
+config-file watcher, which polls `conf.toml`'s mtime every 2 s and
+picks the new token up within ~2 s. It then verifies from inside the
+command that the new token works and the old one is rejected (401),
+retrying briefly so the watcher delay is covered. The new token is
+printed exactly once: save it now, it will not be shown again. The old
+token is dead the moment the server reloads — update your MCP client to
+the new token straight away.
+
+If no server is running, `rotate-token` just updates the file and the
+new token takes effect on the next start. If the config file is missing
+it fails naming the exact path and pointing at `pcms init`; a malformed
+file is an error and is left untouched. If verification fails (the
+server did not pick the new token up) it exits 1 and says so — the new
+token is still in the file, so restart the server with `pcms restart`.
+
+Hand-editing the `token` line in `conf.toml` does NOT reload a running
+server — only `rotate-token` (or a restart) picks a changed token up.
 
 Notes on `start`:
 
