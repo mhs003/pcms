@@ -440,8 +440,8 @@ Rules that matter:
   cfg gates; the Linux paths use the platform's screenshot/input
   mechanisms instead.
 - **Startup order:** token check → process-registry garbage collection →
-  startup log line → serve. A missing token still creates `.state/` and
-  `server.log` as side effects but never opens a listener.
+  startup log line → serve. A missing token exits before any state
+  directory or log file is created and never opens a listener.
 - **Runtime files** (all under the app directory, i.e. the checkout root
   when run from the checkout):
   - `.env` — configuration
@@ -663,20 +663,21 @@ request path, so `/health` stays responsive while a slow tool runs. If
 `/health` is slow or unresponsive, check `server.log` and file an issue —
 include the log lines around the slow request.
 
-## Open questions
+## Decided behaviours
 
-A few behaviours are not yet pinned down and are recorded as open rather
-than guessed at here:
+A few edge cases the implementation pins down explicitly:
 
-- Whether a non-numeric `REMOTE_PC_MCP_PORT` / cap / screen-limit value
-  fails startup with a friendly message.
-- Whether a request that fails *both* the bearer check and the Host
-  allowlist sees 401 or 400.
-- Whether `/health` answers methods other than GET.
-- `get_process_output` edge cases for `tail_lines` of 0 or negative.
-- The exact JSON-RPC error codes/messages for malformed requests, unknown
-  methods, and argument-validation failures (hand-rolled transport; the
-  exact wire details are not yet specified).
+- A non-numeric `REMOTE_PC_MCP_PORT` / cap / screen-limit value fails
+  startup with a friendly message (`ERROR: <VAR> is not a valid integer:
+  <value>`) and exit code 1.
+- A request that fails *both* the bearer token check and the Host
+  allowlist sees 401: auth is checked before the Host allowlist.
+- `/health` answers GET only.
+- `get_process_output` clamps `tail_lines` to 0 or more; 0 returns no
+  lines.
+- JSON-RPC errors: malformed JSON -32700 (HTTP 400), request with no
+  `method` -32600, unknown method -32601, unknown tool or invalid
+  arguments -32602.
 
 ## Development
 
@@ -688,6 +689,11 @@ cargo build --release   # build target/release/pcms
 cargo test              # unit + integration tests
 cargo run -- serve      # run the server in the foreground for development
 ```
+
+For contributors and agents: [AGENTS.md](AGENTS.md) has the working rules
+(commands, safety invariants, how to add a tool or a subcommand), and
+[ARCHITECTURE.md](ARCHITECTURE.md) records the module map, design
+decisions, safety model, and what is verified vs unverified.
 
 ## License
 

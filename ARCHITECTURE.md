@@ -1,0 +1,384 @@
+# ARCHITECTURE.md — pc-control-mcp (`pcms`)
+
+Design record for `pc-control-mcp` 0.7.0: a single Rust binary, `pcms`,
+that exposes one PC's capabilities — shell, filesystem, background
+processes, system stats, screenshots, UI control, and file transfer —
+as 15 MCP tools over streamable HTTP, plus a `/health` endpoint.
+
+> Living doc: update this file (and AGENTS.md) whenever a design decision
+> changes. Where this doc and the code disagree, the code wins — fix the
+> doc and say so in the change.
+
+## Tech stack (minimal)
+
+- Rust, single binary crate (`pcms`, library + thin `main.rs`).
+- tokio (async runtime) + axum (HTTP routing) for the server.
+- clap (derive) for the `pcms` CLI.
+- serde / serde_json for the JSON-RPC wire format.
+- No MCP framework crate: the JSON-RPC layer is hand-rolled (see
+  "Design decisions").
+
+## Module map
+
+Dependency direction: `main` → `cli` → `server` → `mcp` → `tools` →
+`{config, redact, process_registry}`. `screen`, `keys`, `redact`, and
+`auth` are leaf modules with no platform-specific dependencies.
+
+| Module | Owns | Must NOT depend on |
+|---|---|---|
+| `main` | Binary entry point only; calls `cli::run_cli` | Anything except `cli` |
+| `lib` | Module list; `SERVER_NAME` (`pc-control-mcp`) and `VERSION` (`0.7.0`) constants | — |
+| `config` | Env / `.env` loading, defaults, app-dir resolution (`REMOTE_PC_MCP_HOME`, else cwd), `state_dir()` / `procs_file()` / `log_file()` paths | `server`, `cli`, `tools` |
+| `auth` | Pure auth decision: bearer-token check, Host allowlist, `/health` exemption | Everything (pure function over path + headers + token + allowlist) |
+| `redact` | Pure sanitiser: home → `~`, app dir → `<server-dir>`, token → `<token>`, 500-char cap | Everything |
+| `logging` | `tracing` setup: `server.log` (size-rotating writer, 10 MiB × 5) + stderr, `<ts> <LEVEL> <target> <msg>` local-time format | `server`, `tools` |
+| `screen` | Pure screen-space math: `scale_for`, `image_size`, `to_desktop`, round-half-to-even | Any display access |
+| `keys` | Pure keyboard event builders (`text_events`, `combo_events`, named-key table, extended-key set); Windows-only `send` (one SendInput batch) behind a cfg gate | Any display access (builders); `send` is Windows-only |
+| `process_registry` | `.state/procs.json` persistence, atomic save, startup GC, liveness via `/proc` (Unix) | `server`, `tools`, `cli` |
+| `mcp` | JSON-RPC 2.0 dispatch for `POST /mcp`: `initialize`, `tools/list`, `tools/call`, `ping`, notifications; argument validation; result/error rendering | `cli` |
+| `server` | axum app (`GET /health`, `POST /mcp`), auth middleware, shared `AppState` (config, redactor, UI lock, registry), listener rebind loop, graceful shutdown | `cli` |
+| `cli` | `pcms` subcommands: `start`, `status`, `logs`, `stop`, `serve`, `restart`, `enable [--now]`, `disable`; PID-ownership guard; systemd user unit | `mcp`, `tools` (except through `server`) |
+| `tools/mod` | Tool registry: the 15 `ToolDef`s (name, description, input schema), `required_args`, `dispatch`, shared arg helpers and error formatting | `cli`, `mcp` |
+| `tools/shell` | `shell_exec`; shared blocking shell runner used by screenshot capture | `cli`, `mcp` |
+| `tools/fs` | `read_file`, `write_file`, `list_directory` | `cli`, `mcp` |
+| `tools/process` | `start_process`, `get_process_output`, `kill_process`; in-memory child-handle map; descendant walk + tree kills | `cli`, `mcp` |
+| `tools/download` | `download_file` (streaming, capped) | `cli`, `mcp` |
+| `tools/screen` | `take_screenshot`, `click`, `move_mouse`, `scroll`; live desktop geometry; capture chain | `cli`, `mcp` |
+| `tools/input` | `type_text`, `press_key`; wires `keys` builders to the platform sender | `cli`, `mcp` |
+| `tools/system` | `system_info` (OS / CPU / RAM / GPU) | `cli`, `mcp` |
+
+The 15 tools, in registration order: `shell_exec`, `read_file`,
+`write_file`, `list_directory`, `system_info`, `start_process`,
+`get_process_output`, `kill_process`, `download_file`,
+`take_screenshot`, `click`, `move_mouse`, `type_text`, `press_key`,
+`scroll`.
+
+## Design decisions
+
+Each decision states the rationale on its own merits and the alternative
+that was rejected.
+
+### 1. Single binary with subcommands — no separate supervisor, no shell launcher
+
+`pcms` is one binary that is both the server and its own launcher:
+`serve` runs the server in the foreground, `start` spawns `serve`
+detached, and the rest of the CLI manages that process. There is no
+daemon/supervisor process and no shell-script launcher.
+
+- Why: one artifact to build, install, and reason about; process
+  management is explicit (`start`/`stop`/`status`, PID file +
+  ownership guard) instead of hidden inside a watchdog; a crash does
+  not restart anything silently, so a failure is visible in the logs
+  instead of looping.
+- Rejected: a separate supervisor process — an extra process to
+  install, monitor, and debug, for a server whose only restart
+  requirement is opt-in start-on-login (handled by systemd, see §7);
+  and a shell launcher — shell is fragile for PID tracking, health
+  polling, and signal handling, and would be a second thing to ship
+  alongside the binary.
+
+### 2. Hand-rolled JSON-RPC 2.0 on axum — no MCP framework crate
+
+The transport is a small hand-written JSON-RPC 2.0 dispatcher over
+axum, not an MCP framework crate. The server is stateless: every
+request is self-contained, responses are single JSON payloads, never
+streams.
+
+- Why: exact control over the wire format — the `initialize` result
+  shape, the `tools/list` schemas, and the error codes — with no
+  session state that can go stale between requests. The surface is
+  small (five methods), so the dispatcher is ~360 lines and fully
+  covered by tests.
+- Rejected: an MCP framework crate — it would own the wire format and
+  session handling, so any mismatch in schemas or error shapes would
+  have to be worked around inside the framework instead of fixed in
+  one place.
+
+Wire contract (as implemented in `mcp.rs`):
+
+- `initialize` echoes the client's `protocolVersion` when present,
+  else `2024-11-05`; capabilities are `{"tools": {}}`; `serverInfo`
+  is `{name: "pc-control-mcp", version: "0.7.0"}`.
+- `tools/list` returns the 15 tool definitions from `tools/mod.rs`.
+- `tools/call` validates required arguments first: unknown tool →
+  `-32602 Unknown tool: <name>`; missing/invalid required argument →
+  `-32602 Invalid params: missing or invalid argument '<name>'`.
+- Unknown method → `-32601`; malformed JSON → `-32700` (HTTP 400);
+  request with no `method` → `-32600`.
+- A tool failure is an `isError: true` result carrying
+  `{"error": ...}`, NOT a JSON-RPC error. Most tool failures are
+  instead a successful result whose dict carries an `"error"` key
+  (`isError` stays false); the exception is `shell_exec` with a
+  nonexistent `working_dir`, which is an `isError` result because the
+  spawn failure happens before the tool body runs.
+- Dict results are returned as one text content block containing the
+  JSON plus `structuredContent`. `take_screenshot` is the only
+  non-dict tool: one JPEG image block plus one JSON text block, no
+  `structuredContent`.
+- Notifications (requests with no `id`, e.g.
+  `notifications/initialized`) get HTTP 202 with an empty body.
+- Only `POST /mcp` is routed. The axum default body limit is disabled
+  so a legitimate 50 MB `write_file` payload is not rejected with 413
+  before the handler sees it; the per-tool caps enforce the limits.
+
+### 3. tokio + axum
+
+- Why: the server is I/O-bound (HTTP + subprocess management) with a
+  small amount of genuinely blocking work; tokio gives one runtime for
+  the listener, the health probe, and the tool handlers, and axum gives
+  routing + middleware without a framework's opinions about sessions.
+- Rejected: a synchronous threaded HTTP server — it would need a
+  hand-rolled thread pool and connection handling for the same result,
+  and blocking tool work would still need the same `spawn_blocking`
+  discipline.
+
+### 4. Blocking work on `spawn_blocking` — never on the async runtime
+
+Subprocess spawn/wait/pipe-draining, file I/O, screenshot capture and
+resize, and the 1-second CPU sample in `system_info` all run on
+blocking threads.
+
+- Why: a blocked async worker stalls every other request, including
+  `GET /health`, which must stay responsive while a slow tool runs.
+  The integration test `concurrency_health_stays_fast` pins this:
+  `/health` stays fast while tools are running.
+- Rejected: running blocking calls inline in async handlers — simpler
+  to write, but one slow `shell_exec` or `system_info` call would
+  freeze the whole server.
+
+### 5. Process-registry persistence: `procs.json`, atomic save, GC, reap-after-read
+
+Background processes started by `start_process` are tracked in
+`<app dir>/.state/procs.json` (keys are PID strings; values hold pid,
+command, stdout/stderr temp-file paths, `started_at`). Saves are
+atomic — serialise to `procs.tmp`, then rename onto `procs.json` — so
+a crash mid-write never leaves a half-written registry. Missing or
+corrupt JSON loads as an empty registry.
+
+- Startup GC (`serve` only): entries whose PIDs are dead — zombies
+  count as dead — are dropped and their temp files deleted; the file
+  is re-saved only if something was dropped.
+- Reap after read: once `get_process_output` has returned a dead
+  process's final output, the entry and its temp files are removed;
+  the next call for that PID reports "not tracked".
+- The in-memory child-handle map (`tools/process.rs`, never
+  persisted) is what lets `get_process_output` report an exit code;
+  after a server restart there is no handle, so the exit code stays
+  `null` for a pre-restart job.
+- Why this shape: the registry must survive a server restart (a
+  restart must not orphan tracked jobs — pinned by the
+  `restart_resilience_registry_survives` test), but it must never
+  block startup or corrupt on crash; atomic rename + lenient load +
+  GC gives both.
+- Rejected: keeping the registry only in memory (a restart would lose
+  every tracked job), and writing `procs.json` in place (a crash
+  mid-write would corrupt it).
+
+Kill semantics: `kill_process` on a tracked PID kills the whole tree
+(descendants deepest-first, then the root: SIGTERM, wait 5 s, SIGKILL
+survivors, wait 5 s); on an untracked PID it kills only that PID.
+`shell_exec` on timeout kills the whole tree with SIGKILL and
+discards partial output. On Windows the tree kill is `taskkill /T`
+(`/F` for the force path).
+
+### 6. Platform backends (Linux / Windows, cfg-gated)
+
+- **Input (Linux):** enigo drives mouse and keyboard; key names are
+  validated through the pure `keys::combo_events` table first, so an
+  unknown key fails before any display is touched, and combos are
+  replayed by virtual-key code (down in order, up in reverse).
+  `type_text` with `interval > 0` types one character at a time;
+  `interval <= 0` sends the whole string as one burst.
+- **Input (Windows):** `keys::send` sends the whole combo/text as one
+  SendInput batch; text uses Unicode events so characters type as
+  themselves. Per-monitor DPI awareness v2 (falling back to v1) is set
+  at `serve` startup so screenshots and cursor movement use true
+  physical pixels.
+- **Screenshot (Linux):** capture chain `scrot` → `gnome-screenshot
+  -f` → `import -window root`, first exit-0 wins, each attempt with a
+  10 s timeout; if none succeeds the exact error is `No screenshot
+  tool found. On Linux install scrot: sudo apt install scrot`. The
+  captured image is resized with Lanczos3 to the image size and
+  encoded as JPEG quality 80. Desktop geometry on Linux is the
+  primary display (`enigo::main_display`, `left`/`top` always 0).
+- **Screenshot (Windows):** GDI BitBlt capture of the whole virtual
+  desktop, saved as PNG; geometry comes from `GetSystemMetrics`
+  (`left`/`top` may be negative on multi-monitor hosts).
+- **Shell:** `sh -c` on Linux, `cmd.exe /C` on Windows.
+- Why cfg-gated backends instead of one abstraction: the platforms
+  genuinely differ (SendInput batching, GDI capture, virtual-desktop
+  geometry), and a single abstraction would hide those differences
+  behind a leaky interface. The pure parts (`screen`, `keys` builders)
+  are shared and unit-tested on every platform; only the thin
+  platform senders/capturers are gated.
+- Known Linux caveat, by design: geometry is the primary display
+  while capture covers the whole screen, so on a multi-monitor Linux
+  host the geometry and the capture can disagree and clicks may be
+  mis-mapped. The screenshot info block carries a `warning` when the
+  captured size differs from the desktop size.
+- Scroll sign: positive means up on both platforms. enigo's Linux
+  scroll is inverted relative to that (positive scrolls down), so
+  Linux negates the amount; Windows passes it as-is (enigo applies
+  the ×120 wheel-delta scaling internally).
+
+### 7. CLI design: `serve` is the server, `start` is a launcher
+
+- `serve` runs the MCP server in the foreground. Startup order:
+  config load → strict token check (missing AND placeholder refused)
+  → state-dir creation → logging init → registry load + GC → serve.
+  A refused token therefore leaves no log or state side effects and
+  never opens a listener.
+- `start` spawns `pcms serve` detached (own process group, cwd = app
+  dir, stdin `/dev/null`, stdout/stderr appended to
+  `.state/run.log`, PID in `.state/run.pid`) and polls `/health` for
+  ~20 s (80 × 250 ms). It refuses a second instance, refuses when the
+  port is already in use, and on failure prints the last 20 lines of
+  `.state/run.log`, stops the process if still alive, removes the PID
+  file, and exits 1. `start` does not build the binary.
+- The PID-ownership guard (`is_our_pid`) counts a PID as this server
+  only if it is alive, its process name is `pcms`, its command line
+  points at this checkout's `pcms` binary, and (on Unix) its working
+  directory is this app dir — so a server from another home on the
+  same host is never stopped by this home's `stop`.
+- `status` exits 0 (running), 1 (process exists but `/health` is not
+  responding), 3 (stopped). `logs` prints the last 100 lines of
+  `.state/run.log` and `server.log`, then follows new output until
+  Ctrl-C. `stop` sends SIGTERM to the process group, waits up to 10 s,
+  then SIGKILLs stragglers. `restart` is `stop` then `start`.
+- `enable` writes a systemd user unit to
+  `~/.config/systemd/user/pcms.service` (`ExecStart=<absolute path>
+  serve`, `EnvironmentFile=<app dir>/.env`,
+  `WorkingDirectory=<app dir>`, `Restart=on-failure`,
+  `RestartSec=5s`), runs `systemctl --user daemon-reload` + `enable`,
+  and with `--now` also starts the service. `disable` stops and
+  disables it, leaving the unit file in place. Lingering is never
+  changed by `pcms`; it only prints a hint when lingering is off.
+- Why systemd for start-on-login instead of a built-in supervisor:
+  restart-on-crash and start-on-login are the operating system's job;
+  a supervisor inside `pcms` would duplicate systemd badly (and
+  `start` explicitly does not restart crashes — a crash is visible,
+  not hidden). Start-on-login stays opt-in: without `enable`, a
+  reboot or logout ends the server.
+- Rejected: a built-in daemon/supervisor with crash restart and
+  takeover of unsupervised servers — more code, more hidden state,
+  and silent restarts mask failures.
+
+### 8. Configuration: env wins, then `.env`, then defaults
+
+Resolution per variable: a value set in the environment (when present, even if
+empty) wins over `.env`, which wins over the built-in default. The
+`.env` file is parsed, never sourced: last matching line wins, one
+leading/trailing quote pair stripped, inline comments NOT stripped.
+Missing `.env` is silently ignored. App dir is `REMOTE_PC_MCP_HOME`
+when set and non-empty, else the current directory.
+
+Defaults: bind `0.0.0.0`, port `8765`, no Host allowlist (protection
+off), caps as listed in AGENTS.md. A non-numeric numeric variable
+fails startup fast with `ERROR: <VAR> is not a valid integer:
+<value>` and exit code 1; a port above 65535 is rejected explicitly
+instead of being silently truncated.
+
+## Safety model
+
+**Threat model: the bearer token is root-equivalent on the host.**
+`shell_exec` runs arbitrary commands as the user that started the
+server; `read_file` / `write_file` can read and write anything that
+user can; the UI tools can click and type into any window. Anyone
+holding the token has that power by design — there is no sandboxing,
+no path allowlist, and no per-tool permission model. The server
+deliberately does not protect against a token holder: it protects the
+token itself.
+
+What the server does protect:
+
+- **Authentication:** bearer token on every route except `GET
+  /health`, constant-time comparison, `Bearer ` prefix case-sensitive.
+  Auth is checked before the Host allowlist (both failing → 401).
+- **Host allowlist (optional, off by default):**
+  `REMOTE_PC_MCP_ALLOWED_HOSTS` non-empty rejects Host headers not on
+  the list (400 `{"error": "Invalid Host header"}`). Off by default
+  because the intended use is a private network where the hostname
+  varies.
+- **Redaction:** token, home directory, and app directory are
+  scrubbed from client-facing errors and logs, capped at 500
+  characters. Order matters (home first — it is a prefix of the app
+  dir). The token is only redacted when non-empty.
+- **Resource caps:** shell timeout, read/write/download byte caps,
+  screenshot size caps (see AGENTS.md). `download_file` streams in
+  8 KiB chunks, never writes the over-cap chunk, and deletes the
+  partial file on the cap path; it never sends an `Authorization`
+  header to the download target. `take_screenshot` delay is capped at
+  10 s.
+- **Plain HTTP, no TLS:** the server speaks plain HTTP. It is intended
+  for a private network behind a strong token — never expose it
+  directly to the public internet.
+- **`/health` is unauthenticated by design:** it answers liveness
+  only (`{"status": "ok", "server": "pc-control-mcp", "version":
+  "0.7.0"}`) and reveals nothing else.
+- **Logging discipline:** `server.log` rotates at 10 MiB × 5 backups
+  and never contains the token (redaction); command text is logged
+  raw, truncated to 200 chars — never put a secret in a command.
+
+What the server deliberately does NOT protect against:
+
+- A token holder running arbitrary commands, reading/writing any file
+  the server user can reach, or driving the UI — that is the tool set.
+- A caller that already has the token exfiltrating it further; token
+  custody is the operator's job (`.env` only, never committed, never
+  shared).
+- Network-level attackers if the operator exposes the plain-HTTP port
+  publicly. The Host allowlist is not a substitute for network
+  isolation.
+
+## Runtime files (all under the app directory)
+
+| File | Contents |
+|---|---|
+| `.env` | Configuration, including the token (git-ignored, never committed) |
+| `server.log` (+ `.1` … `.5`) | App + HTTP-server log, 10 MiB rotation, 5 backups |
+| `.state/procs.json` | Background-process registry |
+| `.state/procs.tmp` | Transient atomic-write temp file |
+| `.state/run.pid` | PID file written by `pcms start` (not the server) |
+| `.state/run.log` | Launcher log: the server process's stdout/stderr |
+
+## What is verified vs explicitly unverified
+
+Verified (implementation work, counts confirmed from the source):
+
+- **79 tests pass: 55 unit + 24 integration** (counted from the
+  test attributes in `src/` and `tests/integration.rs`). Clippy
+  reports zero warnings (`-D warnings`); `cargo fmt --check` is clean.
+- **Live verification with a real MCP client on port 18765** (the
+  production port 8765 was never used for testing).
+- **All 15 tools** are implemented and listed by `tools/list`;
+  integration tests cover auth, host allowlist, shell/files/process/
+  download/system tools, registry survival across restart,
+  concurrency (`/health` stays fast), and the `pcms
+  start`/`status`/`stop` cycle.
+- Screenshot and input tools are covered only for behaviour that
+  needs no display: the exact no-tool error, key-validation errors,
+  empty text, and out-of-range coordinates.
+
+Explicitly unverified — do not claim otherwise:
+
+- **Windows paths: never compiled or run.** The cross-check
+  (`cargo check --target x86_64-pc-windows-gnu`) could not run on the
+  build host — the mingw cross-compiler (`x86_64-w64-mingw32-gcc`) is
+  not installed — and no Windows smoke run has been done. SendInput
+  batching, per-monitor DPI awareness, virtual-desktop geometry, GDI
+  capture, and `cmd.exe` shell behaviour are intended behaviours
+  recorded from the implementation, not verified results.
+- **Screenshot capture/resize never exercised live.** No capture tool
+  (`scrot`, `gnome-screenshot`, `import`) is installed on the build
+  host, so only the no-tool error path has been tested; the capture
+  chain, resize, and JPEG encoding have not run.
+- **enigo input never driven against a live X server.** Integration
+  tests assert validation errors only; no click, keypress, or typed
+  text has been delivered to a real display.
+- **`pcms enable` / `disable` end-to-end not exercised.** No unit file
+  has been written or started. Note: `systemctl --user` DOES respond
+  on the workstation (systemd 262), so this is testable — it simply
+  has not been tested yet.
+- **`pcms logs` and `pcms restart` have no automated test** (the
+  `start`/`status`/`stop` cycle is the only CLI path covered by
+  integration tests).
