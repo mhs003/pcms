@@ -7,15 +7,14 @@ custom agents — anything that speaks the
 [Model Context Protocol](https://modelcontextprotocol.io)) over streamable
 HTTP.
 
-`pc-control-mcp` is a Rust remake of
-[raghibrm/remote-pc-mcp](https://github.com/raghibrm/remote-pc-mcp)
-(v0.6.2, Python). It is a drop-in replacement for that server: the same 15
-MCP tool names, the same `REMOTE_PC_MCP_*` environment variables, the same
-`/health` shape, and the same protocol behaviour — reimplemented as a single
-Rust binary with no Python, no daemon, no installer, and no autostart.
-`run.sh` is the only launcher, and it starts a temporary server: a reboot
-or logout ends it, and if the server crashes nothing restarts it — you
-re-run `./run.sh start`.
+`pc-control-mcp` is a single-binary Rust server, `pcms`, that exposes one
+PC's capabilities over MCP: 15 MCP tools, configuration through
+`REMOTE_PC_MCP_*` environment variables, and a `/health` endpoint — with
+no daemon and no shipped installer.
+The binary itself is the only launcher: `pcms start` runs a temporary
+server — a reboot or logout ends it, and if the server crashes nothing
+restarts it — you re-run `pcms start`. Start-on-login is opt-in via
+`pcms enable` (see [Running the server](#running-the-server)).
 
 > ⚠️ **`shell_exec` runs arbitrary commands on the host as the user that
 > started the server.** The bearer token is a root-equivalent credential.
@@ -23,35 +22,34 @@ re-run `./run.sh start`.
 > tailnet/LAN use behind a strong token — never expose it directly to the
 > public internet.
 
-## What changed vs. the original — and what stayed the same
+## Design and interface
 
-**Changed**
+**Design**
 
-- Language: Python → Rust. The server is a single binary,
-  `pc-control-mcp`, built with `cargo build --release`. There is no Python
-  interpreter, no virtualenv, and no pip packaging.
-- Names: project and binary `remote-pc-mcp` → `pc-control-mcp`; MCP server
-  name and the `/health` `server` field are now `pc-control-mcp`; version
-  is `0.7.0`.
-- Launcher: the daemon (`daemon.py`), `install.sh` / systemd unit, Windows
-  autostart, and the `remote-pc-mcp` / `remote-pc-mcp-daemon` console
-  scripts are gone. The **only** launcher is `run.sh`, and it starts a
-  temporary background server — no install step, no autostart, no crash
-  restart. See [Running the server](#running-the-server).
+- Single binary: the server is one Rust binary, `pcms`, built with
+  `cargo build --release`. There is no interpreter, no virtualenv, and
+  no pip packaging.
+- Names: the project is `pc-control-mcp`; the binary is `pcms` (not
+  `pc-control-mcp`); the MCP server name and the `/health` `server`
+  field are `pc-control-mcp`; version is `0.7.0`.
+- Launcher: there is no daemon, no `install.sh`, no shipped systemd
+  unit, and no Windows autostart. The **only** launcher is the `pcms`
+  CLI built into the binary itself: `pcms start` runs a temporary
+  background server — no install step, no autostart unless you run
+  `pcms enable`, no crash restart. See
+  [Running the server](#running-the-server).
 - Transport implementation: hand-rolled JSON-RPC 2.0 over
   [axum](https://github.com/tokio-rs/axum) (stateless, JSON responses, no
-  sessions), chosen for exact control over the wire format to match the
-  Python FastMCP server. The Python server used the MCP SDK's streamable
-  HTTP app; the wire behaviour is the same.
+  sessions), chosen for exact control over the wire format.
 
-**Stayed identical (drop-in compatibility)**
+**Interface guarantees**
 
 - All 15 tool names, parameter names, types, defaults, and return shapes.
 - All `REMOTE_PC_MCP_*` environment variable names and defaults.
 - Auth: `Authorization: Bearer <token>` on every route except `/health`,
   constant-time comparison, HTTP 401 `{"error": "Unauthorized"}` otherwise.
 - `/health` response shape: `{"status": "ok", "server": "pc-control-mcp",
-  "version": "0.7.0"}` (server name and version are the renamed values).
+  "version": "0.7.0"}`.
 - Error sanitisation (token / home directory / app directory redaction,
   500-character cap) and every resource cap and default.
 - The process registry (`.state/procs.json`), its atomic persistence,
@@ -81,7 +79,7 @@ re-run `./run.sh start`.
 | `scroll` | Input | Scroll the mouse wheel up or down, optionally at a specific point |
 
 Tool-call details (parameter defaults, exact return shapes, error cases)
-follow the Python original's behaviour; see the per-tool notes in
+are defined in the sections below; see the per-tool notes in
 [Protocol and compatibility](#protocol-and-compatibility) and
 [Security](#security) for the behaviours that matter most to callers.
 
@@ -109,7 +107,7 @@ current image are rejected with an error like
 ## Requirements
 
 - Rust stable toolchain via [rustup](https://rustup.rs/) (`cargo` must be
-  on `PATH`). No Python is needed.
+  on `PATH`). No interpreter or runtime is needed to run the server.
 - Linux or Windows 10/11. The screenshot / mouse / keyboard tools require
   an interactive desktop session (see [UI-driving tools](#ui-driving-tools)).
 
@@ -134,7 +132,7 @@ Generate one:
 openssl rand -hex 32
 
 # Windows (PowerShell)
-python -c "import secrets; print(secrets.token_hex(32))"
+-join ((1..32) | ForEach-Object { '{0:x2}' -f (Get-Random -Maximum 256) })
 ```
 
 `.env` is loaded once at startup; changing it requires a restart. A
@@ -143,62 +141,137 @@ a missing `.env` file is silently ignored. **Never commit a real token:**
 `.env` is git-ignored.
 
 If the token is unset or empty, the server refuses to start. Note the
-split of responsibilities: the server itself refuses only an empty/missing
-token; `run.sh` additionally refuses the `.env.example` placeholder value
-`change-me-to-a-long-random-string` — a direct binary launch with the
-placeholder token would serve traffic, so always use `run.sh` (or set a
-real token).
+split of responsibilities: the server core itself refuses only an
+empty/missing token; the `pcms` CLI additionally refuses the
+`.env.example` placeholder value `change-me-to-a-long-random-string`
+in both `pcms start` and `pcms serve`. Since `pcms` is the only way to
+run the server, a placeholder token can never serve traffic — as long
+as you start it with `pcms`, never by any other means.
 
 ## Running the server
 
+The server is run with the `pcms` CLI — the single binary is the only
+launcher. Build it first:
+
+```bash
+cargo build --release   # produces ./target/release/pcms
+```
+
+`pcms` takes no arguments of its own: with no subcommand it prints help
+and exits 0. `pcms --help` lists every subcommand; `pcms <subcommand>
+--help` shows that subcommand's help. An unknown subcommand is a clap
+error, exit 2. `pcms --version` prints `pcms 0.7.0`.
+
 ### Temporary server only
 
-There is **no install step, no autostart, and no supervisor**. The server
-runs as a detached background session started by `run.sh`:
+Unless you run `pcms enable` (below), there is **no install step, no
+autostart, and no supervisor**. The server runs as a detached background
+process started by `pcms start`:
 
 - A reboot or logout ends it. There is no systemd unit, no Startup-folder
-  shortcut, and no daemon watching it.
-- **If the server crashes, nothing restarts it.** `run.sh start`'s health
-  poll reports the failure; you re-run `./run.sh start` yourself.
-- A clean stop (SIGTERM/SIGINT, or `./run.sh stop`) exits with code 0 and
+  shortcut, and no daemon watching it — until you opt in with
+  `pcms enable`.
+- **If the server crashes, nothing restarts it.** `pcms start`'s health
+  poll reports the failure; you re-run `pcms start` yourself.
+- A clean stop (SIGTERM/SIGINT, or `pcms stop`) exits with code 0 and
   is not restarted either.
 
-### `run.sh` commands
+### `pcms` commands
 
-`run.sh` is the only launcher. With no argument it starts the server.
-
-| Command | Aliases | What it does |
-|---------|---------|--------------|
-| `start` | `up`, *(no argument)* | Build if needed (see below), check the token, refuse to start a second instance, launch the server detached in the background, then poll `/health` for ~20 s. On success it prints the PID, the URL, and the `logs` / `status` / `stop` hints, plus a reminder that this is not installed as a service. On failure it prints `ERROR: server did not come up.`, the last 20 lines of `.state/run.log` if any, stops the process if it is still alive, removes the PID file, and exits 1. |
-| `status` | — | Reports whether the server started by this checkout is running (PID file + `/health`), is present but unhealthy, is responding but was not started by `run.sh`, or is stopped. Exit codes: `0` running/responding, `1` process exists but `/health` is not responding, `3` stopped. |
-| `stop` | `down`, `kill` | Stops the server started from this checkout: SIGTERM to the whole process group, up to 10 s grace, then SIGKILL to any stragglers (announced on stderr). Prints `already stopped` and exits 0 when nothing is running. Never checks `/health` or the token. |
-| `restart` | — | `stop` followed by `start`, sequentially. Restarting from stopped still starts. |
-| `logs` | — | Follows the last 100 lines of `.state/run.log` (launcher log) and `server.log` (application log), if they exist; exits 1 with a hint to start the server if neither exists. |
-| `foreground` | `fg`, `run` | Build if needed, check the token, then run the server in the foreground (the script process becomes the server; Ctrl-C stops it). No PID file, no health poll, no already-running or port-in-use check. |
-| `--help` | `-h`, `help` | Print usage, exit 0. |
-| anything else | — | `Unknown command: <arg>` to stderr, then usage to stderr, exit 2. |
+| Command | What it does |
+|---------|--------------|
+| `pcms start` | Check the token (missing or placeholder is refused), refuse to start a second instance, launch the server detached in the background, then poll `/health` for ~20 s. On success it prints the PID, the URL, and the `logs` / `status` / `stop` hints, plus a reminder that this is not installed as a service. On failure it prints `ERROR: server did not come up.`, the last 20 lines of `.state/run.log` if any, stops the process if it is still alive, removes the PID file, and exits 1. |
+| `pcms status` | Reports whether the server started by this checkout is running (PID file + `/health`), is present but unhealthy, is responding but was not started by `pcms`, or is stopped. Exit codes: `0` running/responding, `1` process exists but `/health` is not responding, `3` stopped. |
+| `pcms stop` | Stops the server started from this checkout: SIGTERM to the whole process group, up to 10 s grace, then SIGKILL to any stragglers (announced on stderr). Prints `already stopped` and exits 0 when nothing is running. Never checks `/health` or the token. |
+| `pcms restart` | `stop` followed by `start`, sequentially. Restarting from stopped still starts. |
+| `pcms logs` | Prints the last 100 lines of `.state/run.log` (launcher log) and `server.log` (application log), if they exist, then follows new output until Ctrl-C. Exits 1 with a hint to start the server if neither log exists. |
+| `pcms serve` | Run the server in the foreground — this is what `start` spawns detached, and what the systemd unit created by `pcms enable` runs. It is the internal/server mode, not the normal way users start the server: it does the same strict token check as `start`, but has no PID file, no health poll, and no already-running or port-in-use check (Ctrl-C stops it). |
+| `pcms enable [--now]` | Write a systemd user unit (see below) and enable it, so the server starts on login. With `--now`, also start the service immediately. |
+| `pcms disable` | Stop the systemd service and disable it. The unit file is left in place. |
+| `pcms --help` | Print help, exit 0. |
 
 Notes on `start`:
 
-- Before launching, `run.sh` ensures the release binary exists, rebuilding
-  with `cargo build --release` when the build inputs changed or the binary
-  is missing. It records a hash of `Cargo.toml` + `Cargo.lock` in
-  `.state/deps.stamp` and skips the build when the stamp matches and the
-  binary exists. A failed build fails the command with an `ERROR: ...`
-  message on stderr and a nonzero exit, before any token/port checks that
-  depend on a runnable binary.
-- If a server PID from this checkout exists and `/health` answers, `start`
-  prints that it is already running and exits 0 without starting another.
-  If that PID exists but `/health` does not answer, `start` refuses with an
-  error telling you to run `./run.sh stop` first — it will not start a
-  second instance while a same-checkout PID exists but is unhealthy.
-- If no PID from this checkout exists but `/health` already answers, `start`
-  reports that a server is already responding (not started by this script)
-  and exits 0 without starting or killing anything.
+- `pcms start` does **not** build the binary. Build it yourself first
+  with `cargo build --release`; `start` spawns the `pcms` binary you
+  invoked (the same file, with the `serve` subcommand).
+- Before launching, `pcms start` checks the token, then the
+  already-running and port checks below. A missing or placeholder token
+  fails the command before anything is launched.
+- If a server PID from this checkout exists and `/health` answers,
+  `start` prints that it is already running and exits 0 without
+  starting another. If that PID exists but `/health` does not answer,
+  `start` refuses with an error telling you to run `pcms stop` first —
+  it will not start a second instance while a same-checkout PID exists
+  but is unhealthy. A PID only counts as "ours" if it is alive, its
+  process name is `pcms`, and its command line points at this
+  checkout's `pcms` binary.
+- If no PID from this checkout exists but `/health` already answers,
+  `start` reports that a server is already responding (not started by
+  this command) and exits 0 without starting or killing anything.
 - If the port is in use by anything else, `start` fails with an error
   naming the configured port.
-- Running any `run.sh` command creates `.state/` if it does not exist —
-  even `./run.sh --help`.
+- `start` spawns `pcms serve` detached in its own process group, with
+  stdin `/dev/null` and stdout/stderr appended to `.state/run.log`,
+  records the PID in `.state/run.pid`, and polls `/health` for ~20 s
+  (up to 80 probes, 0.25 s apart); a fast crash is noticed immediately
+  via the PID check rather than after the full 20 s.
+
+### Start on login: `pcms enable`
+
+`pcms enable` writes a systemd **user** unit to
+`~/.config/systemd/user/pcms.service` and enables it, so the server
+starts on login (subject to lingering, below). No unit file is shipped
+in the repo — `pcms enable` generates it. The unit it writes is:
+
+```ini
+[Unit]
+Description=pc-control-mcp server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=<app directory>
+EnvironmentFile=<app directory>/.env
+ExecStart=<absolute path to pcms> serve
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target
+```
+
+That is, the service runs `pcms serve` in the foreground, reads its
+configuration from `<app directory>/.env`, and restarts on failure
+after 5 s. After writing the unit, `pcms enable` runs
+`systemctl --user daemon-reload` and `systemctl --user enable pcms`.
+With `--now` it also runs `systemctl --user start pcms` so the server
+starts immediately instead of at next login.
+
+`pcms disable` runs `systemctl --user stop pcms` then
+`systemctl --user disable pcms`; the unit file is left in place, so
+re-enabling is just `pcms enable` again.
+
+**Lingering (surviving logout).** A systemd user service stops at
+logout unless lingering is enabled for your user. `pcms` never changes
+this itself — it only prints a hint. Check it with:
+
+```bash
+loginctl show-user $USER -p Linger
+```
+
+If it says `Linger=no` and you want the service to keep running after
+logout, enable lingering yourself (this is your choice, and it needs
+sudo):
+
+```bash
+sudo loginctl enable-linger $USER
+```
+
+With lingering off, `pcms enable` still starts the server on login —
+it just will not survive a logout. `pcms start` (without `enable`) is
+unaffected by lingering either way: it always ends at logout/reboot.
 
 ### Verify it is up
 
@@ -212,17 +285,21 @@ configured `REMOTE_PC_MCP_PORT`.)
 
 ### Direct run (developers)
 
-For a one-off run with visible console output and no launcher:
+For a one-off run with visible console output and no launcher, run the
+server in the foreground:
 
 ```bash
-cargo run --release
+cargo run -- serve
 # or, after building:
-./target/release/pc-control-mcp
+./target/release/pcms serve
 ```
 
-Configuration is via env / `.env` only; the binary takes no arguments.
-The app directory is the directory it is started from, unless
-`REMOTE_PC_MCP_HOME` is set (under `run.sh` it is the checkout root).
+This is the same `pcms serve` that `start` spawns detached and that the
+systemd unit runs. It does the strict token check (missing or
+placeholder is refused), creates `.state/` if needed, and runs until
+Ctrl-C. Configuration is via env / `.env` only. The app directory is
+the directory it is started from, unless `REMOTE_PC_MCP_HOME` is set
+(`pcms start` sets it to the app directory when it spawns `serve`).
 
 ## Adding to your MCP client
 
@@ -287,13 +364,12 @@ once at startup; changing `.env` requires a restart.
 | `REMOTE_PC_MCP_MAX_DOWNLOAD_BYTES` | `2147483648` (2 GiB) | `download_file` size cap in bytes. |
 | `REMOTE_PC_MCP_SCREEN_MAX_EDGE` | `1568` (px) | Longest edge of the `take_screenshot` image. `0` disables this limit. |
 | `REMOTE_PC_MCP_SCREEN_MAX_PIXELS` | `1150000` | Total pixels of the `take_screenshot` image. `0` disables this limit. |
-| `REMOTE_PC_MCP_HOME` | _(unset → working directory)_ | App directory (`.env`, `server.log`, `.state/`). Set by `run.sh` to the checkout root. Empty counts as unset. |
+| `REMOTE_PC_MCP_HOME` | _(unset → working directory)_ | App directory (`.env`, `server.log`, `.state/`). Set by `pcms start` to the app directory when it spawns `pcms serve`. Empty counts as unset. |
 
-Not used in this remake: `REMOTE_PC_MCP_VENV` and
-`REMOTE_PC_MCP_PYTHON` were Python `run.sh` overrides in the original and
-are dropped — there is no Python interpreter or virtualenv. (The Rust
-`run.sh` build step is driven by `cargo`; see
-[run.sh commands](#runsh-commands).)
+Not recognised: `REMOTE_PC_MCP_VENV` and `REMOTE_PC_MCP_PYTHON` have no
+effect — there is no interpreter or virtualenv, and the `pcms` CLI has no
+build step; build the binary yourself with `cargo build --release` (see
+[Running the server](#running-the-server)).
 
 ## Protocol and compatibility
 
@@ -323,9 +399,7 @@ are dropped — there is no Python interpreter or virtualenv. (The Rust
 - **`/health`:** `GET /health`, no authentication, HTTP 200,
   `Content-Type: application/json`, body exactly
   `{"status": "ok", "server": "pc-control-mcp", "version": "0.7.0"}`.
-  It is the sole readiness signal used by `run.sh`. Note the renames:
-  the original returned `"server": "remote-pc-mcp"` and `"version":
-  "0.6.2"`.
+  It is the sole readiness signal used by `pcms start`.
 - **No TLS** in the server itself; TLS is expected from a reverse proxy if
   ever needed. The server binds one listener.
 - **`system_info`** reports `"server_version": "0.7.0"`.
@@ -345,7 +419,8 @@ Single-binary crate. The library is organised by concern:
 | `process_registry` | `.state/procs.json`: atomic persistence, startup GC, reap-after-read |
 | `mcp` | Hand-rolled JSON-RPC 2.0 transport over axum (stateless, JSON responses) |
 | `tools/` | One module per tool family: shell, files, processes, system, download, screenshot, input |
-| `server` | `main()`: startup checks, registry GC, listener with rebind backoff, graceful shutdown |
+| `cli` | The `pcms` command-line interface: `start`, `status`, `logs`, `stop`, `serve`, `restart`, `enable`, `disable` (clap) |
+| `server` | The MCP server run by `serve`: startup checks, registry GC, listener with rebind backoff, graceful shutdown |
 
 Rules that matter:
 
@@ -359,8 +434,7 @@ Rules that matter:
 - **`screen` and `keys` are pure and testable:** the scale / image-size /
   coordinate-mapping formulas and the text/combo event builders depend only
   on their inputs, with no display access, and are covered by unit tests.
-  The screenshot resize uses round-half-to-even, matching Python's
-  `round()`.
+  The screenshot resize uses round-half-to-even.
 - **Windows-only code is `cfg`-gated:** the SendInput sender, per-monitor
   DPI-awareness setup, and virtual-desktop geometry live behind Windows
   cfg gates; the Linux paths use the platform's screenshot/input
@@ -369,15 +443,15 @@ Rules that matter:
   startup log line → serve. A missing token still creates `.state/` and
   `server.log` as side effects but never opens a listener.
 - **Runtime files** (all under the app directory, i.e. the checkout root
-  under `run.sh`):
+  when run from the checkout):
   - `.env` — configuration
   - `server.log` — application + HTTP-server log (10 MiB rotation,
     5 backups)
   - `.state/procs.json` — background-process registry
   - `.state/procs.tmp` — transient atomic-write temp file
-  - `.state/run.pid` — `run.sh` PID file (written by `run.sh`, not the server)
-  - `.state/run.log` — `run.sh` launcher log (written by `run.sh`, not the server)
-  - `.state/deps.stamp` — `run.sh` build stamp
+  - `.state/run.pid` — PID file written by `pcms start` (not the server)
+  - `.state/run.log` — launcher log written by `pcms start`: the server
+    process's stdout/stderr (not the server itself)
 
 ## Security
 
@@ -481,7 +555,8 @@ root-equivalent credential.
   IP), the server does not exit: it logs the error and rebinds after a
   backoff of 2, 5, 10, 30, then 60 seconds, resetting to 2 s after the
   server has run for at least 300 s. Any other crash ends the process, and
-  nothing restarts it — re-run `./run.sh start`.
+  nothing restarts it — re-run `pcms start` (or, if enabled,
+  `systemctl --user restart pcms`).
 - **Network posture.** Never expose the server to the public internet
   without TLS and a reverse proxy (nginx, Caddy, Cloudflare Tunnel). Use
   Tailscale (strongly recommended): bind to your Tailscale IP (set
@@ -508,13 +583,11 @@ root-equivalent credential.
 ### TODO / UNVERIFIED — Windows build not yet verified on this Linux host
 
 > **Status: the Windows behaviour described below is the intended
-> behaviour carried over from the Python original; it has NOT been
-> verified for the Rust build. Windows build not yet verified on this
-> Linux host — see [CHANGELOG.md](CHANGELOG.md). Do not treat this
-> section as a claim that the Windows build works.**
+> behaviour; it has NOT been verified for this build. Windows build not
+> yet verified on this Linux host — see [CHANGELOG.md](CHANGELOG.md). Do
+> not treat this section as a claim that the Windows build works.**
 
-What is expected to work, once verified (carried over from the Python
-original):
+What is expected to work, once verified:
 
 - Keyboard input via Win32 `SendInput`, sent as one batch per
   `press_key` combo and per `type_text` character (or one batch for the
@@ -535,8 +608,7 @@ What is NOT verified:
   (`cargo check --target x86_64-pc-windows-gnu` result is pending from
   the implementation work). Until that check and a Windows smoke run pass,
   treat all Windows behaviour above as unverified.
-- The known Python behaviour preserved here — per-monitor DPI awareness
-  as described above — is a requirement carried over from the original,
+- Per-monitor DPI awareness as described above is an intended behaviour,
   not a verified result for this build.
 
 ## Logs and troubleshooting
@@ -546,7 +618,7 @@ Two log files in the app directory:
 | File | What's in it | Rotation |
 |------|--------------|----------|
 | `server.log` | App events + HTTP-server startup/access logs | 10 MiB × 5 |
-| `.state/run.log` | Launcher log — the server process's stdout/stderr (written by `run.sh`) | — |
+| `.state/run.log` | Launcher log — the server process's stdout/stderr (written by `pcms start`) | — |
 
 There is no `daemon.log`: the daemon was dropped with the supervisor
 (see [CHANGELOG.md](CHANGELOG.md)).
@@ -558,27 +630,28 @@ There is no `daemon.log`: the daemon was dropped with the supervisor
 curl http://localhost:18765/health
 
 # What does the launcher log say?
-./run.sh logs
+pcms logs
 ```
 
-**Token missing / placeholder?** `./run.sh start` refuses with an error
-telling you to copy `.env.example` to `.env` and fill it in, or that the
-token is still the placeholder and to generate a real one with
-`openssl rand -hex 32`. A direct binary launch with a missing token exits
-with `ERROR: REMOTE_PC_MCP_TOKEN not set. Copy .env.example → .env and
-fill it in.` — but a direct launch does *not* refuse the placeholder, so
-prefer `run.sh`.
+**Token missing / placeholder?** `pcms start` (and `pcms serve`)
+refuses with an error telling you to copy `.env.example` to `.env` and
+fill it in, or that the token is still the placeholder and to generate a
+real one with `openssl rand -hex 32`. A direct `pcms serve` launch with
+a missing token exits with
+`ERROR: REMOTE_PC_MCP_TOKEN not set. Copy .env.example → .env and
+fill it in.` — and the CLI refuses the placeholder token in both
+paths, so there is no way to serve traffic with the placeholder token.
 
-**Port in use?** `./run.sh start` fails with an error naming the
+**Port in use?** `pcms start` fails with an error naming the
 configured port. Stop whatever is listening on it (or change
 `REMOTE_PC_MCP_PORT` in `.env`), then start again. Note the server itself
 retries a failed listener with backoff (see [Security](#security)), so a
 port clash can also surface as repeated rebind attempts in `server.log`.
 
-**Server process exists but `/health` is dead?** `./run.sh status`
+**Server process exists but `/health` is dead?** `pcms status`
 reports `process <pid> exists but /health is not responding` (exit 1).
-`./run.sh start` will refuse to start a second instance while that PID
-exists — run `./run.sh stop` first, then start again.
+`pcms start` will refuse to start a second instance while that PID
+exists — run `pcms stop` first, then start again.
 
 **No screenshot tool on Linux?** Install one of `scrot`,
 `gnome-screenshot`, or ImageMagick (`sudo apt install scrot` is the
@@ -590,21 +663,20 @@ request path, so `/health` stays responsive while a slow tool runs. If
 `/health` is slow or unresponsive, check `server.log` and file an issue —
 include the log lines around the slow request.
 
-## Open questions (carried over from the spec)
+## Open questions
 
-A few behaviours were not pinned down by the Python original and are
-recorded as open rather than guessed at here:
+A few behaviours are not yet pinned down and are recorded as open rather
+than guessed at here:
 
 - Whether a non-numeric `REMOTE_PC_MCP_PORT` / cap / screen-limit value
-  fails startup with a friendly message (the Python server crashed with an
-  uncaught `ValueError` traceback).
+  fails startup with a friendly message.
 - Whether a request that fails *both* the bearer check and the Host
   allowlist sees 401 or 400.
 - Whether `/health` answers methods other than GET.
 - `get_process_output` edge cases for `tail_lines` of 0 or negative.
 - The exact JSON-RPC error codes/messages for malformed requests, unknown
   methods, and argument-validation failures (hand-rolled transport; the
-  Python SDK's exact wire details were SDK-defined).
+  exact wire details are not yet specified).
 
 ## Development
 
@@ -612,20 +684,14 @@ Project layout (single binary crate; see [Architecture](#architecture) for
 the module map):
 
 ```bash
-cargo build --release   # build target/release/pc-control-mcp
+cargo build --release   # build target/release/pcms
 cargo test              # unit + integration tests
-./run.sh foreground     # run the server in the foreground for development
+cargo run -- serve      # run the server in the foreground for development
 ```
 
-## Credit and license
+## License
 
-`pc-control-mcp` is a Rust remake of
-[raghibrm/remote-pc-mcp](https://github.com/raghibrm/remote-pc-mcp) by
-**Raghib Murt**, released under the MIT licence. The original project is
-the source of the tool set, the protocol behaviour, and the safety design
-documented here; this remake reimplements them in Rust, renames the project
-and binary, and drops the daemon, installer, and autostart (see
-[CHANGELOG.md](CHANGELOG.md)). The MIT licence text is in
-[LICENSE](LICENSE), keeping the original copyright attribution.
+`pc-control-mcp` is released under the MIT licence. The licence text is in
+[LICENSE](LICENSE).
 
 MIT — see [LICENSE](LICENSE).

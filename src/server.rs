@@ -25,7 +25,7 @@ use crate::process_registry::ProcessRegistry;
 use crate::redact::Redactor;
 use crate::{SERVER_NAME, VERSION};
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -103,6 +103,11 @@ pub fn build_app(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/mcp", post(mcp_handler))
         .with_state(state.clone())
+        // Axum's 2 MB default body limit would reject legitimate tool
+        // payloads (write_file accepts up to 50 MB) with 413 before the
+        // handler ever sees them; the per-tool caps enforce the limits
+        // instead (wave-2 fix — the Python server has no body limit).
+        .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn_with_state(state, auth_middleware))
 }
 

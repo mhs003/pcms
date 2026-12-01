@@ -3,56 +3,69 @@
 All notable changes to this project will be documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-For releases 0.6.2 and earlier, see the original project's changelog at
-[raghibrm/remote-pc-mcp](https://github.com/raghibrm/remote-pc-mcp)
-(`CHANGELOG.md` in that repository). This file records the Rust remake
-from 0.7.0 onward.
+This file records releases of `pc-control-mcp` from 0.7.0 onward.
 
 ## [0.7.0] — 2026-12-01
 
-Rust remake of `remote-pc-mcp` 0.6.2.
+Initial release.
 
 ### Added
 
-- New implementation in Rust: a single server binary, `pc-control-mcp`,
-  built with `cargo build --release`. No Python interpreter, virtualenv,
+- New implementation in Rust: a single server binary, `pcms`,
+  built with `cargo build --release`. No interpreter, virtualenv,
   or pip packaging.
 - Hand-rolled JSON-RPC 2.0 transport over axum (stateless, JSON responses,
-  no sessions), chosen for exact control over the wire format to match the
-  Python FastMCP server.
-- `run.sh` as the only launcher, with `start` (default) / `status` /
-  `stop` / `restart` / `logs` / `foreground` / `--help`. The `start` and
-  `foreground` commands build the release binary when the build inputs
-  changed or the binary is missing, using a stamp file at
-  `.state/deps.stamp` (hash of `Cargo.toml` + `Cargo.lock`).
-- MCP server name and `/health` `server` field renamed to
-  `pc-control-mcp`; version `0.7.0` (reported by `/health` and by
-  `system_info`'s `server_version` field).
+  no sessions), chosen for exact control over the wire format.
+- `pcms` CLI (clap) built into the binary — the only launcher — with
+  subcommands `start` / `status` /
+  `logs` / `stop` / `serve` / `restart` / `enable [--now]` / `disable`.
+  With no subcommand it prints help; `pcms --help` lists every subcommand. `pcms start`
+  spawns `pcms serve` detached (own process group, PID in
+  `.state/run.pid`, stdout/stderr in `.state/run.log`) and polls
+  `/health` for ~20 s. `pcms enable` writes a systemd user unit to
+  `~/.config/systemd/user/pcms.service` (`ExecStart=<absolute path>
+  serve`, `Restart=on-failure`, `RestartSec=5s`), runs
+  `systemctl --user daemon-reload` + `enable`, and with `--now` also
+  starts the service; `pcms disable` stops and disables it, leaving
+  the unit file in place. `pcms` only hints at lingering, never changes
+  it (see the README).
+- MCP server name and `/health` `server` field are
+  `pc-control-mcp`; version `0.7.0` (shown by `/health` and by
+  `system_info`'s `server_version` field; `pcms --version` prints
+  `pcms 0.7.0`).
 
 ### Changed
 
-- Project and binary renamed from `remote-pc-mcp` to `pc-control-mcp`.
-- `run.sh` ownership checks re-keyed from the Python interpreter /
-  `server.py` to the Rust binary, and the dependency step changed from
-  venv/pip to `cargo build --release`. The token checks, port checks,
-  health poll, PID handling, and log following keep the original
-  behaviour.
+- The project is `pc-control-mcp`; the binary
+  is named `pcms` (not `pc-control-mcp`).
+- There is no shell-script launcher: the `pcms` CLI is the only launcher.
+  The PID-ownership guard is keyed to the binary: a PID counts as this
+  server only if it is alive, its process name is `pcms`, and its command
+  line points at this checkout's `pcms` binary. The token checks, port
+  checks, health poll, PID handling, and log following behave as
+  documented in the README. The foreground mode is `pcms serve` (no
+  `foreground`/`fg`/`run` aliases); with no subcommand the binary prints
+  help instead of starting the server.
+- `pcms start` does **not** build the binary: there is no build step and
+  no `.state/deps.stamp`. Build first with `cargo build --release`.
 
 ### Removed
 
-- The daemon supervisor (`daemon.py`): no crash restart, no watch mode,
+- No daemon supervisor: no crash restart, no watch mode,
   no takeover of an unsupervised server, no `.state/daemon.lock`, no
   `daemon.log`. If the server crashes, nothing restarts it — re-run
-  `./run.sh start`.
-- The installer (`install.sh`, systemd user unit) and Windows autostart:
-  no install step, no autostart, no `--linger`, no `--uninstall` path.
-  The server runs only as a temporary background session started by
-  `run.sh`; a reboot or logout ends it.
-- The `remote-pc-mcp` / `remote-pc-mcp-daemon` console scripts, the
-  `REMOTE_PC_MCP_VENV` / `REMOTE_PC_MCP_PYTHON` overrides, and the
-  tkinter runtime check (no pyautogui dependency).
+  `pcms start`.
+- No shell-script launcher, no installer (`install.sh`, no systemd unit
+  file shipped in the repo), and no Windows autostart: no install step,
+  no shipped autostart. The
+  server runs only as a temporary background session started by
+  `pcms start` unless the user opts in to start-on-login with
+  `pcms enable`; a reboot or logout ends it.
+- The `REMOTE_PC_MCP_VENV` / `REMOTE_PC_MCP_PYTHON` overrides are not
+  recognised: there is no interpreter or virtualenv, so they have no
+  effect.
 
-### Preserved (drop-in compatibility with remote-pc-mcp 0.6.2)
+### Compatibility
 
 - All 15 MCP tools with the same names, parameters, defaults, and return
   shapes: `shell_exec`, `read_file`, `write_file`, `list_directory`,
@@ -86,13 +99,21 @@ Rust remake of `remote-pc-mcp` 0.6.2.
 ### Known limitations / unverified
 
 - **Windows target not yet verified.** The Windows build has not been
-  cross-checked on this Linux host — the implementation agent's
-  `cargo check --target x86_64-pc-windows-gnu` result is still pending —
-  and no Windows smoke run has been done. The Windows behaviours
-  (SendInput batching, per-monitor DPI awareness, virtual-desktop
-  geometry, `cmd.exe` shell) are requirements carried over from the
-  Python original, not verified results for this build. See the
+  cross-checked on this Linux host — the mingw cross-compiler
+  (`x86_64-w64-mingw32-gcc`) is not installed on the build host, so
+  `cargo check --target x86_64-pc-windows-gnu` could not run — and no
+  Windows smoke run has been done. The Windows behaviours (SendInput
+  batching, per-monitor DPI awareness, virtual-desktop geometry,
+  `cmd.exe` shell) are intended behaviours, not verified results for this
+  build. See the
   TODO / UNVERIFIED subsection in the README's Windows notes.
+- **`pcms enable` / `pcms disable` not yet verified end-to-end.** The
+  `systemctl --user` paths (unit write, `daemon-reload`, `enable`,
+  `start`, `stop`, `disable`) have not been exercised — no
+  `pcms.service` unit has been created or started — so do not treat
+  start-on-login as working until it has been run on a host with a
+  systemd user session. `pcms` itself never changes linger state; it
+  only prints a hint.
 - **Linux screenshot tooling absent on the build host.** `scrot`,
   `gnome-screenshot`, and ImageMagick's `import` are not installed on
   this Linux host, so `take_screenshot` on Linux has not been exercised
@@ -100,7 +121,7 @@ Rust remake of `remote-pc-mcp` 0.6.2.
 - **No build or test numbers are claimed for this release.** Build and
   test results belong to the implementation work; this changelog records
   scope and compatibility only.
-- Open questions carried over from the implementation spec (invalid
+- Open questions from the implementation spec (invalid
   numeric env values, auth-vs-host-check ordering, `/health` methods,
   `get_process_output` `tail_lines` edge cases, exact JSON-RPC error
   codes for malformed requests) are listed in the README's

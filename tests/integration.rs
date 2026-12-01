@@ -1,0 +1,1088 @@
+//! Black-box integration tests against the REAL release binary
+//! (`target/release/pcms`, via `CARGO_BIN_EXE_pcms`).
+//!
+//! Every test spawns its own server on a free loopback port with a fresh
+//! random token, lowered caps (`MAX_READ/WRITE_BYTES = 1 MiB`,
+//! `MAX_SHELL_TIMEOUT = 10 s`, so the limit tests run fast), and a fresh
+//! `REMOTE_PC_MCP_HOME` temp dir — so no state leaks between tests and
+//! tests can run in parallel. The production port 8765 is never touched.
+//!
+//! Tests that need a real desktop tool or a real X display are skipped
+//! when the host does not have one (the skip is a host-capability gate,
+//! not a weakened assertion): `take_screenshot` asserts the exact
+//! "No screenshot tool found" error only when no capture tool exists on
+//! `PATH`, and the input tests only assert behaviour that does not need a
+//! display (validation errors, empty text, out-of-range coordinates).
+
+use reqwest::Client;
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_pcms")
+}
+
+fn unique_dir(tag: &str) -> PathBuf {
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("pcms-it-{}-{n}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn random_token() -> String {
+    let mut buf = [0u8; 16];
+    let mut f = std::fs::File::open("/dev/urandom").unwrap();
+    f.read_exact(&mut buf).unwrap();
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// A running server under test. `Drop` terminates it (SIGTERM, then
+/// SIGKILL) so a failed test cannot leak a server.
+struct Server {
+    child: Option<Child>,
+    env: Vec<(String, String)>,
+    port: u16,
+    token: String,
+    home: PathBuf,
+    stderr_path: PathBuf,
+}
+
+impl Server {
+    fn spawn(extra_env: &[(&str, &str)]) -> Self {
+        let port = free_port();
+        let token = random_token();
+        let home = unique_dir("home");
+        let mut env: Vec<(String, String)> = vec![
+            ("REMOTE_PC_MCP_TOKEN".into(), token.clone()),
+            ("REMOTE_PC_MCP_HOST".into(), "127.0.0.1".into()),
+            ("REMOTE_PC_MCP_PORT".into(), port.to_string()),
+            (
+                "REMOTE_PC_MCP_HOME".into(),
+                home.to_string_lossy().into_owned(),
+            ),
+            (
+                "REMOTE_PC_MCP_MAX_READ_BYTES".into(),
+                (1024 * 1024).to_string(),
+            ),
+            (
+                "REMOTE_PC_MCP_MAX_WRITE_BYTES".into(),
+                (1024 * 1024).to_string(),
+            ),
+            ("REMOTE_PC_MCP_MAX_SHELL_TIMEOUT".into(), "10".to_string()),
+        ];
+        for (k, v) in extra_env {
+            env.push((k.to_string(), v.to_string()));
+        }
+        let mut s = Self {
+            child: None,
+            env,
+            port,
+            token,
+            home,
+            stderr_path: PathBuf::new(),
+        };
+        s.start_child();
+        s
+    }
+
+    fn start_child(&mut self) {
+        let stderr_path = self.home.join("test-stderr.log");
+        let stderr_file = std::fs::File::create(&stderr_path).unwrap();
+        let mut cmd = Command::new(bin());
+        cmd.arg("serve").current_dir(&self.home);
+        for (k, v) in &self.env {
+            cmd.env(k, v);
+        }
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_file))
+            .spawn()
+            .expect("spawn pcms serve");
+        self.child = Some(child);
+        self.stderr_path = stderr_path;
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{}", self.port, path)
+    }
+
+    fn client(&self) -> Client {
+        Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap()
+    }
+
+    /// Poll /health until 200 (up to 30 s); fail fast if the child exits,
+    /// showing the child's stderr tail for diagnosis.
+    async fn wait_health(&mut self) {
+        let client = self.client();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(child) = self.child.as_mut() {
+                if let Ok(Some(status)) = child.try_wait() {
+                    let tail = std::fs::read_to_string(&self.stderr_path).unwrap_or_default();
+                    panic!(
+                        "server exited ({status}) before health on port {}: {tail}",
+                        self.port
+                    );
+                }
+            }
+            if let Ok(resp) = client.get(self.url("/health")).send().await {
+                if resp.status().is_success() {
+                    return;
+                }
+            }
+            if Instant::now() > deadline {
+                let tail = std::fs::read_to_string(&self.stderr_path).unwrap_or_default();
+                panic!("no /health on port {} after 30 s: {tail}", self.port);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn mcp_raw(&self, body: Value, auth: Option<&str>) -> (reqwest::StatusCode, Value) {
+        let mut req = self
+            .client()
+            .post(self.url("/mcp"))
+            .header("Accept", "application/json, text/event-stream")
+            .header("Content-Type", "application/json")
+            .json(&body);
+        if let Some(token) = auth {
+            req = req.header("Authorization", format!("Bearer {token}"));
+        }
+        let resp = req.send().await.unwrap();
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if text.is_empty() {
+            return (status, Value::Null);
+        }
+        (
+            status,
+            serde_json::from_str(&text)
+                .unwrap_or_else(|_| panic!("non-JSON MCP response ({status}): {text}")),
+        )
+    }
+
+    /// One JSON-RPC `tools/call` with the correct token; returns the
+    /// `result` object.
+    async fn call(&self, name: &str, args: Value) -> Value {
+        let (status, body) = self
+            .mcp_raw(
+                json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": name, "arguments": args},
+                }),
+                Some(&self.token),
+            )
+            .await;
+        assert_eq!(status, reqwest::StatusCode::OK, "tools/call {name}: {body}");
+        assert!(
+            body.get("error").is_none(),
+            "tools/call {name} was a JSON-RPC error: {body}"
+        );
+        body["result"].clone()
+    }
+
+    /// Stop (SIGTERM, 5 s grace, then SIGKILL) and start again with the
+    /// same port/token/home, waiting for health.
+    async fn restart(&mut self) {
+        self.terminate();
+        self.start_child();
+        self.wait_health().await;
+    }
+
+    fn terminate(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            unsafe {
+                libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) => {
+                        if Instant::now() > deadline {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.terminate();
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+/// The `structuredContent` of a tool result.
+fn sc(result: &Value) -> &Value {
+    &result["structuredContent"]
+}
+
+/// True iff any process (other than this test process) has `needle` in its
+/// /proc cmdline.
+fn any_process_cmdline_contains(needle: &str) -> bool {
+    let me = std::process::id();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid == me {
+            continue;
+        }
+        if let Ok(cmdline) = std::fs::read_to_string(format!("/proc/{pid}/cmdline")) {
+            if cmdline.contains(needle) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Minimal HTTP file server for the download tests: /small → 11 bytes,
+/// /big → 2000 bytes, anything else → 404.
+struct FileServer {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FileServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while !stop2.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                        let mut buf = [0u8; 4096];
+                        let mut req = Vec::new();
+                        loop {
+                            match stream.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    req.extend_from_slice(&buf[..n]);
+                                    if req.windows(4).any(|w| w == b"\r\n\r\n") || req.len() > 8192
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&req);
+                        let path = text.split_whitespace().nth(1).unwrap_or("/");
+                        let (status, body): (&str, Vec<u8>) = match path {
+                            "/small" => ("200 OK", b"hello world".to_vec()),
+                            "/big" => ("200 OK", vec![b'x'; 2000]),
+                            _ => ("404 Not Found", Vec::new()),
+                        };
+                        let head = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&body);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            port,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for FileServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[tokio::test]
+async fn health_ok_without_auth() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let resp = s.client().get(s.url("/health")).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["server"], "pc-control-mcp");
+    assert_eq!(body["version"], "0.7.0");
+}
+
+#[tokio::test]
+async fn auth_missing_wrong_and_basic_are_401() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let init = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}},
+    });
+    for auth in [None, Some("wrong-token"), Some("Basic whatever")] {
+        // "Basic whatever" needs the scheme word, not a Bearer token.
+        let (status, body) = if auth == Some("Basic whatever") {
+            let resp = s
+                .client()
+                .post(s.url("/mcp"))
+                .header("Accept", "application/json, text/event-stream")
+                .header("Content-Type", "application/json")
+                .header("Authorization", "Basic whatever")
+                .json(&init)
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            (status, serde_json::from_str::<Value>(&text).unwrap())
+        } else {
+            s.mcp_raw(init.clone(), auth).await
+        };
+        assert_eq!(status, 401, "auth {auth:?} should be 401, got {body}");
+        assert_eq!(body["error"], "Unauthorized");
+    }
+    // Correct token is not 401.
+    let (status, _) = s.mcp_raw(init, Some(&s.token.clone())).await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn host_header_foreign_allowed_by_default() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let resp = s
+        .client()
+        .post(s.url("/mcp"))
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {}", s.token))
+        .header("Host", "remote-pc.example.ts.net:8765")
+        .json(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}},
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(resp.status(), 400);
+    assert_ne!(resp.status(), 401);
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
+async fn host_header_allowlist_enforced_when_set() {
+    let mut s = Server::spawn(&[("REMOTE_PC_MCP_ALLOWED_HOSTS", "my-host.example.ts.net")]);
+    s.wait_health().await;
+    let init = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}},
+    });
+    let call_with_host = |host: &str| {
+        let s = &s;
+        let init = init.clone();
+        let host = host.to_string();
+        async move {
+            let resp = s
+                .client()
+                .post(s.url("/mcp"))
+                .header("Accept", "application/json, text/event-stream")
+                .header("Content-Type", "application/json")
+                .header("Authorization", format!("Bearer {}", s.token))
+                .header("Host", host)
+                .json(&init)
+                .send()
+                .await
+                .unwrap();
+            resp.status()
+        }
+    };
+    assert_eq!(
+        call_with_host("evil.example:8765").await,
+        reqwest::StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call_with_host("my-host.example.ts.net:8765").await,
+        reqwest::StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn tools_list_returns_all_fifteen() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let (status, body) = s
+        .mcp_raw(
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}},
+            }),
+            Some(&s.token.clone()),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["result"]["serverInfo"]["name"], "pc-control-mcp");
+    let (status, body) = s
+        .mcp_raw(
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            Some(&s.token.clone()),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let tools = body["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 15);
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        [
+            "shell_exec",
+            "read_file",
+            "write_file",
+            "list_directory",
+            "system_info",
+            "start_process",
+            "get_process_output",
+            "kill_process",
+            "download_file",
+            "take_screenshot",
+            "click",
+            "move_mouse",
+            "type_text",
+            "press_key",
+            "scroll",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn shell_exec_echo_and_unknown_command() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let r = s.call("shell_exec", json!({"command": "echo hello"})).await;
+    assert_eq!(sc(&r)["exit_code"], 0);
+    assert!(sc(&r)["stdout"].as_str().unwrap().contains("hello"));
+    assert_eq!(sc(&r)["timed_out"], false);
+    let r = s
+        .call(
+            "shell_exec",
+            json!({"command": "nonexistent_command_xyzzy"}),
+        )
+        .await;
+    assert_ne!(sc(&r)["exit_code"], 0);
+    assert_eq!(sc(&r)["timed_out"], false);
+}
+
+#[tokio::test]
+async fn shell_exec_timeout_discards_output_and_kills_tree() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let dir = unique_dir("tree-kill");
+    let marker = dir.join("marker");
+    let started = Instant::now();
+    let r = s
+        .call(
+            "shell_exec",
+            json!({"command": format!("(sleep 3; touch {}) & sleep 60", marker.display()), "timeout": 1}),
+        )
+        .await;
+    assert_eq!(sc(&r)["timed_out"], true);
+    assert_eq!(sc(&r)["exit_code"], -1);
+    assert_eq!(sc(&r)["stdout"], "");
+    assert_eq!(sc(&r)["stderr"], "Timed out");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    // The backgrounded subshell would have touched the marker at ~3 s if
+    // it had survived the tree kill.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(
+        !marker.exists(),
+        "background child survived the timeout tree-kill"
+    );
+    assert!(
+        !any_process_cmdline_contains("sleep 60"),
+        "sleep 60 survived the timeout tree-kill"
+    );
+}
+
+#[tokio::test]
+async fn shell_exec_timeout_cap() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let started = Instant::now();
+    let r = s
+        .call(
+            "shell_exec",
+            json!({"command": "sleep 30", "timeout": 9999}),
+        )
+        .await;
+    // Capped at MAX_SHELL_TIMEOUT=10 (test config), so this must time out
+    // in well under 20 s.
+    assert_eq!(sc(&r)["timed_out"], true);
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+#[tokio::test]
+async fn shell_exec_bad_working_dir_is_error_result() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let r = s
+        .call(
+            "shell_exec",
+            json!({"command": "echo hi", "working_dir": "/definitely/not/here/xyzzy"}),
+        )
+        .await;
+    // Protocol-level distinction (spec §5.1/§13 item 25): NOT a
+    // {"error": ...} dict result — an isError result instead.
+    assert_eq!(r["isError"], true);
+    let err = sc(&r)["error"].as_str().unwrap();
+    assert!(
+        err.contains("FileNotFoundError") || err.contains("No such file"),
+        "unexpected error text: {err}"
+    );
+}
+
+#[tokio::test]
+async fn read_write_roundtrip_and_size() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let dir = unique_dir("roundtrip");
+    let path = dir.join("hello.txt");
+    let r = s
+        .call(
+            "write_file",
+            json!({"path": path.to_string_lossy(), "content": "hello, file!"}),
+        )
+        .await;
+    assert_eq!(sc(&r)["success"], true);
+    assert_eq!(sc(&r)["size"], 12);
+    let r = s
+        .call("read_file", json!({"path": path.to_string_lossy()}))
+        .await;
+    assert_eq!(sc(&r)["content"], "hello, file!");
+    assert_eq!(sc(&r)["encoding"], "utf-8");
+    assert_eq!(sc(&r)["size"], 12);
+}
+
+#[tokio::test]
+async fn read_binary_fallback() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let dir = unique_dir("binary");
+    let path = dir.join("bin.dat");
+    // Bytes \x00\x01\x02\xff\xfe as base64.
+    let r = s
+        .call(
+            "write_file",
+            json!({"path": path.to_string_lossy(), "content": "AAEC//4=", "base64_encoded": true}),
+        )
+        .await;
+    assert_eq!(sc(&r)["success"], true);
+    let r = s
+        .call("read_file", json!({"path": path.to_string_lossy()}))
+        .await;
+    assert_eq!(sc(&r)["encoding"], "base64");
+    let decoded = base64_decode(sc(&r)["content"].as_str().unwrap());
+    assert_eq!(decoded, vec![0u8, 1, 2, 255, 254]);
+}
+
+fn base64_decode(s: &str) -> Vec<u8> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.decode(s).unwrap()
+}
+
+#[tokio::test]
+async fn read_not_found_and_redaction() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    // A nonexistent path that embeds the token: the error must not leak it.
+    let r = s
+        .call(
+            "read_file",
+            json!({"path": format!("/tmp/{}/nope.txt", s.token)}),
+        )
+        .await;
+    let err = sc(&r)["error"].as_str().unwrap();
+    assert!(err.contains("Not found"), "error: {err}");
+    assert!(!err.contains(&s.token), "token leaked in error: {err}");
+    assert!(err.contains("<token>"), "token not redacted: {err}");
+    // A nonexistent path under the home dir: the home path is replaced by ~.
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/void".to_string());
+    let r = s
+        .call(
+            "read_file",
+            json!({"path": format!("{home}/pcms-no-such-file-xyzzy")}),
+        )
+        .await;
+    let err = sc(&r)["error"].as_str().unwrap();
+    assert!(!err.contains(&home), "home path leaked in error: {err}");
+    assert!(err.contains('~'), "home path not redacted to ~: {err}");
+}
+
+#[tokio::test]
+async fn limits_oversize_read_write() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let dir = unique_dir("limits");
+    let big = dir.join("big.bin");
+    std::fs::write(&big, vec![b'x'; 2 * 1024 * 1024]).unwrap();
+    let r = s
+        .call("read_file", json!({"path": big.to_string_lossy()}))
+        .await;
+    let err = sc(&r)["error"].as_str().unwrap();
+    assert!(
+        err.to_lowercase().contains("too large"),
+        "2 MiB read with a 1 MiB cap should fail: {err}"
+    );
+    let payload = "y".repeat(2 * 1024 * 1024);
+    let r = s
+        .call(
+            "write_file",
+            json!({"path": dir.join("big2.txt").to_string_lossy(), "content": payload}),
+        )
+        .await;
+    let err = sc(&r)["error"].as_str().unwrap();
+    assert!(
+        err.to_lowercase().contains("too large"),
+        "2 MiB write with a 1 MiB cap should fail: {err}"
+    );
+}
+
+#[tokio::test]
+async fn list_directory_basic_and_recursive() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let dir = unique_dir("listdir");
+    std::fs::write(dir.join("a.txt"), "a").unwrap();
+    std::fs::write(dir.join("b.txt"), "b").unwrap();
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub").join("c.txt"), "c").unwrap();
+    let r = s
+        .call("list_directory", json!({"path": dir.to_string_lossy()}))
+        .await;
+    assert!(sc(&r)["count"].as_i64().unwrap() >= 2);
+    let names: Vec<&str> = sc(&r)["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"a.txt") && names.contains(&"b.txt"));
+    // Recursive finds the nested file too.
+    let r = s
+        .call(
+            "list_directory",
+            json!({"path": dir.to_string_lossy(), "recursive": true}),
+        )
+        .await;
+    let names: Vec<&str> = sc(&r)["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"c.txt"));
+    // Not found → error.
+    let r = s
+        .call(
+            "list_directory",
+            json!({"path": "/definitely/not/here/xyzzy"}),
+        )
+        .await;
+    assert!(sc(&r)["error"].as_str().unwrap().contains("Not found"));
+    // Not a directory → error.
+    let r = s
+        .call(
+            "list_directory",
+            json!({"path": dir.join("a.txt").to_string_lossy()}),
+        )
+        .await;
+    assert!(sc(&r)["error"]
+        .as_str()
+        .unwrap()
+        .contains("Not a directory"));
+}
+
+#[tokio::test]
+async fn system_info_fields_and_os_version() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let r = s.call("system_info", json!({})).await;
+    let info = sc(&r);
+    for key in [
+        "hostname",
+        "os",
+        "os_version",
+        "architecture",
+        "cpu_count_logical",
+        "cpu_count_physical",
+        "cpu_percent",
+        "ram_total_gb",
+        "ram_used_gb",
+        "ram_percent",
+        "gpu",
+        "server_version",
+    ] {
+        assert!(info.get(key).is_some(), "missing field {key}");
+    }
+    assert!(info["gpu"].is_array());
+    assert_eq!(info["server_version"], "0.7.0");
+    // Wave-1 bug: os_version was "" on this host; the uname fix must
+    // produce a non-empty kernel version string.
+    assert!(
+        !info["os_version"].as_str().unwrap().is_empty(),
+        "os_version must not be empty"
+    );
+    assert!(info["ram_total_gb"].as_f64().unwrap() > 0.0);
+}
+
+#[tokio::test]
+async fn process_lifecycle_exit_codes_and_reap() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    // Running job: exit_code is None while running.
+    let r = s
+        .call("start_process", json!({"command": "sleep 20"}))
+        .await;
+    let pid = sc(&r)["pid"].as_i64().unwrap();
+    let r = s.call("get_process_output", json!({"pid": pid})).await;
+    assert_eq!(sc(&r)["running"], true);
+    assert!(sc(&r)["exit_code"].is_null());
+    let r = s.call("kill_process", json!({"pid": pid})).await;
+    assert_eq!(sc(&r)["killed"], true);
+    // Exit codes 0 and 3, then reap: the next poll is not-tracked.
+    for (cmd, want) in [("exit 0", 0), ("exit 3", 3)] {
+        let r = s.call("start_process", json!({"command": cmd})).await;
+        let pid = sc(&r)["pid"].as_i64().unwrap();
+        let mut code = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let r = s.call("get_process_output", json!({"pid": pid})).await;
+            if !sc(&r)["running"].as_bool().unwrap() {
+                code = sc(&r)["exit_code"].as_i64();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(code, Some(want), "exit code for {cmd}");
+        let r = s.call("get_process_output", json!({"pid": pid})).await;
+        assert!(
+            sc(&r)["error"].as_str().unwrap().contains("not tracked"),
+            "reaped PID should be not-tracked: {}",
+            sc(&r)
+        );
+    }
+}
+
+#[tokio::test]
+async fn process_tree_kill() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    // shell → two sleep children (the trailing `wait` keeps the shell
+    // alive instead of exec-ing the last sleep).
+    let r = s
+        .call(
+            "start_process",
+            json!({"command": "sleep 31 & sleep 31 & wait"}),
+        )
+        .await;
+    let pid = sc(&r)["pid"].as_i64().unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        any_process_cmdline_contains("sleep 31"),
+        "test setup: sleep 31 children should exist before the kill"
+    );
+    let r = s.call("kill_process", json!({"pid": pid})).await;
+    assert_eq!(sc(&r)["killed"], true);
+    assert!(
+        sc(&r)["processes"].as_i64().unwrap() >= 3,
+        "expected the whole 3-process tree: {}",
+        sc(&r)
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while any_process_cmdline_contains("sleep 31") && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        !any_process_cmdline_contains("sleep 31"),
+        "a sleep 31 descendant survived kill_process"
+    );
+}
+
+#[tokio::test]
+async fn kill_and_poll_unknown_pid_errors() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let r = s
+        .call("get_process_output", json!({"pid": 999999999}))
+        .await;
+    assert!(sc(&r)["error"].as_str().is_some());
+    let r = s.call("kill_process", json!({"pid": 999999999})).await;
+    assert_eq!(sc(&r)["error"], "No process with PID 999999999");
+}
+
+#[tokio::test]
+async fn download_small_missing_and_cap() {
+    let files = FileServer::start();
+    let base = format!("http://127.0.0.1:{}/", files.port);
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let dir = unique_dir("download");
+    // Small download succeeds.
+    let dest = dir.join("small.txt");
+    let r = s
+        .call(
+            "download_file",
+            json!({"url": format!("{base}small"), "destination": dest.to_string_lossy()}),
+        )
+        .await;
+    assert_eq!(sc(&r)["success"], true);
+    assert_eq!(sc(&r)["size"], 11);
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "hello world");
+    // 404 → error, and the destination is NOT created.
+    let dest404 = dir.join("missing.txt");
+    let r = s
+        .call(
+            "download_file",
+            json!({"url": format!("{base}missing"), "destination": dest404.to_string_lossy()}),
+        )
+        .await;
+    assert!(sc(&r)["error"].as_str().is_some());
+    assert!(!dest404.exists());
+    // Cap: a second server with a 100-byte download cap.
+    let mut capped = Server::spawn(&[("REMOTE_PC_MCP_MAX_DOWNLOAD_BYTES", "100")]);
+    capped.wait_health().await;
+    let dest_big = dir.join("big.bin");
+    let r = capped
+        .call(
+            "download_file",
+            json!({"url": format!("{base}big"), "destination": dest_big.to_string_lossy()}),
+        )
+        .await;
+    assert_eq!(sc(&r)["error"], "Download exceeded 100 bytes; aborted");
+    assert!(
+        !dest_big.exists(),
+        "the over-cap partial file must be deleted"
+    );
+}
+
+#[tokio::test]
+async fn concurrency_health_stays_fast() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let stop = Arc::new(AtomicBool::new(false));
+    let max_health_ms = Arc::new(AtomicU64::new(0));
+    let client = s.client();
+    let url = s.url("/health");
+    let stop2 = stop.clone();
+    let max2 = max_health_ms.clone();
+    let poller = tokio::spawn(async move {
+        while !stop2.load(Ordering::Relaxed) {
+            let t0 = Instant::now();
+            let _ = client.get(&url).send().await;
+            let ms = t0.elapsed().as_millis() as u64;
+            max2.fetch_max(ms, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    // 4 concurrent system_info calls (each samples CPU for 1 s) must
+    // finish in < 4 s wall time — i.e. they really run concurrently.
+    // (tokio::join! polls all four on this task; no 'static spawn needed.)
+    let started = Instant::now();
+    let (r1, r2, r3, r4) = tokio::join!(
+        s.call("system_info", json!({})),
+        s.call("system_info", json!({})),
+        s.call("system_info", json!({})),
+        s.call("system_info", json!({})),
+    );
+    for r in [&r1, &r2, &r3, &r4] {
+        assert!(sc(r)["hostname"].is_string());
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "4 concurrent system_info took {:?}",
+        started.elapsed()
+    );
+    stop.store(true, Ordering::Relaxed);
+    let _ = poller.await;
+    assert!(
+        max_health_ms.load(Ordering::Relaxed) < 1000,
+        "a /health poll took >= 1 s while system_info ran"
+    );
+}
+
+#[tokio::test]
+async fn restart_resilience_registry_survives() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let r = s
+        .call("start_process", json!({"command": "sleep 20"}))
+        .await;
+    let pid = sc(&r)["pid"].as_i64().unwrap();
+    s.restart().await;
+    // The registry is on disk: the job is still tracked and its output
+    // still readable after the restart…
+    let r = s.call("get_process_output", json!({"pid": pid})).await;
+    assert_eq!(sc(&r)["running"], true);
+    // …but the exit code is unknowable without the in-memory handle.
+    assert!(sc(&r)["exit_code"].is_null());
+    // …and a second client session just works.
+    let r = s.call("system_info", json!({})).await;
+    assert!(sc(&r)["hostname"].is_string());
+    let r = s.call("kill_process", json!({"pid": pid})).await;
+    assert_eq!(sc(&r)["killed"], true);
+}
+
+#[tokio::test]
+async fn screenshot_returns_no_tool_error_on_this_host() {
+    // Host-capability gate: only assert the exact error when no capture
+    // tool exists on PATH (verified: no scrot/gnome-screenshot/import).
+    let has_tool = ["scrot", "gnome-screenshot", "import"].iter().any(|t| {
+        Command::new("which")
+            .arg(t)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    });
+    if has_tool {
+        println!("a screenshot tool exists on PATH; skipping no-tool assertion");
+        return;
+    }
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let r = s.call("take_screenshot", json!({})).await;
+    assert_eq!(
+        sc(&r)["error"],
+        "No screenshot tool found. On Linux install scrot: sudo apt install scrot"
+    );
+}
+
+#[tokio::test]
+async fn input_validation_without_display() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    // Unknown key: exact Python message, no display needed.
+    let r = s.call("press_key", json!({"key": "ctrl+nosuchkey"})).await;
+    assert_eq!(
+        sc(&r)["error"],
+        "ValueError: unknown key 'nosuchkey' in 'ctrl+nosuchkey'"
+    );
+    let r = s.call("press_key", json!({"key": "ctrl+"})).await;
+    assert_eq!(sc(&r)["error"], "ValueError: cannot parse key 'ctrl+'");
+    // Empty text types nothing and succeeds without a display.
+    let r = s.call("type_text", json!({"text": ""})).await;
+    assert_eq!(sc(&r)["success"], true);
+    assert_eq!(sc(&r)["length"], 0);
+    // Out-of-range click fails in coordinate mapping, before any display.
+    let r = s.call("click", json!({"x": 100000, "y": 0})).await;
+    assert!(
+        sc(&r)["error"].as_str().unwrap().contains("outside the"),
+        "click error: {}",
+        sc(&r)
+    );
+}
+
+#[tokio::test]
+async fn cli_start_status_stop_cycle() {
+    // Exercises the real `pcms start/status/stop` commands (not `serve`
+    // directly) on a fresh home + free port. The wave-2 cwd check in
+    // is_our_pid keeps this hermetic when other tests' servers run in
+    // parallel: only servers whose cwd is THIS home count as ours.
+    let home = unique_dir("cli");
+    let port = free_port();
+    let token = random_token();
+    let run_cli = |args: &[&str]| -> (bool, String, String) {
+        let out = Command::new(bin())
+            .args(args)
+            .env("REMOTE_PC_MCP_TOKEN", &token)
+            .env("REMOTE_PC_MCP_HOST", "127.0.0.1")
+            .env("REMOTE_PC_MCP_PORT", port.to_string())
+            .env("REMOTE_PC_MCP_HOME", &home)
+            .env("REMOTE_PC_MCP_MAX_READ_BYTES", (1024 * 1024).to_string())
+            .env("REMOTE_PC_MCP_MAX_WRITE_BYTES", (1024 * 1024).to_string())
+            .env("REMOTE_PC_MCP_MAX_SHELL_TIMEOUT", "10")
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    // Make sure nothing stale is left behind even if the test fails midway.
+    let (ok, stdout, stderr) = run_cli(&["start"]);
+    assert!(ok, "pcms start failed: {stdout} {stderr}");
+    assert!(stdout.contains("is running"), "start output: {stdout}");
+    let (ok, stdout, _) = run_cli(&["status"]);
+    assert!(ok, "pcms status should exit 0 while running: {stdout}");
+    assert!(stdout.contains("is running"), "status output: {stdout}");
+    let (ok, stdout, _) = run_cli(&["start"]);
+    assert!(ok, "second start should report already running: {stdout}");
+    assert!(
+        stdout.contains("already running"),
+        "second start output: {stdout}"
+    );
+    let (ok, stdout, _) = run_cli(&["stop"]);
+    assert!(ok, "pcms stop failed: {stdout}");
+    assert!(stdout.contains("stopped"), "stop output: {stdout}");
+    let out = Command::new(bin())
+        .args(["status"])
+        .env("REMOTE_PC_MCP_TOKEN", &token)
+        .env("REMOTE_PC_MCP_HOST", "127.0.0.1")
+        .env("REMOTE_PC_MCP_PORT", port.to_string())
+        .env("REMOTE_PC_MCP_HOME", &home)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "status after stop should exit 3: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("is stopped"),
+        "status output: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}

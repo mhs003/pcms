@@ -127,11 +127,23 @@ pub async fn dispatch(body: &Value, state: &AppState) -> RpcResponse {
             }
             match tools::dispatch(&name, &args, state).await {
                 None => error(&id, -32602, format!("Unknown tool: {name}")),
-                Some(Ok(dict)) => result(
+                Some(Ok(crate::tools::ToolOutcome::Dict(dict))) => result(
                     &id,
                     serde_json::json!({
                         "content": [{"type": "text", "text": serde_json::to_string(&dict).unwrap_or_default()}],
                         "structuredContent": dict,
+                        "isError": false,
+                    }),
+                ),
+                // take_screenshot (spec §5.10): one JPEG image block + one
+                // JSON text block, no structuredContent (structured_output=False).
+                Some(Ok(crate::tools::ToolOutcome::Screenshot { jpeg_b64, info })) => result(
+                    &id,
+                    serde_json::json!({
+                        "content": [
+                            {"type": "image", "data": jpeg_b64, "mimeType": "image/jpeg"},
+                            {"type": "text", "text": serde_json::to_string(&info).unwrap_or_default()},
+                        ],
                         "isError": false,
                     }),
                 ),
@@ -295,7 +307,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stub_tool_call_is_is_error_content() {
+    async fn shell_exec_tool_call_returns_structured_content() {
         let state = test_state();
         let body = serde_json::json!({
             "jsonrpc": "2.0", "id": 4, "method": "tools/call",
@@ -303,11 +315,11 @@ mod tests {
         });
         let r = dispatch(&body, &state).await;
         let result = &r.body.unwrap()["result"];
-        assert_eq!(result["isError"], true);
-        assert!(result["structuredContent"]["error"]
+        assert_eq!(result["isError"], false);
+        assert!(result["structuredContent"]["stdout"]
             .as_str()
             .unwrap()
-            .contains("not implemented"));
+            .contains("hi"));
     }
 
     #[tokio::test]

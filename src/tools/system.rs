@@ -89,6 +89,26 @@ fn gpu_info() -> Vec<Value> {
     gpus
 }
 
+/// Kernel version string from `libc::uname` (`version` field) — the same
+/// text Python's `platform.version()` returns. `sysinfo`'s `os_version()`
+/// is empty on this host, so the uname field is used on Unix instead.
+#[cfg(unix)]
+fn os_version() -> String {
+    unsafe {
+        let mut uts: libc::utsname = std::mem::zeroed();
+        if libc::uname(&mut uts) == 0 {
+            let cstr = std::ffi::CStr::from_ptr(uts.version.as_ptr());
+            return cstr.to_string_lossy().into_owned();
+        }
+    }
+    System::os_version().unwrap_or_default()
+}
+
+#[cfg(not(unix))]
+fn os_version() -> String {
+    System::os_version().unwrap_or_default()
+}
+
 fn build_info() -> Value {
     let mut sys = System::new();
     sys.refresh_cpu_all();
@@ -105,7 +125,7 @@ fn build_info() -> Value {
     serde_json::json!({
         "hostname": System::host_name().unwrap_or_default(),
         "os": System::name().unwrap_or_default(),
-        "os_version": System::os_version().unwrap_or_default(),
+        "os_version": os_version(),
         "architecture": System::cpu_arch(),
         "cpu_count_logical": sys.cpus().len(),
         "cpu_count_physical": System::physical_core_count(),
@@ -122,7 +142,7 @@ pub async fn run(_args: &Value, _state: &AppState) -> ToolResult {
     let info = tokio::task::spawn_blocking(build_info)
         .await
         .map_err(|e| crate::tools::ToolError(format!("system_info failed: {e}")))?;
-    Ok(info)
+    crate::tools::ok_dict(info)
 }
 
 #[cfg(test)]
@@ -151,6 +171,15 @@ mod tests {
         assert!(info["gpu"].is_array());
         assert_eq!(info["server_version"], crate::VERSION);
         assert!(info["ram_total_gb"].as_f64().unwrap() > 0.0);
+    }
+
+    #[test]
+    fn os_version_is_kernel_version_string() {
+        // Wave-1 bug: sysinfo's os_version() is "" on this host. The fix
+        // reads libc::uname's version field, like platform.version().
+        let info = build_info();
+        let v = info["os_version"].as_str().unwrap();
+        assert!(!v.is_empty(), "os_version must not be empty");
     }
 
     #[test]

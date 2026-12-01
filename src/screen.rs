@@ -142,12 +142,8 @@ mod tests {
         let (right, bottom) = to_desktop(w - 1, h - 1, desktop, scale).unwrap();
         assert!(desktop.left <= left && left < desktop.left + 5);
         assert!(desktop.top <= top && top < desktop.top + 5);
-        assert!(
-            desktop.left + desktop.width - 5 < right && right <= desktop.left + desktop.width - 1
-        );
-        assert!(
-            desktop.top + desktop.height - 5 < bottom && bottom <= desktop.top + desktop.height - 1
-        );
+        assert!(desktop.left + desktop.width - 5 < right && right < desktop.left + desktop.width);
+        assert!(desktop.top + desktop.height - 5 < bottom && bottom < desktop.top + desktop.height);
     }
 
     #[test]

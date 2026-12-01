@@ -107,12 +107,15 @@ impl ProcessRegistry {
 pub fn pid_is_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        // /proc/<pid>/stat: state is the field after the closing paren of
-        // the comm field, which may itself contain parens/spaces.
+        // /proc/<pid>/stat: `pid (comm) state ppid ...` — after the
+        // closing paren of the comm field (which may itself contain
+        // parens/spaces), the FIRST whitespace-separated field is the
+        // state (nth(0)); the second is the ppid (nth(1), used by the
+        // descendant walk in tools/process.rs — do not confuse the two).
         if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
             if let Some(close) = stat.rfind(')') {
                 let rest = &stat[close + 1..];
-                if let Some(state) = rest.split_whitespace().nth(1) {
+                if let Some(state) = rest.split_whitespace().next() {
                     return state != "Z";
                 }
                 return true;
@@ -220,5 +223,26 @@ mod tests {
         assert!(pid_is_alive(std::process::id()));
         assert!(!pid_is_alive(999_999_999));
         let _ = std::io::stdout().write_all(b"");
+    }
+
+    #[test]
+    fn zombie_counts_as_not_alive() {
+        // A child that has exited but has not been waited on is a zombie:
+        // it must NOT count as alive, or get_process_output would report
+        // `running: true` (and an exit code of null) for it forever.
+        // (Regression test: the state field is nth(0) after the comm
+        // paren, not nth(1) — nth(1) is the ppid and is never "Z".)
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("exit 0")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            !pid_is_alive(pid),
+            "exited child {pid} is a zombie, not alive"
+        );
+        let _ = child.wait();
     }
 }

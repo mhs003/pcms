@@ -1,13 +1,17 @@
 //! MCP tools: one submodule per family. Each handler returns
-//! `Ok(dict)` for a successful tool result (including a dict carrying an
-//! `"error"` key) or `Err(ToolError)` for a tool failure; the MCP layer
-//! turns `Err` into an `isError` content block — never a JSON-RPC error —
-//! matching the Python/FastMCP behaviour (spec §1.2, §5).
+//! `Ok(ToolOutcome::Dict(dict))` for a successful tool result (including a
+//! dict carrying an `"error"` key — the Python shape for almost every tool
+//! failure, spec §5) or `Err(ToolError)` for a tool failure that Python
+//! raises out of the tool: the MCP layer turns `Err` into an `isError`
+//! content block — never a JSON-RPC error. The one case that uses `Err`
+//! is `shell_exec` with a nonexistent `working_dir` (spec §5.1/§13 item
+//! 25: the `Popen` call sits outside the `try`, so the spawn failure
+//! propagates instead of becoming a `{"error": ...}` dict); the `isError`
+//! flag is what distinguishes it at the MCP layer.
 //!
-//! Wave 1: every handler except `system_info` is a stub returning
-//! `ToolError::not_implemented`; wave 2 fills in the bodies. The stubs are
-//! wired into dispatch and `tools/list` with their real schemas so wave 1
-//! is verifiable end-to-end.
+//! `take_screenshot` is the only non-dict tool (spec §5.10): it returns
+//! `ToolOutcome::Screenshot`, rendered by the MCP layer as an image
+//! content block plus a JSON text block, with no `structuredContent`.
 
 pub mod download;
 pub mod fs;
@@ -39,7 +43,74 @@ impl std::fmt::Display for ToolError {
 
 impl std::error::Error for ToolError {}
 
-pub type ToolResult = Result<Value, ToolError>;
+/// What a tool call produces: a structured dict (14 tools) or, for
+/// `take_screenshot` only, a JPEG image plus its info block (spec §5.10).
+#[derive(Debug, Clone)]
+pub enum ToolOutcome {
+    Dict(Value),
+    Screenshot { jpeg_b64: String, info: Value },
+}
+
+pub type ToolResult = Result<ToolOutcome, ToolError>;
+
+/// Shorthand for a successful dict result.
+pub fn ok_dict(v: Value) -> ToolResult {
+    Ok(ToolOutcome::Dict(v))
+}
+
+/// Shorthand for the Python `{"error": ...}` dict result (a successful
+/// tool call whose content carries the error; `isError` stays false).
+pub fn err_dict(msg: String) -> ToolResult {
+    Ok(ToolOutcome::Dict(serde_json::json!({"error": msg})))
+}
+
+/// Map a `std::io::Error` to the Python exception string for it, sanitised
+/// (`ClassName: [Errno N] ...: '<path>'` when a path is known). The class
+/// names mirror the Python exceptions `open()`/`stat()` raise:
+/// `FileNotFoundError`, `PermissionError`, `IsADirectoryError`,
+/// `FileExistsError`, falling back to `OSError` for anything else.
+pub fn io_error_string(
+    redactor: &crate::redact::Redactor,
+    e: &std::io::Error,
+    path: Option<&str>,
+) -> String {
+    use std::io::ErrorKind;
+    let errno = e.raw_os_error().unwrap_or(0);
+    let detail = |what: &str| match path {
+        Some(p) => format!("[Errno {errno}] {what}: '{p}'"),
+        None => format!("[Errno {errno}] {what}"),
+    };
+    let (class, msg) = match e.kind() {
+        ErrorKind::NotFound => ("FileNotFoundError", detail("No such file or directory")),
+        ErrorKind::PermissionDenied => ("PermissionError", detail("Permission denied")),
+        ErrorKind::AlreadyExists => ("FileExistsError", detail("File already exists")),
+        ErrorKind::IsADirectory => ("IsADirectoryError", detail("Is a directory")),
+        _ => ("OSError", e.to_string()),
+    };
+    redactor.safe_error(class, &msg)
+}
+
+/// Convenience accessors for tool arguments (dispatch already validated
+/// the required ones, so these only supply defaults for the optional ones).
+pub fn arg_str<'a>(args: &'a Value, name: &str, default: &'a str) -> &'a str {
+    args.get(name).and_then(|v| v.as_str()).unwrap_or(default)
+}
+
+pub fn arg_opt_str<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
+    args.get(name).and_then(|v| v.as_str())
+}
+
+pub fn arg_i64(args: &Value, name: &str, default: i64) -> i64 {
+    args.get(name).and_then(|v| v.as_i64()).unwrap_or(default)
+}
+
+pub fn arg_f64(args: &Value, name: &str, default: f64) -> f64 {
+    args.get(name).and_then(|v| v.as_f64()).unwrap_or(default)
+}
+
+pub fn arg_bool(args: &Value, name: &str, default: bool) -> bool {
+    args.get(name).and_then(|v| v.as_bool()).unwrap_or(default)
+}
 
 /// A tool's static definition for `tools/list`.
 #[derive(Debug, Clone)]

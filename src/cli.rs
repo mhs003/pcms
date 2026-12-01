@@ -15,7 +15,11 @@
 //! rebind-backoff stays inside `serve`.
 //!
 //! The PID-ownership guard (`is_our_pid`) requires: alive, `comm` is
-//! `pcms`, and the cmdline points at THIS checkout's `pcms` binary.
+//! `pcms`, the cmdline points at THIS checkout's `pcms` binary, and (on
+//! Unix) the process's working directory is this home's app dir — `serve`
+//! runs with cwd set to the app dir, so a `pcms` server from a DIFFERENT
+//! home on the same host is not ours (wave-2 fix: without the cwd check,
+//! two homes sharing one binary confused each other's start/stop).
 
 use crate::config::{self, Config};
 use crate::process_registry::pid_is_alive;
@@ -190,11 +194,13 @@ fn pid_comm(pid: u32) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
-/// A PID is "ours" only if ALL hold: alive, `comm` is `pcms`, and the
-/// cmdline mentions this checkout's `pcms` binary path. The `comm` check
-/// exists so a shell or editor whose cmdline merely mentions the binary is
-/// never killed.
-fn is_our_pid(pid: u32, binary_path: &str) -> bool {
+/// A PID is "ours" only if ALL hold: alive, `comm` is `pcms`, the
+/// cmdline mentions this checkout's `pcms` binary path, and (on Unix) the
+/// process's working directory is `app_dir`. The `comm` check exists so a
+/// shell or editor whose cmdline merely mentions the binary is never
+/// killed; the cwd check exists so a server from another home is never
+/// stopped by this home's `stop`.
+fn is_our_pid(pid: u32, binary_path: &str, app_dir: &std::path::Path) -> bool {
     // Never match our own CLI process: the CLI binary is `pcms`, its
     // comm is `pcms`, and its cmdline contains its own path — without this
     // exclusion every invocation would find itself as "already running",
@@ -202,6 +208,15 @@ fn is_our_pid(pid: u32, binary_path: &str) -> bool {
     if pid == 0 || pid == std::process::id() || !pid_is_alive(pid) {
         return false;
     }
+    #[cfg(unix)]
+    {
+        let want = fs::canonicalize(app_dir).unwrap_or_else(|_| app_dir.to_path_buf());
+        match fs::read_link(format!("/proc/{pid}/cwd")) {
+            Ok(cwd) if cwd == want => {}
+            _ => return false,
+        }
+    }
+    let _ = app_dir;
     if pid_comm(pid).as_deref() != Some("pcms") {
         return false;
     }
@@ -224,7 +239,7 @@ fn find_server_pids(cfg: &Config) -> Vec<u32> {
     let binary_path = own_binary_path();
     let mut out: Vec<u32> = Vec::new();
     if let Some(pid) = read_pid_file(cfg) {
-        if is_our_pid(pid, &binary_path) {
+        if is_our_pid(pid, &binary_path, &cfg.app_dir) {
             out.push(pid);
         }
     }
@@ -233,7 +248,7 @@ fn find_server_pids(cfg: &Config) -> Vec<u32> {
         if let Ok(entries) = fs::read_dir("/proc") {
             for entry in entries.flatten() {
                 if let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() {
-                    if !out.contains(&pid) && is_our_pid(pid, &binary_path) {
+                    if !out.contains(&pid) && is_our_pid(pid, &binary_path, &cfg.app_dir) {
                         out.push(pid);
                     }
                 }
@@ -398,7 +413,7 @@ async fn cmd_start(cfg: &Config) -> ExitCode {
 async fn cmd_status(cfg: &Config) -> ExitCode {
     let url = base_url(cfg);
     if let Some(pid) = read_pid_file(cfg) {
-        if is_our_pid(pid, &own_binary_path()) {
+        if is_our_pid(pid, &own_binary_path(), &cfg.app_dir) {
             if health_ok(cfg).await {
                 println!("pc-control-mcp is running (pid {pid}) at {url}");
                 return ExitCode::SUCCESS;
