@@ -1,0 +1,740 @@
+//! `pcms` command-line interface (clap derive).
+//!
+//! Subcommands: `start`, `status`, `logs`, `stop`, `serve`, `restart`,
+//! `enable [--now]`, `disable`. No args prints help.
+//!
+//! Behaviour mirrors the original `run.sh` (§10 of the spec) with the
+//! server binary renamed to `pcms` and the launcher folded into the
+//! binary itself: there is no `run.sh` any more. `start` spawns `pcms
+//! serve` detached (own process group, stdout/stderr to `.state/run.log`,
+//! PID in `.state/run.pid`) and polls `/health` for ~20 s.
+//!
+//! There is deliberately NO daemon/supervisor: no in-process crash-restart
+//! loop and no watch-takeover. Restarts come from systemd only when the
+//! user runs `pcms enable`. The server's in-process listener
+//! rebind-backoff stays inside `serve`.
+//!
+//! The PID-ownership guard (`is_our_pid`) requires: alive, `comm` is
+//! `pcms`, and the cmdline points at THIS checkout's `pcms` binary.
+
+use crate::config::{self, Config};
+use crate::process_registry::pid_is_alive;
+use crate::redact::Redactor;
+use crate::server::{run as serve_server, AppState};
+use clap::{CommandFactory, Parser, Subcommand};
+use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Placeholder token from `.env.example` — refused by the CLI (not by the
+/// server core, which only refuses an empty token).
+pub const PLACEHOLDER_TOKEN: &str = "change-me-to-a-long-random-string";
+
+/// `pcms` — expose a PC's capabilities as MCP tools over streamable HTTP.
+#[derive(Parser)]
+#[command(name = "pcms", version = "0.7.0", about = "pc-control-mcp server CLI")]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Option<Commands>,
+}
+
+#[derive(Subcommand)]
+pub enum Commands {
+    /// Start the server detached in the background (default way to run it).
+    Start,
+    /// Show whether the server is running (exit 0 running, 1 unhealthy, 3 stopped).
+    Status,
+    /// Print the last 100 lines of the logs, then follow new output.
+    Logs,
+    /// Stop the running server (SIGTERM, then SIGKILL stragglers).
+    Stop,
+    /// Run the MCP server in the foreground (what `start` spawns detached;
+    /// not the normal way users start it).
+    Serve,
+    /// Stop, then start.
+    Restart,
+    /// Install + enable a systemd user unit so the server starts on login.
+    Enable {
+        /// Also start the service now.
+        #[arg(long)]
+        now: bool,
+    },
+    /// Stop the systemd service and disable it (unit file left in place).
+    Disable,
+}
+
+fn die(msg: &str) -> ExitCode {
+    eprintln!("ERROR: {msg}");
+    ExitCode::from(1)
+}
+
+/// Token check for the CLI (stricter than the server core): missing AND
+/// placeholder are both refused, with the `run.sh`-style hints.
+fn check_token(cfg: &Config) -> Result<(), ExitCode> {
+    if cfg.token.is_empty() {
+        eprintln!(
+            "ERROR: REMOTE_PC_MCP_TOKEN is not set. Copy .env.example to .env and fill it in:\n       cp .env.example .env && $EDITOR .env"
+        );
+        return Err(ExitCode::from(1));
+    }
+    if cfg.token == PLACEHOLDER_TOKEN {
+        eprintln!(
+            "ERROR: REMOTE_PC_MCP_TOKEN is still the placeholder. Generate a real one:\n       openssl rand -hex 32"
+        );
+        return Err(ExitCode::from(1));
+    }
+    Ok(())
+}
+
+fn load_config() -> Result<Config, ExitCode> {
+    config::load().map_err(|msg| {
+        eprintln!("{msg}");
+        ExitCode::from(1)
+    })
+}
+
+/// Host to probe: `0.0.0.0`/`::`/`[::]`/empty map to `127.0.0.1` (you cannot
+/// connect to `0.0.0.0` as a destination).
+fn health_host(cfg: &Config) -> String {
+    match cfg.host.as_str() {
+        "" | "0.0.0.0" | "::" | "[::]" => "127.0.0.1".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn bracket(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
+}
+
+fn base_url(cfg: &Config) -> String {
+    format!("http://{}:{}", bracket(&health_host(cfg)), cfg.port)
+}
+
+fn health_url(cfg: &Config) -> String {
+    format!("{}/health", base_url(cfg))
+}
+
+fn run_log(cfg: &Config) -> PathBuf {
+    cfg.state_dir().join("run.log")
+}
+
+fn pid_file(cfg: &Config) -> PathBuf {
+    cfg.state_dir().join("run.pid")
+}
+
+fn server_log(cfg: &Config) -> PathBuf {
+    cfg.app_dir.join("server.log")
+}
+
+async fn health_ok(cfg: &Config) -> bool {
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    match client.get(health_url(cfg)).send().await {
+        Ok(r) => r.status().is_success(),
+        Err(_) => false,
+    }
+}
+
+/// True iff anything accepts a TCP connection on the health host:port
+/// (0.5 s timeout).
+fn port_in_use(cfg: &Config) -> bool {
+    let host = health_host(cfg);
+    let target = format!("{host}:{}", cfg.port);
+    let addrs: Vec<SocketAddr> = match target.to_socket_addrs() {
+        Ok(a) => a.collect(),
+        Err(_) => return false,
+    };
+    addrs
+        .iter()
+        .any(|addr| TcpStream::connect_timeout(addr, Duration::from_millis(500)).is_ok())
+}
+
+/// Absolute path of this `pcms` binary (canonicalised when possible).
+fn own_binary_path() -> String {
+    std::env::current_exe()
+        .ok()
+        .map(|p| {
+            let canon = fs::canonicalize(&p).unwrap_or(p);
+            canon.to_string_lossy().into_owned()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn pid_cmdline(pid: u32) -> Option<String> {
+    fs::read_to_string(format!("/proc/{pid}/cmdline")).ok()
+}
+
+#[cfg(not(unix))]
+fn pid_cmdline(_pid: u32) -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
+fn pid_comm(pid: u32) -> Option<String> {
+    fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
+/// A PID is "ours" only if ALL hold: alive, `comm` is `pcms`, and the
+/// cmdline mentions this checkout's `pcms` binary path. The `comm` check
+/// exists so a shell or editor whose cmdline merely mentions the binary is
+/// never killed.
+fn is_our_pid(pid: u32, binary_path: &str) -> bool {
+    // Never match our own CLI process: the CLI binary is `pcms`, its
+    // comm is `pcms`, and its cmdline contains its own path — without this
+    // exclusion every invocation would find itself as "already running",
+    // and `stop` would signal its own process group.
+    if pid == 0 || pid == std::process::id() || !pid_is_alive(pid) {
+        return false;
+    }
+    if pid_comm(pid).as_deref() != Some("pcms") {
+        return false;
+    }
+    match pid_cmdline(pid) {
+        Some(cmdline) => !binary_path.is_empty() && cmdline.contains(binary_path),
+        None => false,
+    }
+}
+
+fn read_pid_file(cfg: &Config) -> Option<u32> {
+    fs::read_to_string(pid_file(cfg))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+}
+
+/// The PID-file PID (if it passes `is_our_pid`) plus every PID whose
+/// cmdline points at this binary and passes `is_our_pid`, deduplicated,
+/// PID-file PID first. Always succeeds.
+fn find_server_pids(cfg: &Config) -> Vec<u32> {
+    let binary_path = own_binary_path();
+    let mut out: Vec<u32> = Vec::new();
+    if let Some(pid) = read_pid_file(cfg) {
+        if is_our_pid(pid, &binary_path) {
+            out.push(pid);
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                if let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() {
+                    if !out.contains(&pid) && is_our_pid(pid, &binary_path) {
+                        out.push(pid);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn remove_pid_file(cfg: &Config) {
+    let _ = fs::remove_file(pid_file(cfg));
+}
+
+fn last_lines(path: &PathBuf, n: usize) -> Vec<String> {
+    match fs::read_to_string(path) {
+        Ok(text) => {
+            let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+            let start = lines.len().saturating_sub(n);
+            lines[start..].to_vec()
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+async fn cmd_start(cfg: &Config) -> ExitCode {
+    if let Err(code) = check_token(cfg) {
+        return code;
+    }
+    let url = base_url(cfg);
+    let pids = find_server_pids(cfg);
+    if let Some(first) = pids.first() {
+        if health_ok(cfg).await {
+            println!("pc-control-mcp is already running (pid {first}) at {url}");
+            println!("  logs:    pcms logs");
+            println!("  stop:    pcms stop");
+            return ExitCode::SUCCESS;
+        }
+        return die(&format!(
+            "pid {first} looks like this server but /health is not responding; run pcms stop first"
+        ));
+    }
+    if health_ok(cfg).await {
+        println!("A pc-control-mcp server is already responding at {url}");
+        println!("It was not started by this command (no pid file).");
+        return ExitCode::SUCCESS;
+    }
+    if port_in_use(cfg) {
+        return die(&format!(
+            "port {} is already in use by another program (see `.env` / REMOTE_PC_MCP_PORT)",
+            cfg.port
+        ));
+    }
+    if let Err(e) = fs::create_dir_all(cfg.state_dir()) {
+        return die(&format!(
+            "cannot create state dir {}: {e}",
+            cfg.state_dir().display()
+        ));
+    }
+    remove_pid_file(cfg);
+    if fs::write(run_log(cfg), "").is_err() {
+        return die("cannot truncate run log");
+    }
+    println!("Starting pc-control-mcp ...");
+
+    // Detached launch: own process group (setsid-equivalent for group-kill
+    // purposes), stdin /dev/null, stdout+stderr appended to run.log.
+    let log_file = match fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(run_log(cfg))
+    {
+        Ok(f) => f,
+        Err(e) => return die(&format!("cannot open run log: {e}")),
+    };
+    let log_file2 = match log_file.try_clone() {
+        Ok(f) => f,
+        Err(e) => return die(&format!("cannot open run log: {e}")),
+    };
+    #[cfg(unix)]
+    let child = {
+        use std::os::unix::process::CommandExt;
+        std::process::Command::new(
+            std::env::current_exe().unwrap_or_else(|_| PathBuf::from("pcms")),
+        )
+        .arg("serve")
+        .current_dir(&cfg.app_dir)
+        .env("REMOTE_PC_MCP_HOME", &cfg.app_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log_file))
+        .stderr(std::process::Stdio::from(log_file2))
+        .process_group(0)
+        .spawn()
+    };
+    #[cfg(not(unix))]
+    let child = std::process::Command::new(
+        std::env::current_exe().unwrap_or_else(|_| PathBuf::from("pcms")),
+    )
+    .arg("serve")
+    .current_dir(&cfg.app_dir)
+    .env("REMOTE_PC_MCP_HOME", &cfg.app_dir)
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::from(log_file))
+    .stderr(std::process::Stdio::from(log_file2))
+    .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => return die(&format!("failed to start server: {e}")),
+    };
+    let pid = child.id();
+    if fs::write(pid_file(cfg), pid.to_string()).is_err() {
+        return die("cannot write pid file");
+    }
+
+    // Health poll (~20 s): up to 80 x (probe + 0.25 s); a fast crash is
+    // noticed immediately via the PID check.
+    let mut up = false;
+    for _ in 0..80 {
+        if !pid_is_alive(pid) {
+            break;
+        }
+        if health_ok(cfg).await {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    if up {
+        println!("pc-control-mcp is running (pid {pid}) at {url}");
+        println!("  logs:    pcms logs");
+        println!("  status:  pcms status");
+        println!("  stop:    pcms stop");
+        println!();
+        println!("This is not installed as a service: closing the session/rebooting stops it.");
+        return ExitCode::SUCCESS;
+    }
+    eprintln!("ERROR: server did not come up.");
+    let tail = last_lines(&run_log(cfg), 20);
+    if !tail.is_empty() {
+        eprintln!("--- last lines of {} ---", run_log(cfg).display());
+        for line in tail {
+            eprintln!("{line}");
+        }
+    }
+    if pid_is_alive(pid) {
+        #[cfg(unix)]
+        {
+            // Process-group first, falling back to the bare PID.
+            if unsafe { libc::kill(-(pid as i32), libc::SIGTERM) } != 0 {
+                unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+    }
+    remove_pid_file(cfg);
+    ExitCode::from(1)
+}
+
+async fn cmd_status(cfg: &Config) -> ExitCode {
+    let url = base_url(cfg);
+    if let Some(pid) = read_pid_file(cfg) {
+        if is_our_pid(pid, &own_binary_path()) {
+            if health_ok(cfg).await {
+                println!("pc-control-mcp is running (pid {pid}) at {url}");
+                return ExitCode::SUCCESS;
+            }
+            println!("pc-control-mcp process {pid} exists but /health is not responding");
+            println!("  log: {}", run_log(cfg).display());
+            return ExitCode::from(1);
+        }
+    }
+    remove_pid_file(cfg);
+    if health_ok(cfg).await {
+        println!("pc-control-mcp is responding at {url} (not started by pcms)");
+        return ExitCode::SUCCESS;
+    }
+    println!("pc-control-mcp is stopped");
+    ExitCode::from(3)
+}
+
+async fn cmd_logs(cfg: &Config) -> ExitCode {
+    let run = run_log(cfg);
+    let app = server_log(cfg);
+    let run_exists = run.exists();
+    let app_exists = app.exists();
+    if !run_exists && !app_exists {
+        println!("No logs yet. Start the server with pcms start");
+        return ExitCode::from(1);
+    }
+    let mut offsets: Vec<(PathBuf, u64)> = Vec::new();
+    // Print via fallible writes: piping to `head` (or any closed stdout)
+    // must exit quietly, not panic on EPIPE the way `println!` does.
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    for (path, exists) in [(&run, run_exists), (&app, app_exists)] {
+        if !exists {
+            continue;
+        }
+        if run_exists && app_exists && writeln!(out, "==> {} <==", path.display()).is_err() {
+            return ExitCode::SUCCESS;
+        }
+        for line in last_lines(path, 100) {
+            if writeln!(out, "{line}").is_err() {
+                return ExitCode::SUCCESS;
+            }
+        }
+        let len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        offsets.push((path.clone(), len));
+    }
+    // Follow new output until Ctrl-C (tail -f equivalent).
+    if writeln!(out, "-- following (Ctrl-C to stop) --").is_err() {
+        return ExitCode::SUCCESS;
+    }
+    let _ = out.flush();
+    drop(out);
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                let stdout = std::io::stdout();
+                let mut out = stdout.lock();
+                for (path, offset) in offsets.iter_mut() {
+                    if let Ok(mut f) = fs::File::open(path) {
+                        if f.seek(SeekFrom::Start(*offset)).is_ok() {
+                            let mut buf = String::new();
+                            if f.read_to_string(&mut buf).is_ok() && !buf.is_empty() {
+                                *offset += buf.len() as u64;
+                                if write!(out, "{buf}").is_err() {
+                                    return ExitCode::SUCCESS;
+                                }
+                                let _ = out.flush();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(unix)]
+fn signal_pid(pid: u32, sig: libc::c_int) {
+    // Process group first, falling back to the bare PID.
+    if unsafe { libc::kill(-(pid as i32), sig) } != 0 {
+        unsafe { libc::kill(pid as i32, sig) };
+    }
+}
+
+async fn cmd_stop(cfg: &Config) -> ExitCode {
+    let pids = find_server_pids(cfg);
+    if pids.is_empty() {
+        remove_pid_file(cfg);
+        println!("pc-control-mcp is already stopped");
+        return ExitCode::SUCCESS;
+    }
+    let joined = pids
+        .iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    println!("Stopping pc-control-mcp (pid {joined}) ...");
+    #[cfg(unix)]
+    for pid in &pids {
+        signal_pid(*pid, libc::SIGTERM);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pids;
+    }
+    // Grace period, up to 10 s.
+    for _ in 0..100 {
+        if pids.iter().all(|pid| !pid_is_alive(*pid)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // SIGKILL stragglers; no wait after SIGKILL.
+    #[cfg(unix)]
+    for pid in &pids {
+        if pid_is_alive(*pid) {
+            eprintln!("Process {pid} ignored SIGTERM; sending SIGKILL");
+            signal_pid(*pid, libc::SIGKILL);
+        }
+    }
+    remove_pid_file(cfg);
+    println!("pc-control-mcp stopped");
+    ExitCode::SUCCESS
+}
+
+/// The foreground server (what `start` spawns detached). Token check here
+/// is the CLI's strict one (missing AND placeholder).
+async fn cmd_serve(cfg: Config) -> ExitCode {
+    #[cfg(windows)]
+    {
+        // Per-monitor DPI awareness v2, falling back to v1, ignoring
+        // failure — mirrors the Python startup (spec §1.6).
+        use windows::Win32::UI::HiDpi::{
+            SetProcessDpiAwareness, SetProcessDpiAwarenessContext,
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, PROCESS_PER_MONITOR_DPI_AWARE,
+        };
+        unsafe {
+            if !SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).as_bool()
+            {
+                let _ = SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE);
+            }
+        }
+    }
+    if let Err(code) = check_token(&cfg) {
+        return code;
+    }
+    if let Err(e) = fs::create_dir_all(cfg.state_dir()) {
+        eprintln!(
+            "ERROR: cannot create state dir {}: {e}",
+            cfg.state_dir().display()
+        );
+        return ExitCode::from(1);
+    }
+    crate::logging::init(&cfg.app_dir);
+    let redactor = Arc::new(Redactor::new(
+        &cfg.home_dir.to_string_lossy(),
+        &cfg.app_dir.to_string_lossy(),
+        &cfg.token,
+    ));
+    let cfg = Arc::new(cfg);
+    let state = AppState::new(cfg, redactor);
+    let dropped = {
+        let mut reg = state.registry.lock().await;
+        reg.gc_dead()
+    };
+    if !dropped.is_empty() {
+        tracing::info!("GC dropped {} dead process entries", dropped.len());
+    }
+    serve_server(state).await;
+    ExitCode::SUCCESS
+}
+
+fn systemctl(args: &[&str]) -> std::io::Result<std::process::Output> {
+    std::process::Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .output()
+}
+
+fn cmd_enable(cfg: &Config, now: bool) -> ExitCode {
+    let unit_dir = dirs_home().join(".config/systemd/user");
+    let unit_path = unit_dir.join("pcms.service");
+    if let Err(e) = fs::create_dir_all(&unit_dir) {
+        return die(&format!("cannot create {}: {e}", unit_dir.display()));
+    }
+    let binary = own_binary_path();
+    let content = format!(
+        "[Unit]\nDescription=pc-control-mcp server\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nWorkingDirectory={}\nEnvironmentFile={}/.env\nExecStart={} serve\nRestart=on-failure\nRestartSec=5s\n\n[Install]\nWantedBy=default.target\n",
+        cfg.app_dir.display(),
+        cfg.app_dir.display(),
+        binary
+    );
+    if let Err(e) = fs::write(&unit_path, content) {
+        return die(&format!("cannot write {}: {e}", unit_path.display()));
+    }
+    println!("Wrote systemd user unit: {}", unit_path.display());
+    // NOTE: `daemon-reload` takes no unit argument.
+    for args in [&["daemon-reload"][..], &["enable", "pcms"][..]] {
+        match systemctl(args) {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                eprintln!("ERROR: systemctl --user {} failed:", args.join(" "));
+                eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+                return ExitCode::from(1);
+            }
+            Err(e) => return die(&format!("cannot run systemctl: {e}")),
+        }
+    }
+    if now {
+        match systemctl(&["start", "pcms"]) {
+            Ok(out) if out.status.success() => println!("Started pcms service."),
+            Ok(out) => {
+                eprintln!("ERROR: systemctl --user start pcms failed:");
+                eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+                return ExitCode::from(1);
+            }
+            Err(e) => return die(&format!("cannot run systemctl: {e}")),
+        }
+    }
+    // Linger hint (never changed by us).
+    let user = std::env::var("USER").unwrap_or_default();
+    let linger = std::process::Command::new("loginctl")
+        .args(["show-user", &user, "-p", "Linger"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    match linger.as_deref() {
+        Some("Linger=no") => {
+            println!(
+                "Hint: lingering is off for {user}; the service stops at logout unless you run:"
+            );
+            println!("  sudo loginctl enable-linger {user}");
+        }
+        Some("Linger=yes") => {}
+        _ => {
+            println!("Hint: could not determine linger state; if the service should survive logout, run:");
+            println!("  sudo loginctl enable-linger {user}");
+        }
+    }
+    println!("Enabled pcms service (unit: {}).", unit_path.display());
+    ExitCode::SUCCESS
+}
+
+fn dirs_home() -> PathBuf {
+    std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("~"))
+}
+
+fn cmd_disable() -> ExitCode {
+    match systemctl(&["stop", "pcms"]) {
+        Ok(out) if out.status.success() => println!("Stopped pcms service."),
+        Ok(_) => println!("pcms service was not running."),
+        Err(e) => {
+            eprintln!("ERROR: cannot run systemctl: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    match systemctl(&["disable", "pcms"]) {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            eprintln!("ERROR: systemctl --user disable pcms failed:");
+            eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+            return ExitCode::from(1);
+        }
+        Err(e) => return die(&format!("cannot run systemctl: {e}")),
+    }
+    println!("Disabled pcms service. The unit file was left in place.");
+    ExitCode::SUCCESS
+}
+
+pub async fn run_cli() -> ExitCode {
+    let cli = Cli::parse();
+    let Some(command) = cli.command else {
+        // No args prints help (fallible write: piping to `head` must not
+        // panic on EPIPE).
+        let _ = Cli::command().print_help();
+        let _ = writeln!(std::io::stdout());
+        return ExitCode::SUCCESS;
+    };
+    // `serve` and `start` need the config (and .env); the others work
+    // without a token, but still resolve the app dir the same way.
+    match command {
+        Commands::Serve => {
+            let cfg = match load_config() {
+                Ok(c) => c,
+                Err(code) => return code,
+            };
+            cmd_serve(cfg).await
+        }
+        Commands::Start => {
+            let cfg = match load_config() {
+                Ok(c) => c,
+                Err(code) => return code,
+            };
+            cmd_start(&cfg).await
+        }
+        Commands::Status => {
+            let cfg = match load_config() {
+                Ok(c) => c,
+                Err(code) => return code,
+            };
+            cmd_status(&cfg).await
+        }
+        Commands::Logs => {
+            let cfg = match load_config() {
+                Ok(c) => c,
+                Err(code) => return code,
+            };
+            cmd_logs(&cfg).await
+        }
+        Commands::Stop => {
+            let cfg = match load_config() {
+                Ok(c) => c,
+                Err(code) => return code,
+            };
+            cmd_stop(&cfg).await
+        }
+        Commands::Restart => {
+            let cfg = match load_config() {
+                Ok(c) => c,
+                Err(code) => return code,
+            };
+            let _ = cmd_stop(&cfg).await;
+            cmd_start(&cfg).await
+        }
+        Commands::Enable { now } => {
+            let cfg = match load_config() {
+                Ok(c) => c,
+                Err(code) => return code,
+            };
+            cmd_enable(&cfg, now)
+        }
+        Commands::Disable => cmd_disable(),
+    }
+}

@@ -1,0 +1,43 @@
+[package]
+name = "pcms"
+version = "0.7.0"
+edition = "2021"
+description = "Expose a PC's capabilities as MCP tools over streamable HTTP (Rust remake of remote-pc-mcp)"
+license = "MIT"
+
+[[bin]]
+name = "pcms"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-core = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+# Listed for parity with the spec's dependency set; size-based rotation is
+# implemented by a custom writer in logging.rs because tracing-appender only
+# offers time-based rotation, and the spec requires 10 MiB x 5 by size.
+tracing-appender = "0.2"
+subtle = "2"
+base64 = "0.22"
+reqwest = { version = "0.12", features = ["rustls-tls"], default-features = false }
+image = "0.25"
+sysinfo = "0.37"
+enigo = "0.6"
+chrono = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse"] }
+
+[profile.release]
+opt-level = 3
+
+# image / enigo / reqwest / tracing-appender are intentionally included in
+# wave 1 so the dependency tree is settled; wave 2's tool bodies use them.
+[lints.cargo]
+unused_dependencies = "allow"

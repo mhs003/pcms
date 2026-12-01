@@ -1,0 +1,320 @@
+//! MCP tools: one submodule per family. Each handler returns
+//! `Ok(dict)` for a successful tool result (including a dict carrying an
+//! `"error"` key) or `Err(ToolError)` for a tool failure; the MCP layer
+//! turns `Err` into an `isError` content block — never a JSON-RPC error —
+//! matching the Python/FastMCP behaviour (spec §1.2, §5).
+//!
+//! Wave 1: every handler except `system_info` is a stub returning
+//! `ToolError::not_implemented`; wave 2 fills in the bodies. The stubs are
+//! wired into dispatch and `tools/list` with their real schemas so wave 1
+//! is verifiable end-to-end.
+
+pub mod download;
+pub mod fs;
+pub mod input;
+pub mod process;
+pub mod screen;
+pub mod shell;
+pub mod system;
+
+use crate::server::AppState;
+use serde_json::Value;
+
+/// A tool-level failure. Rendered by the MCP layer as `isError` content
+/// carrying `{"error": <message>}`.
+#[derive(Debug, Clone)]
+pub struct ToolError(pub String);
+
+impl ToolError {
+    pub fn not_implemented(name: &str) -> Self {
+        Self(format!("{name} is not implemented yet"))
+    }
+}
+
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ToolError {}
+
+pub type ToolResult = Result<Value, ToolError>;
+
+/// A tool's static definition for `tools/list`.
+#[derive(Debug, Clone)]
+pub struct ToolDef {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub input_schema: Value,
+}
+
+fn schema(props: Value, required: &[&str]) -> Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": props,
+        "required": required,
+        "additionalProperties": false,
+    })
+}
+
+/// All 15 tools, in the Python registration order, with the JSON schemas
+/// matching the Python FastMCP-generated schemas for the function signatures
+/// (spec §5). `Optional[X]` parameters render as `anyOf: [X, null]` with a
+/// `null` default, as Pydantic v2 generates them; parameters with a
+/// non-null default carry that `default`.
+pub fn tool_defs() -> Vec<ToolDef> {
+    vec![
+        ToolDef {
+            name: "shell_exec",
+            description: "Run a shell command. Returns stdout, stderr, exit_code.\n\ntimeout is capped at REMOTE_PC_MCP_MAX_SHELL_TIMEOUT (default 600s).",
+            input_schema: schema(
+                serde_json::json!({
+                    "command": {"type": "string"},
+                    "timeout": {"type": "integer", "default": 30},
+                    "working_dir": { "anyOf": [{"type": "string"}, {"type": "null"}], "default": null },
+                }),
+                &["command"],
+            ),
+        },
+        ToolDef {
+            name: "read_file",
+            description: "Read a file as text, with base64 fallback for binary files.\n\nFiles larger than REMOTE_PC_MCP_MAX_READ_BYTES (default 50 MB) are rejected.",
+            input_schema: schema(
+                serde_json::json!({
+                    "path": {"type": "string"},
+                    "encoding": {"type": "string", "default": "utf-8"},
+                }),
+                &["path"],
+            ),
+        },
+        ToolDef {
+            name: "write_file",
+            description: "Write content to a file. Set base64_encoded=True for binary data.\n\nContent larger than REMOTE_PC_MCP_MAX_WRITE_BYTES (default 50 MB) is rejected.",
+            input_schema: schema(
+                serde_json::json!({
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                    "encoding": {"type": "string", "default": "utf-8"},
+                    "base64_encoded": {"type": "boolean", "default": false},
+                }),
+                &["path", "content"],
+            ),
+        },
+        ToolDef {
+            name: "list_directory",
+            description: "List files and subdirectories at a path.",
+            input_schema: schema(
+                serde_json::json!({
+                    "path": {"type": "string"},
+                    "recursive": {"type": "boolean", "default": false},
+                }),
+                &["path"],
+            ),
+        },
+        ToolDef {
+            name: "system_info",
+            description: "Return OS, CPU, RAM, and GPU (via nvidia-smi) information.",
+            input_schema: schema(serde_json::json!({}), &[]),
+        },
+        ToolDef {
+            name: "start_process",
+            description: "Start a long-running command in the background. Returns PID to track it.",
+            input_schema: schema(
+                serde_json::json!({
+                    "command": {"type": "string"},
+                    "working_dir": { "anyOf": [{"type": "string"}, {"type": "null"}], "default": null },
+                }),
+                &["command"],
+            ),
+        },
+        ToolDef {
+            name: "get_process_output",
+            description: "Get the latest stdout/stderr from a process started with start_process.",
+            input_schema: schema(
+                serde_json::json!({
+                    "pid": {"type": "integer"},
+                    "tail_lines": {"type": "integer", "default": 100},
+                }),
+                &["pid"],
+            ),
+        },
+        ToolDef {
+            name: "kill_process",
+            description: "Terminate a process by PID.",
+            input_schema: schema(
+                serde_json::json!({
+                    "pid": {"type": "integer"},
+                }),
+                &["pid"],
+            ),
+        },
+        ToolDef {
+            name: "download_file",
+            description: "Download a file from a URL to a local path on this machine.",
+            input_schema: schema(
+                serde_json::json!({
+                    "url": {"type": "string"},
+                    "destination": {"type": "string"},
+                }),
+                &["url", "destination"],
+            ),
+        },
+        ToolDef {
+            name: "take_screenshot",
+            description: "Capture the whole desktop, every monitor, as an image sized for a vision model.",
+            input_schema: schema(
+                serde_json::json!({
+                    "save_path": { "anyOf": [{"type": "string"}, {"type": "null"}], "default": null },
+                    "delay": {"type": "number", "default": 0.0},
+                }),
+                &[],
+            ),
+        },
+        ToolDef {
+            name: "click",
+            description: "Click at (x, y) in take_screenshot's image. button = 'left' | 'right' | 'middle'.",
+            input_schema: schema(
+                serde_json::json!({
+                    "x": {"type": "integer"},
+                    "y": {"type": "integer"},
+                    "button": {"type": "string", "default": "left"},
+                    "clicks": {"type": "integer", "default": 1},
+                }),
+                &["x", "y"],
+            ),
+        },
+        ToolDef {
+            name: "move_mouse",
+            description: "Move the cursor to (x, y) in take_screenshot's image. duration > 0 animates the movement.",
+            input_schema: schema(
+                serde_json::json!({
+                    "x": {"type": "integer"},
+                    "y": {"type": "integer"},
+                    "duration": {"type": "number", "default": 0.0},
+                }),
+                &["x", "y"],
+            ),
+        },
+        ToolDef {
+            name: "type_text",
+            description: "Type a string into the focused window, exactly as given. interval = seconds between characters.",
+            input_schema: schema(
+                serde_json::json!({
+                    "text": {"type": "string"},
+                    "interval": {"type": "number", "default": 0.01},
+                }),
+                &["text"],
+            ),
+        },
+        ToolDef {
+            name: "press_key",
+            description: "Press a single key or hotkey combo. Examples: 'enter', 'f11', 'ctrl+c', 'win+d'.",
+            input_schema: schema(
+                serde_json::json!({
+                    "key": {"type": "string"},
+                }),
+                &["key"],
+            ),
+        },
+        ToolDef {
+            name: "scroll",
+            description: "Scroll the mouse wheel by amount notches. Positive = up, negative = down.",
+            input_schema: schema(
+                serde_json::json!({
+                    "amount": {"type": "integer"},
+                    "x": { "anyOf": [{"type": "integer"}, {"type": "null"}], "default": null },
+                    "y": { "anyOf": [{"type": "integer"}, {"type": "null"}], "default": null },
+                }),
+                &["amount"],
+            ),
+        },
+    ]
+}
+
+/// Required arguments per tool, for dispatch-level validation:
+/// (parameter name, expected JSON type: "string" | "integer" | "number" | "boolean").
+pub fn required_args(name: &str) -> &'static [(&'static str, &'static str)] {
+    match name {
+        "shell_exec" | "start_process" => &[("command", "string")],
+        "read_file" => &[("path", "string")],
+        "write_file" => &[("path", "string"), ("content", "string")],
+        "list_directory" => &[("path", "string")],
+        "get_process_output" | "kill_process" => &[("pid", "integer")],
+        "download_file" => &[("url", "string"), ("destination", "string")],
+        "click" | "move_mouse" => &[("x", "integer"), ("y", "integer")],
+        "type_text" => &[("text", "string")],
+        "press_key" => &[("key", "string")],
+        "scroll" => &[("amount", "integer")],
+        _ => &[],
+    }
+}
+
+/// Dispatch a tool call by name. Returns `None` for an unknown tool name
+/// (the MCP layer turns that into a JSON-RPC error).
+pub async fn dispatch(name: &str, args: &Value, state: &AppState) -> Option<ToolResult> {
+    match name {
+        "shell_exec" => Some(shell::run(args, state).await),
+        "read_file" => Some(fs::read_file(args, state).await),
+        "write_file" => Some(fs::write_file(args, state).await),
+        "list_directory" => Some(fs::list_directory(args, state).await),
+        "system_info" => Some(system::run(args, state).await),
+        "start_process" => Some(process::start_process(args, state).await),
+        "get_process_output" => Some(process::get_process_output(args, state).await),
+        "kill_process" => Some(process::kill_process(args, state).await),
+        "download_file" => Some(download::run(args, state).await),
+        "take_screenshot" => Some(screen::take_screenshot(args, state).await),
+        "click" => Some(screen::click(args, state).await),
+        "move_mouse" => Some(screen::move_mouse(args, state).await),
+        "type_text" => Some(input::type_text(args, state).await),
+        "press_key" => Some(input::press_key(args, state).await),
+        "scroll" => Some(screen::scroll(args, state).await),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fifteen_tools_in_registration_order() {
+        let defs = tool_defs();
+        assert_eq!(defs.len(), 15);
+        let names: Vec<&str> = defs.iter().map(|d| d.name).collect();
+        assert_eq!(
+            names,
+            [
+                "shell_exec",
+                "read_file",
+                "write_file",
+                "list_directory",
+                "system_info",
+                "start_process",
+                "get_process_output",
+                "kill_process",
+                "download_file",
+                "take_screenshot",
+                "click",
+                "move_mouse",
+                "type_text",
+                "press_key",
+                "scroll",
+            ]
+        );
+    }
+
+    #[test]
+    fn schemas_have_required_and_object_type() {
+        for def in tool_defs() {
+            assert_eq!(def.input_schema["type"], "object");
+            assert!(def.input_schema["required"].is_array());
+        }
+        let shell = &tool_defs()[0];
+        assert_eq!(
+            shell.input_schema["required"],
+            serde_json::json!(["command"])
+        );
+        assert_eq!(shell.input_schema["properties"]["timeout"]["default"], 30);
+    }
+}
