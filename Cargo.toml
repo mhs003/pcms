@@ -1,6 +1,6 @@
 [package]
 name = "pcms"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 description = "Expose a PC's capabilities as MCP tools over streamable HTTP"
 license = "MIT"
@@ -32,6 +32,7 @@ image = "0.25"
 sysinfo = "0.37"
 enigo = "0.6"
 chrono = "0.4"
+dirs = "7"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }

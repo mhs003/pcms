@@ -1,0 +1,270 @@
+name: Release
+
+# Creates a GitHub release ONLY when a version tag `vX.Y.Z` is pushed.
+# Pushing to master (or any branch) never creates a release.
+#
+# Design:
+# - The `validate` job is the single gate: the tag must exactly match the
+#   version in Cargo.toml (the single source of truth — no version number
+#   is hardcoded anywhere in this file; `src/lib.rs` VERSION is derived
+#   from `CARGO_PKG_VERSION`, so there is no second copy to check) and
+#   CHANGELOG.md must contain a `## [X.Y.Z]` section. Either check failing
+#   aborts the whole release.
+# - One build job per platform. Linux x86_64 AND Windows x86_64 are the
+#   required jobs: the release is created only if both succeed. macOS
+#   aarch64 and Linux aarch64 are best-effort (`continue-on-error: true`):
+#   they have never been proven end-to-end (see README "Releases"), so a
+#   failure there is reported in the job log and the release notes the
+#   missing artifact, but it must NOT block shipping the required
+#   Linux/Windows binaries. Dropping an unproven platform from the matrix
+#   instead would hide the failure silently; keeping it best-effort keeps
+#   it visible. Windows is required because it is a supported platform:
+#   the required Windows CI job on `windows-latest` is the compile proof.
+# - The release is made with the `gh` CLI (preinstalled on every
+#   GitHub-hosted runner) and the automatic GITHUB_TOKEN, instead of a
+#   third-party release action: fewer moving parts, no action version to
+#   pin or audit, and the exact command is visible in this file.
+# - Artifacts are named `pcms-<os>-<arch>` (Windows keeps its `.exe`)
+#   and each ships with a SHA256 checksum file (`<name>.sha256`).
+#
+# NOTE: the first real tag push is the first live run of this workflow —
+# it has only been validated statically (actionlint) plus local
+# simulation of the version / changelog steps. The cross-platform builds
+# in particular are unproven until that run.
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write # needed for `gh release create` with GITHUB_TOKEN
+
+jobs:
+  validate:
+    name: validate tag vs Cargo.toml + CHANGELOG
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Check tag matches Cargo.toml version
+        id: version
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)"
+          if [ -z "$VERSION" ]; then
+            echo "::error::could not read version from Cargo.toml"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [ "v$VERSION" != "$TAG" ]; then
+            echo "::error::Tag $TAG does not match Cargo.toml version $VERSION — bump Cargo.toml first, then tag v$VERSION"
+            exit 1
+          fi
+          echo "Tag $TAG matches Cargo.toml version $VERSION"
+
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          set -euo pipefail
+          VERSION="$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)"
+          # Exact string match on the heading (no regex): avoids escaping
+          # the dots in the version and any awk escape warnings.
+          awk -v ver="$VERSION" '
+            /^## [[]/ { if (found) exit; if (substr($0, 1, length(ver) + 5) == "## [" ver "]") found = 1; next }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          if ! grep -q '[^[:space:]]' release-notes.md; then
+            echo "::error::No '## [$VERSION]' section found in CHANGELOG.md — add the release section before tagging"
+            exit 1
+          fi
+          echo "Release notes for $VERSION:"
+          cat release-notes.md
+
+      - name: Upload release notes
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
+
+  build-linux:
+    name: build Linux x86_64 (required)
+    runs-on: ubuntu-latest
+    needs: validate
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Build release binary
+        run: cargo build --release --target x86_64-unknown-linux-gnu
+
+      - name: Package artifact + checksum
+        run: |
+          cp target/x86_64-unknown-linux-gnu/release/pcms pcms-linux-x86_64
+          sha256sum pcms-linux-x86_64 > pcms-linux-x86_64.sha256
+          cat pcms-linux-x86_64.sha256
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pcms-linux-x86_64
+          path: |
+            pcms-linux-x86_64
+            pcms-linux-x86_64.sha256
+          if-no-files-found: error
+
+  build-windows:
+    name: build Windows x86_64 (required)
+    runs-on: windows-latest
+    needs: validate
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain + MSVC target
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add x86_64-pc-windows-msvc
+
+      - name: Build release binary
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Package artifact + checksum
+        run: |
+          cp target/x86_64-pc-windows-msvc/release/pcms.exe pcms-windows-x86_64.exe
+          sha256sum pcms-windows-x86_64.exe > pcms-windows-x86_64.exe.sha256
+          cat pcms-windows-x86_64.exe.sha256
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pcms-windows-x86_64
+          path: |
+            pcms-windows-x86_64.exe
+            pcms-windows-x86_64.exe.sha256
+          if-no-files-found: error
+
+  build-macos-arm:
+    name: build macOS aarch64 (best-effort)
+    runs-on: macos-14 # Apple Silicon runner: aarch64 target builds natively
+    needs: validate
+    continue-on-error: true
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Build release binary
+        run: cargo build --release --target aarch64-apple-darwin
+
+      - name: Package artifact + checksum
+        run: |
+          cp target/aarch64-apple-darwin/release/pcms pcms-macos-aarch64
+          shasum -a 256 pcms-macos-aarch64 > pcms-macos-aarch64.sha256
+          cat pcms-macos-aarch64.sha256
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pcms-macos-aarch64
+          path: |
+            pcms-macos-aarch64
+            pcms-macos-aarch64.sha256
+          if-no-files-found: error
+
+  build-linux-arm:
+    name: build Linux aarch64 (best-effort, cross)
+    runs-on: ubuntu-latest
+    needs: validate
+    continue-on-error: true
+    env:
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+      CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install cross linker
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Install Rust toolchain + aarch64 target
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add aarch64-unknown-linux-gnu
+
+      - name: Build release binary
+        run: cargo build --release --target aarch64-unknown-linux-gnu
+
+      - name: Package artifact + checksum
+        run: |
+          cp target/aarch64-unknown-linux-gnu/release/pcms pcms-linux-aarch64
+          sha256sum pcms-linux-aarch64 > pcms-linux-aarch64.sha256
+          cat pcms-linux-aarch64.sha256
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pcms-linux-aarch64
+          path: |
+            pcms-linux-aarch64
+            pcms-linux-aarch64.sha256
+          if-no-files-found: error
+
+  release:
+    name: create GitHub release
+    runs-on: ubuntu-latest
+    needs: [validate, build-linux, build-windows, build-macos-arm, build-linux-arm]
+    # Runs even if a best-effort build failed, but only when validation
+    # and both required builds (Linux x86_64, Windows x86_64) succeeded.
+    if: always() && needs.validate.result == 'success' && needs.build-linux.result == 'success' && needs.build-windows.result == 'success'
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pcms-*
+          merge-multiple: true
+
+      - name: Download release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+
+      - name: Report which platform artifacts are present
+        run: |
+          ls -l
+          for f in pcms-linux-aarch64 pcms-macos-aarch64; do
+            if [ -f "$f" ]; then
+              echo "present: $f"
+            else
+              echo "::warning::missing best-effort artifact: $f (its build job failed — see its log; the release proceeds with the artifacts that built)"
+            fi
+          done
+          for f in pcms-linux-x86_64 pcms-windows-x86_64.exe; do
+            if [ -f "$f" ]; then
+              echo "present: $f"
+            else
+              echo "::error::required artifact missing: $f"
+              exit 1
+            fi
+          done
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "${GITHUB_REF_NAME}" \
+            --notes-file release-notes.md \
+            pcms-*

@@ -376,7 +376,7 @@ async fn health_ok_without_auth() {
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["status"], "ok");
     assert_eq!(body["server"], "pc-control-mcp");
-    assert_eq!(body["version"], "0.8.0");
+    assert_eq!(body["version"], pcms::VERSION);
 }
 
 #[tokio::test]
@@ -791,7 +791,7 @@ async fn system_info_fields_and_os_version() {
         assert!(info.get(key).is_some(), "missing field {key}");
     }
     assert!(info["gpu"].is_array());
-    assert_eq!(info["server_version"], "0.8.0");
+    assert_eq!(info["server_version"], pcms::VERSION);
     // Wave-1 bug: os_version was "" on this host; the uname fix must
     // produce a non-empty kernel version string.
     assert!(

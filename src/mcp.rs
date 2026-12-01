@@ -12,7 +12,7 @@
 //! DECISIONS (spec §13 item 1 — SDK behaviour not pinned by the Python code):
 //! * `initialize` echoes the client's `protocolVersion` when present,
 //!   else `2024-11-05`; capabilities are `{"tools": {}}`; serverInfo is
-//!   `{name: "pc-control-mcp", version: "0.8.0"}`.
+//!   `{name: "pc-control-mcp", version: <Cargo.toml version>}`.
 //! * Unknown tool → JSON-RPC error -32602 `Unknown tool: <name>`.
 //! * Missing/invalid required argument → JSON-RPC error -32602
 //!   `Invalid params: missing or invalid argument '<name>'`.
@@ -281,7 +281,7 @@ mod tests {
         let result = &r.body.unwrap()["result"];
         assert_eq!(result["protocolVersion"], "2024-11-05");
         assert_eq!(result["serverInfo"]["name"], "pc-control-mcp");
-        assert_eq!(result["serverInfo"]["version"], "0.8.0");
+        assert_eq!(result["serverInfo"]["version"], crate::VERSION);
         assert_eq!(result["capabilities"], serde_json::json!({"tools": {}}));
     }
 

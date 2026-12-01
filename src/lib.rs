@@ -20,4 +20,4 @@ pub mod tools;
 /// MCP server name, also the `/health` `server` field.
 pub const SERVER_NAME: &str = "pc-control-mcp";
 /// Server version, reported by `/health` and `system_info`.
-pub const VERSION: &str = "0.8.0";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
