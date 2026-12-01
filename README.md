@@ -1,4 +1,4 @@
-# pcms - PC Control MCP Server
+# pcms - Power Control MCP Server
 
 Expose one PC's capabilities — shell, filesystem, background processes,
 system stats, screenshots, UI control, and file transfer — to **any MCP
