@@ -1,7 +1,7 @@
 //! `pcms` command-line interface (clap derive).
 //!
 //! Subcommands: `init`, `start`, `status`, `logs`, `stop`, `serve`,
-//! `restart`, `enable [--now]`, `disable`. No args prints help.
+//! `restart`, `rotate-token`, `enable [--now]`, `disable`. No args prints help.
 //!
 //! Configuration comes from a single TOML file,
 //! `$XDG_CONFIG_HOME/pcms/conf.toml` (else `~/.config/pcms/conf.toml`);
@@ -68,6 +68,14 @@ pub enum Commands {
     Serve,
     /// Stop, then start.
     Restart,
+    /// Rotate the bearer token: generate a fresh token, rewrite the
+    /// `token` line in conf.toml in place, SIGHUP a running server so
+    /// it picks the new token up without restarting (on platforms
+    /// without SIGHUP the server's config-file watcher picks it up
+    /// within ~2 s instead), and verify the new token works and the
+    /// old one is rejected (401). Prints the new token exactly once —
+    /// save it now.
+    RotateToken,
     /// Install + enable a systemd user unit so the server starts on login.
     Enable {
         /// Also start the service now.
@@ -605,6 +613,141 @@ async fn cmd_stop(cfg: &Config) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Signal ONE process by PID (never the process group): rotation's
+/// SIGHUP must reach only the server, never its group. `signal_pid`
+/// above kills the whole group on purpose (stop); it must NOT be
+/// reused here.
+#[cfg(unix)]
+fn signal_single_pid(pid: u32, sig: libc::c_int) -> bool {
+    unsafe { libc::kill(pid as i32, sig) == 0 }
+}
+
+/// Send SIGHUP to each running server PID (single-PID signal, never
+/// the process group) so it reloads the token from the config file.
+/// Returns true if at least one server was signalled. On a platform
+/// with no SIGHUP there is nothing to signal.
+#[cfg(unix)]
+fn sighup_server_pids(pids: &[u32]) -> bool {
+    let mut signalled = false;
+    for pid in pids {
+        if signal_single_pid(*pid, libc::SIGHUP) {
+            signalled = true;
+            println!("Signalled server (pid {pid}) to reload the token.");
+        } else {
+            eprintln!(
+                "WARNING: could not signal server (pid {pid}); it may still use the old token."
+            );
+        }
+    }
+    signalled
+}
+
+#[cfg(not(unix))]
+fn sighup_server_pids(_pids: &[u32]) -> bool {
+    false
+}
+
+/// POST a `tools/list` request with `token` (if `Some`) and return the
+/// HTTP status, or `None` if the request could not be made at all.
+/// Used by rotation verification only — the token is never logged.
+async fn tools_list_status(cfg: &Config, token: Option<&str>) -> Option<reqwest::StatusCode> {
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return None,
+    };
+    let mut req = client
+        .post(format!("{}/mcp", base_url(cfg)))
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {},
+        }));
+    if let Some(t) = token {
+        req = req.header("Authorization", format!("Bearer {t}"));
+    }
+    match req.send().await {
+        Ok(r) => Some(r.status()),
+        Err(_) => None,
+    }
+}
+
+/// Rotate the bearer token: fresh token in `conf.toml` (in place),
+/// SIGHUP a running server so it switches with no restart, and verify
+/// from inside the command that the new token works and the old one is
+/// rejected (401). The new token is printed exactly once, here, with
+/// a save-it-now note — and nowhere else (never to a log file).
+async fn cmd_rotate_token(cfg: &Config) -> ExitCode {
+    let old_token = cfg.token.clone();
+    let new_token = config::generate_token();
+    let path = cfg.config_path();
+    if let Err(msg) = config::rotate_token_in_file(&path, &new_token) {
+        eprintln!("{msg}");
+        return ExitCode::from(1);
+    }
+    println!("Token updated in {}", path.display());
+    // A running server (started by `pcms start` or by the systemd user
+    // service) picks the new token up via SIGHUP — no restart, no
+    // dropped registry or in-flight work.
+    let pids = find_server_pids(cfg);
+    let signalled = sighup_server_pids(&pids);
+    println!();
+    println!("New token: {new_token}");
+    println!(
+        "Save it now — this is the only time it is shown. It is stored in {} (0600).",
+        path.display()
+    );
+    if pids.is_empty() {
+        if health_ok(cfg).await {
+            println!(
+                "No server process was found, but something is responding at {}; restart it to pick up the new token.",
+                base_url(cfg)
+            );
+        } else {
+            println!("No server is running; the new token takes effect on the next start.");
+        }
+        return ExitCode::SUCCESS;
+    }
+    if !signalled {
+        eprintln!(
+            "ERROR: could not signal the running server; the new token is in the config file but the server may still use the old token. Restart it with `pcms restart`."
+        );
+        return ExitCode::from(1);
+    }
+    // Verify from inside the command: the new token must work and the
+    // old token must be rejected (401). Poll briefly: the SIGHUP
+    // reload is fast on Unix, but on platforms without SIGHUP the
+    // server notices the changed file via its ~2 s config watch, so
+    // the check retries instead of failing instantly.
+    let mut verified = false;
+    for _ in 0..20 {
+        let new_ok =
+            tools_list_status(cfg, Some(&new_token)).await == Some(reqwest::StatusCode::OK);
+        let old_dead = if old_token.is_empty() {
+            true
+        } else {
+            tools_list_status(cfg, Some(&old_token)).await
+                == Some(reqwest::StatusCode::UNAUTHORIZED)
+        };
+        if new_ok && old_dead {
+            verified = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    if verified {
+        println!("Verified: the new token works and the old token is rejected (401).");
+        ExitCode::SUCCESS
+    } else {
+        eprintln!(
+            "ERROR: the server did not pick up the new token (new token not accepted, or old token still accepted). The new token above is in the config file; restart the server with `pcms restart` and check the logs."
+        );
+        ExitCode::from(1)
+    }
+}
+
 /// The foreground server (what `start` spawns detached). Token check here
 /// is the CLI's strict one (missing AND placeholder).
 async fn cmd_serve(cfg: Config) -> ExitCode {
@@ -818,6 +961,13 @@ pub async fn run_cli() -> ExitCode {
             };
             let _ = cmd_stop(&cfg).await;
             cmd_start(&cfg).await
+        }
+        Commands::RotateToken => {
+            let cfg = match load_config() {
+                Ok(c) => c,
+                Err(code) => return code,
+            };
+            cmd_rotate_token(&cfg).await
         }
         Commands::Enable { now } => {
             let cfg = match load_config() {

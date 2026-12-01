@@ -11,25 +11,65 @@
 //! reproduced exactly, not "improved": a home path that is a prefix of the
 //! server dir is replaced first, so the server-dir replacement may never match
 //! inside such paths.
+//!
+//! The token substitution is LIVE: the redactor holds the process's current
+//! bearer token (in a `std::sync::RwLock`, swapped by [`Redactor::set_token`]
+//! on SIGHUP after `pcms rotate-token`), and the auth middleware reads it
+//! back via [`Redactor::token`]. That is deliberate — the redactor must hold
+//! the token to redact it, so it is the single live token store, and
+//! `Config.token` is only the startup value. After a swap the new token is
+//! authorised and redacted, and the old token is neither: it is dead, so
+//! there is nothing left to redact it from. The home/server-dir
+//! substitutions are fixed at startup.
 
 /// Maximum length of a sanitised error string, in characters.
 pub const MAX_LEN: usize = 500;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Redactor {
     replacements: Vec<(String, String)>,
+    /// The live bearer token. `RwLock` (not `Arc`/`arc-swap`): the
+    /// redactor is already shared behind an `Arc` in `AppState`, so a
+    /// plain lock is the whole swap mechanism — no new dependency.
+    token: std::sync::RwLock<String>,
+}
+
+impl Clone for Redactor {
+    /// Cloning snapshots the current token: the clone redacts (and, if
+    /// used as a token store, authorises) with the token as of the
+    /// clone. The server holds exactly one `Redactor` behind an `Arc`,
+    /// so clones never diverge at runtime.
+    fn clone(&self) -> Self {
+        Self {
+            replacements: self.replacements.clone(),
+            token: std::sync::RwLock::new(self.token()),
+        }
+    }
 }
 
 impl Redactor {
     pub fn new(home_dir: &str, server_dir: &str, token: &str) -> Self {
-        let mut replacements = vec![
+        let replacements = vec![
             (home_dir.to_string(), "~".to_string()),
             (server_dir.to_string(), "<server-dir>".to_string()),
         ];
-        if !token.is_empty() {
-            replacements.push((token.to_string(), "<token>".to_string()));
+        Self {
+            replacements,
+            token: std::sync::RwLock::new(token.to_string()),
         }
-        Self { replacements }
+    }
+
+    /// The current bearer token (empty if none was set). This is the
+    /// live token the auth middleware authorises against.
+    pub fn token(&self) -> String {
+        self.token.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Atomically swap the live token (SIGHUP reload after
+    /// `pcms rotate-token`). From now on the new token is authorised
+    /// and redacted, and the old token is neither.
+    pub fn set_token(&self, token: &str) {
+        *self.token.write().unwrap_or_else(|e| e.into_inner()) = token.to_string();
     }
 
     /// Sanitise a free-form string: apply replacements in order, then cap
@@ -40,6 +80,12 @@ impl Redactor {
             if !src.is_empty() {
                 out = out.replace(src.as_str(), dst.as_str());
             }
+        }
+        // The token replacement is last (as before) but reads the LIVE
+        // token, so a rotated token is redacted and a dead one is not.
+        let token = self.token();
+        if !token.is_empty() {
+            out = out.replace(token.as_str(), "<token>");
         }
         if out.chars().count() > MAX_LEN {
             out = out.chars().take(MAX_LEN).collect();
@@ -108,5 +154,39 @@ mod tests {
     fn empty_token_not_redacted() {
         let r = Redactor::new("/home/bruce", "/srv", "");
         assert_eq!(r.sanitize("nothing to hide"), "nothing to hide");
+    }
+
+    #[test]
+    fn set_token_swaps_redaction_and_live_token() {
+        let r = redactor();
+        assert_eq!(r.token(), "sekrit-token-123");
+        r.set_token("new-token-456");
+        assert_eq!(r.token(), "new-token-456");
+        assert_eq!(
+            r.sanitize("token new-token-456 leaked"),
+            "token <token> leaked"
+        );
+        // The old token is dead: it is no longer redacted.
+        assert_eq!(
+            r.sanitize("old sekrit-token-123 here"),
+            "old sekrit-token-123 here"
+        );
+    }
+
+    #[test]
+    fn set_token_empty_stops_redaction() {
+        let r = redactor();
+        r.set_token("");
+        assert_eq!(r.token(), "");
+        assert_eq!(r.sanitize("sekrit-token-123"), "sekrit-token-123");
+    }
+
+    #[test]
+    fn clone_snapshots_token_at_clone_time() {
+        let r = redactor();
+        let c = r.clone();
+        r.set_token("rotated-token");
+        assert_eq!(c.token(), "sekrit-token-123");
+        assert_eq!(r.token(), "rotated-token");
     }
 }

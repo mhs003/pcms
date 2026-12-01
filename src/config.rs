@@ -20,7 +20,7 @@
 use serde::Deserialize;
 use std::env;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// Prefix of the legacy environment variables. They are no longer read;
@@ -338,6 +338,175 @@ pub fn load_from(
     })
 }
 
+/// Replace the `token = "..."` line in the config file at `path` with
+/// `new_token`, IN PLACE: every other line — settings, comments, blank
+/// lines, formatting — is preserved byte-for-byte, and a file with no
+/// `token` line gets one appended. The file is first parsed (a malformed
+/// file is an error and is left untouched), the result is validated by
+/// parsing it back, and the write is atomic (temp file in the same
+/// directory + rename) with mode 0600. The token is never logged.
+pub fn rotate_token_in_file(path: &Path, new_token: &str) -> Result<(), String> {
+    let content = match fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(format!(
+                "ERROR: config file not found: {}. Run `pcms init` to create it.",
+                path.display()
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "ERROR: cannot read config file {}: {e}",
+                path.display()
+            ));
+        }
+    };
+    let new_content = replace_token_line(path, &content, new_token)?;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    // Unique temp name in the same directory (same filesystem, so the
+    // rename is atomic); retried in case a stale temp file is lying
+    // around from an interrupted earlier rotation.
+    let mut attempt = 0;
+    let tmp_path = loop {
+        let name = if attempt == 0 {
+            format!(".conf.toml.rotate-{}", std::process::id())
+        } else {
+            format!(".conf.toml.rotate-{}-{attempt}", std::process::id())
+        };
+        let candidate = dir.join(name);
+        match create_token_temp(&candidate, &new_content) {
+            Ok(()) => break candidate,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 100 => {
+                attempt += 1;
+            }
+            Err(e) => {
+                return Err(format!("ERROR: cannot write {}: {e}", candidate.display()));
+            }
+        }
+    };
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("ERROR: cannot replace {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+/// Write `content` to a fresh temp file with mode 0600 and flush it to
+/// disk, so the rename in [`rotate_token_in_file`] cannot publish a
+/// half-written config. `create_new` fails with `AlreadyExists` when
+/// the temp name is taken (the caller retries with another name).
+fn create_token_temp(path: &Path, content: &str) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, content)
+    }
+}
+
+/// If `body` is an uncommented top-level `token = ...` assignment,
+/// return the same line with the value replaced by the new token
+/// (leading whitespace and any trailing comment preserved); else `None`.
+/// A commented-out line (`# token = ...`) never matches, and neither
+/// does any other key (`mytoken`, `port`, ...).
+fn replace_token_body(body: &str, new_token: &str) -> Option<String> {
+    if body.trim_start().starts_with('#') {
+        return None;
+    }
+    let eq = body.find('=')?;
+    if body[..eq].trim() != "token" {
+        return None;
+    }
+    let indent_len = body.len() - body.trim_start().len();
+    let indent = &body[..indent_len];
+    let value = body[eq + 1..].trim_start();
+    // Preserve a trailing comment (or trailing whitespace) after the
+    // closing quote of the old value.
+    let trailing = match value.chars().next()? {
+        '"' | '\'' => {
+            let quote = value.chars().next().unwrap();
+            // Find the matching close quote, honouring backslash escapes.
+            let mut escaped = false;
+            let mut close = None;
+            for (i, c) in value.char_indices().skip(1) {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == quote {
+                    close = Some(i);
+                    break;
+                }
+            }
+            &value[close? + quote.len_utf8()..]
+        }
+        _ => "",
+    };
+    Some(format!("{indent}token = \"{new_token}\"{trailing}"))
+}
+
+/// Replace (or append) the token line in `content`, after validating
+/// that the input parses: a malformed file is an error, never a
+/// rewrite. The result is validated the same way, so a replacement
+/// that did not take (or took in the wrong place) is refused instead
+/// of written. Line terminators (`\n`, `\r\n`, or a missing final
+/// newline) are preserved per line.
+fn replace_token_line(path: &Path, content: &str, new_token: &str) -> Result<String, String> {
+    let _: FileConfig = toml::from_str(content)
+        .map_err(|e| format!("ERROR: cannot parse config file {}: {e}", path.display()))?;
+    let mut replaced = false;
+    let mut out = String::with_capacity(content.len() + new_token.len());
+    for chunk in content.split_inclusive('\n') {
+        // Split the line terminator off so the body can be matched
+        // without touching it.
+        let (body, term) = match chunk.strip_suffix("\r\n") {
+            Some(b) => (b, "\r\n"),
+            None => match chunk.strip_suffix('\n') {
+                Some(b) => (b, "\n"),
+                None => (chunk, ""),
+            },
+        };
+        if !replaced {
+            if let Some(new_body) = replace_token_body(body, new_token) {
+                out.push_str(&new_body);
+                out.push_str(term);
+                replaced = true;
+                continue;
+            }
+        }
+        out.push_str(chunk);
+    }
+    if !replaced {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!("token = \"{new_token}\"\n"));
+    }
+    let parsed: FileConfig = toml::from_str(&out).map_err(|e| {
+        format!(
+            "ERROR: refusing to write {}: replacement did not parse: {e}",
+            path.display()
+        )
+    })?;
+    if parsed.token != new_token {
+        return Err(format!(
+            "ERROR: refusing to write {}: replacement did not take effect",
+            path.display()
+        ));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,6 +612,121 @@ mod tests {
         assert_eq!(cfg.token, token);
         assert_eq!(cfg.host, "0.0.0.0");
         assert_eq!(cfg.port, 8765);
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    fn rotate_in(dir: &Path, content: &str, new_token: &str) -> Result<String, String> {
+        let path = dir.join("conf.toml");
+        stdfs::write(&path, content).unwrap();
+        rotate_token_in_file(&path, new_token)?;
+        Ok(stdfs::read_to_string(&path).unwrap())
+    }
+
+    #[test]
+    fn rotate_preserves_comments_formatting_and_other_settings() {
+        let dir = tmp_dir("rotate-preserve");
+        let new = "b".repeat(64);
+        let before = "# pcms configuration file.\n# A comment about the token.\ntoken = \"oldtoken\" # keep this comment\n\n# Bind address.\nhost = \"127.0.0.1\"\nport   =   18765\nmax_shell_timeout = 600\n";
+        let after = rotate_in(&dir, before, &new).unwrap();
+        let expected = format!(
+            "# pcms configuration file.\n# A comment about the token.\ntoken = \"{new}\" # keep this comment\n\n# Bind address.\nhost = \"127.0.0.1\"\nport   =   18765\nmax_shell_timeout = 600\n"
+        );
+        assert_eq!(after, expected);
+        let cfg = load_from(
+            &dir.join("conf.toml"),
+            &dir,
+            &dir.join("state"),
+            &PathBuf::from("/home/test"),
+        )
+        .unwrap();
+        assert_eq!(cfg.token, new);
+        assert_eq!(cfg.port, 18765);
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_appends_token_line_when_missing() {
+        let dir = tmp_dir("rotate-append");
+        let new = "c".repeat(64);
+        let before = "host = \"127.0.0.1\"\nport = 18765\n";
+        let after = rotate_in(&dir, before, &new).unwrap();
+        assert_eq!(after, format!("{before}token = \"{new}\"\n"));
+        let cfg = load_from(
+            &dir.join("conf.toml"),
+            &dir,
+            &dir.join("state"),
+            &PathBuf::from("/home/test"),
+        )
+        .unwrap();
+        assert_eq!(cfg.token, new);
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_appends_after_file_without_trailing_newline() {
+        let dir = tmp_dir("rotate-no-newline");
+        let new = "d".repeat(64);
+        let after = rotate_in(&dir, "port = 18765", &new).unwrap();
+        assert_eq!(after, format!("port = 18765\ntoken = \"{new}\"\n"));
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_single_quoted_and_indented_line() {
+        let dir = tmp_dir("rotate-quoted");
+        let new = "e".repeat(64);
+        let before = "  token = 'oldtoken'   \nport = 18765\n";
+        let after = rotate_in(&dir, before, &new).unwrap();
+        assert_eq!(after, format!("  token = \"{new}\"   \nport = 18765\n"));
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_leaves_commented_token_line_alone() {
+        let dir = tmp_dir("rotate-commented");
+        let new = "f".repeat(64);
+        let before = "# token = \"oldtoken\"\nport = 18765\n";
+        let after = rotate_in(&dir, before, &new).unwrap();
+        assert_eq!(after, format!("{before}token = \"{new}\"\n"));
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_keeps_0600() {
+        let dir = tmp_dir("rotate-mode");
+        let path = dir.join("conf.toml");
+        stdfs::write(&path, "token = \"oldtoken\"\n").unwrap();
+        rotate_token_in_file(&path, &"a".repeat(64)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = stdfs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_malformed_file_untouched() {
+        let dir = tmp_dir("rotate-malformed");
+        let path = dir.join("conf.toml");
+        let before = "token = \"t\"\nport = \"abc\"\n";
+        stdfs::write(&path, before).unwrap();
+        let err = rotate_token_in_file(&path, &"a".repeat(64)).unwrap_err();
+        assert!(err.contains("cannot parse"), "error: {err}");
+        assert!(err.contains(&path.display().to_string()), "error: {err}");
+        assert_eq!(stdfs::read_to_string(&path).unwrap(), before);
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_missing_file_names_path_and_init() {
+        let dir = tmp_dir("rotate-missing");
+        let path = dir.join("conf.toml");
+        let err = rotate_token_in_file(&path, &"a".repeat(64)).unwrap_err();
+        assert!(err.contains(&path.display().to_string()), "error: {err}");
+        assert!(err.contains("pcms init"), "error: {err}");
+        assert!(!path.exists(), "missing file must not be created");
         let _ = stdfs::remove_dir_all(&dir);
     }
 
