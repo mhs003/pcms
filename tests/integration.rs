@@ -2,10 +2,14 @@
 //! (`target/release/pcms`, via `CARGO_BIN_EXE_pcms`).
 //!
 //! Every test spawns its own server on a free loopback port with a fresh
-//! random token, lowered caps (`MAX_READ/WRITE_BYTES = 1 MiB`,
-//! `MAX_SHELL_TIMEOUT = 10 s`, so the limit tests run fast), and a fresh
-//! `REMOTE_PC_MCP_HOME` temp dir — so no state leaks between tests and
-//! tests can run in parallel. The production port 8765 is never touched.
+//! random token, lowered caps (`max_read_bytes` / `max_write_bytes` =
+//! 1 MiB, `max_shell_timeout` = 10 s, so the limit tests run fast), and
+//! fresh temp `XDG_CONFIG_HOME` / `XDG_STATE_HOME` dirs holding a
+//! generated `conf.toml` — so no state leaks between tests, tests can run
+//! in parallel, and no test ever touches the real `~/.config` or
+//! `~/.local/state`. Legacy `REMOTE_PC_MCP_*` variables are stripped from
+//! every spawned server's environment. The production port 8765 is never
+//! touched.
 //!
 //! Tests that need a real desktop tool or a real X display are skipped
 //! when the host does not have one (the skip is a host-capability gate,
@@ -18,7 +22,7 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -57,45 +61,47 @@ fn free_port() -> u16 {
 /// SIGKILL) so a failed test cannot leak a server.
 struct Server {
     child: Option<Child>,
-    env: Vec<(String, String)>,
     port: u16,
     token: String,
-    home: PathBuf,
+    /// Temp XDG_CONFIG_HOME root for this server.
+    config_home: PathBuf,
+    /// Temp XDG_STATE_HOME root for this server.
+    state_home: PathBuf,
+    /// `$XDG_STATE_HOME/pcms` (holds run state).
+    state_dir: PathBuf,
     stderr_path: PathBuf,
 }
 
 impl Server {
-    fn spawn(extra_env: &[(&str, &str)]) -> Self {
+    /// Spawn a server on a free loopback port with a generated `conf.toml`
+    /// in a fresh temp XDG config/state home. `extra_toml` adds raw TOML
+    /// lines (e.g. `allowed_hosts = ["..."]`) after the base settings.
+    fn spawn(extra_toml: &[&str]) -> Self {
         let port = free_port();
         let token = random_token();
-        let home = unique_dir("home");
-        let mut env: Vec<(String, String)> = vec![
-            ("REMOTE_PC_MCP_TOKEN".into(), token.clone()),
-            ("REMOTE_PC_MCP_HOST".into(), "127.0.0.1".into()),
-            ("REMOTE_PC_MCP_PORT".into(), port.to_string()),
-            (
-                "REMOTE_PC_MCP_HOME".into(),
-                home.to_string_lossy().into_owned(),
-            ),
-            (
-                "REMOTE_PC_MCP_MAX_READ_BYTES".into(),
-                (1024 * 1024).to_string(),
-            ),
-            (
-                "REMOTE_PC_MCP_MAX_WRITE_BYTES".into(),
-                (1024 * 1024).to_string(),
-            ),
-            ("REMOTE_PC_MCP_MAX_SHELL_TIMEOUT".into(), "10".to_string()),
-        ];
-        for (k, v) in extra_env {
-            env.push((k.to_string(), v.to_string()));
+        let config_home = unique_dir("xdg-config");
+        let state_home = unique_dir("xdg-state");
+        let config_dir = config_home.join("pcms");
+        let state_dir = state_home.join("pcms");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let mut conf = format!(
+            "token = \"{token}\"\nhost = \"127.0.0.1\"\nport = {port}\nmax_read_bytes = {}\nmax_write_bytes = {}\nmax_shell_timeout = 10\n",
+            1024 * 1024,
+            1024 * 1024,
+        );
+        for line in extra_toml {
+            conf.push_str(line);
+            conf.push('\n');
         }
+        std::fs::write(config_dir.join("conf.toml"), conf).unwrap();
         let mut s = Self {
             child: None,
-            env,
             port,
             token,
-            home,
+            config_home,
+            state_home,
+            state_dir,
             stderr_path: PathBuf::new(),
         };
         s.start_child();
@@ -103,12 +109,31 @@ impl Server {
     }
 
     fn start_child(&mut self) {
-        let stderr_path = self.home.join("test-stderr.log");
+        let stderr_path = self.state_home.join("test-stderr.log");
         let stderr_file = std::fs::File::create(&stderr_path).unwrap();
         let mut cmd = Command::new(bin());
-        cmd.arg("serve").current_dir(&self.home);
-        for (k, v) in &self.env {
-            cmd.env(k, v);
+        cmd.arg("serve").current_dir(&self.state_dir);
+        // Point the server at this test's temp XDG homes, and strip every
+        // legacy variable so a polluted test-runner environment can never
+        // leak into the server under test.
+        cmd.env("XDG_CONFIG_HOME", &self.config_home);
+        cmd.env("XDG_STATE_HOME", &self.state_home);
+        for var in [
+            "REMOTE_PC_MCP_TOKEN",
+            "REMOTE_PC_MCP_HOST",
+            "REMOTE_PC_MCP_PORT",
+            "REMOTE_PC_MCP_ALLOWED_HOSTS",
+            "REMOTE_PC_MCP_MAX_SHELL_TIMEOUT",
+            "REMOTE_PC_MCP_MAX_READ_BYTES",
+            "REMOTE_PC_MCP_MAX_WRITE_BYTES",
+            "REMOTE_PC_MCP_MAX_DOWNLOAD_BYTES",
+            "REMOTE_PC_MCP_SCREEN_MAX_EDGE",
+            "REMOTE_PC_MCP_SCREEN_MAX_PIXELS",
+            "REMOTE_PC_MCP_HOME",
+            "REMOTE_PC_MCP_VENV",
+            "REMOTE_PC_MCP_PYTHON",
+        ] {
+            cmd.env_remove(var);
         }
         let child = cmd
             .stdin(Stdio::null())
@@ -237,7 +262,8 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.terminate();
-        let _ = std::fs::remove_dir_all(&self.home);
+        let _ = std::fs::remove_dir_all(&self.config_home);
+        let _ = std::fs::remove_dir_all(&self.state_home);
     }
 }
 
@@ -350,7 +376,7 @@ async fn health_ok_without_auth() {
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["status"], "ok");
     assert_eq!(body["server"], "pc-control-mcp");
-    assert_eq!(body["version"], "0.7.0");
+    assert_eq!(body["version"], "0.8.0");
 }
 
 #[tokio::test]
@@ -413,7 +439,7 @@ async fn host_header_foreign_allowed_by_default() {
 
 #[tokio::test]
 async fn host_header_allowlist_enforced_when_set() {
-    let mut s = Server::spawn(&[("REMOTE_PC_MCP_ALLOWED_HOSTS", "my-host.example.ts.net")]);
+    let mut s = Server::spawn(&["allowed_hosts = [\"my-host.example.ts.net\"]"]);
     s.wait_health().await;
     let init = json!({
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -765,7 +791,7 @@ async fn system_info_fields_and_os_version() {
         assert!(info.get(key).is_some(), "missing field {key}");
     }
     assert!(info["gpu"].is_array());
-    assert_eq!(info["server_version"], "0.7.0");
+    assert_eq!(info["server_version"], "0.8.0");
     // Wave-1 bug: os_version was "" on this host; the uname fix must
     // produce a non-empty kernel version string.
     assert!(
@@ -889,7 +915,7 @@ async fn download_small_missing_and_cap() {
     assert!(sc(&r)["error"].as_str().is_some());
     assert!(!dest404.exists());
     // Cap: a second server with a 100-byte download cap.
-    let mut capped = Server::spawn(&[("REMOTE_PC_MCP_MAX_DOWNLOAD_BYTES", "100")]);
+    let mut capped = Server::spawn(&["max_download_bytes = 100"]);
     capped.wait_health().await;
     let dest_big = dir.join("big.bin");
     let r = capped
@@ -1023,66 +1049,203 @@ async fn input_validation_without_display() {
     );
 }
 
+/// Env for `pcms` CLI invocations in the CLI tests: temp XDG homes
+/// plus deliberately bogus legacy variables, which the binary must
+/// ignore (if it ever read them, the test would start on the wrong port
+/// with the wrong token and fail).
+fn cli_env(config_home: &Path, state_home: &Path) -> Vec<(String, String)> {
+    vec![
+        (
+            "XDG_CONFIG_HOME".into(),
+            config_home.to_string_lossy().into_owned(),
+        ),
+        (
+            "XDG_STATE_HOME".into(),
+            state_home.to_string_lossy().into_owned(),
+        ),
+        ("REMOTE_PC_MCP_TOKEN".into(), "bogus-legacy-token".into()),
+        ("REMOTE_PC_MCP_PORT".into(), "1".into()),
+        (
+            "REMOTE_PC_MCP_HOME".into(),
+            "/nonexistent-legacy-home".into(),
+        ),
+    ]
+}
+
+fn run_cli_with_env(args: &[&str], env: &[(String, String)]) -> (bool, String, String) {
+    let mut cmd = Command::new(bin());
+    cmd.args(args);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// The token `pcms init` wrote, read back from the config file
+/// (test-only: the token itself is never printed by `init`).
+fn token_from_conf(conf_path: &Path) -> String {
+    let text = std::fs::read_to_string(conf_path).unwrap();
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("token = \"") {
+            return v.strip_suffix('"').unwrap().to_string();
+        }
+    }
+    panic!("no token line in {conf_path:?}");
+}
+
+#[tokio::test]
+async fn init_creates_config_and_refuses_overwrite() {
+    let config_home = unique_dir("init-xdg-config");
+    let state_home = unique_dir("init-xdg-state");
+    let env = cli_env(&config_home, &state_home);
+    let conf_path = config_home.join("pcms").join("conf.toml");
+
+    let (ok, stdout, stderr) = run_cli_with_env(&["init"], &env);
+    assert!(ok, "pcms init failed: {stdout} {stderr}");
+    assert!(
+        stdout.contains(&conf_path.display().to_string()),
+        "init should print the path it wrote: {stdout}"
+    );
+    assert!(conf_path.exists(), "conf.toml was not created");
+    let token = token_from_conf(&conf_path);
+    assert_eq!(token.len(), 64, "init token must be 32 bytes hex");
+    assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+    assert!(!stdout.contains(&token), "init must never print the token");
+    assert!(!stderr.contains(&token), "init must never log the token");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&conf_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "conf.toml must be 0600");
+        let mode = std::fs::metadata(config_home.join("pcms"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "config dir must be 0700");
+    }
+
+    let (ok, _, stderr) = run_cli_with_env(&["init"], &env);
+    assert!(!ok, "second init must refuse to overwrite");
+    assert!(
+        stderr.contains("already exists"),
+        "second init should say the file exists: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&config_home);
+    let _ = std::fs::remove_dir_all(&state_home);
+}
+
+#[tokio::test]
+async fn missing_config_fails_naming_path_and_init() {
+    let config_home = unique_dir("missing-xdg-config");
+    let state_home = unique_dir("missing-xdg-state");
+    let env = cli_env(&config_home, &state_home);
+    let conf_path = config_home.join("pcms").join("conf.toml");
+
+    let (ok, _, stderr) = run_cli_with_env(&["status"], &env);
+    assert!(!ok, "status with no config file must fail");
+    assert!(
+        stderr.contains(&conf_path.display().to_string()),
+        "error must name the exact config path: {stderr}"
+    );
+    assert!(
+        stderr.contains("pcms init"),
+        "error must point at pcms init: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&config_home);
+    let _ = std::fs::remove_dir_all(&state_home);
+}
+
 #[tokio::test]
 async fn cli_start_status_stop_cycle() {
-    // Exercises the real `pcms start/status/stop` commands (not `serve`
-    // directly) on a fresh home + free port. The wave-2 cwd check in
-    // is_our_pid keeps this hermetic when other tests' servers run in
-    // parallel: only servers whose cwd is THIS home count as ours.
-    let home = unique_dir("cli");
+    // Exercises the real `pcms init` + `start`/`status`/`stop` commands
+    // (not `serve` directly) on fresh temp XDG homes + a free port. The
+    // state-dir cwd check in is_our_pid keeps this hermetic when other
+    // tests' servers run in parallel: only servers whose cwd is THIS
+    // state dir count as ours.
+    let config_home = unique_dir("cli-xdg-config");
+    let state_home = unique_dir("cli-xdg-state");
+    let env = cli_env(&config_home, &state_home);
+    let conf_path = config_home.join("pcms").join("conf.toml");
     let port = free_port();
-    let token = random_token();
-    let run_cli = |args: &[&str]| -> (bool, String, String) {
-        let out = Command::new(bin())
-            .args(args)
-            .env("REMOTE_PC_MCP_TOKEN", &token)
-            .env("REMOTE_PC_MCP_HOST", "127.0.0.1")
-            .env("REMOTE_PC_MCP_PORT", port.to_string())
-            .env("REMOTE_PC_MCP_HOME", &home)
-            .env("REMOTE_PC_MCP_MAX_READ_BYTES", (1024 * 1024).to_string())
-            .env("REMOTE_PC_MCP_MAX_WRITE_BYTES", (1024 * 1024).to_string())
-            .env("REMOTE_PC_MCP_MAX_SHELL_TIMEOUT", "10")
-            .output()
-            .unwrap();
-        (
-            out.status.success(),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        )
-    };
+
+    let (ok, stdout, stderr) = run_cli_with_env(&["init"], &env);
+    assert!(ok, "pcms init failed: {stdout} {stderr}");
+    // Point the generated config at the free port with lowered caps.
+    // (Appending is safe: only `token` is a live key in the template;
+    // everything else is commented out.)
+    let mut conf = std::fs::read_to_string(&conf_path).unwrap();
+    conf.push_str(&format!(
+        "host = \"127.0.0.1\"\nport = {port}\nmax_read_bytes = {}\nmax_write_bytes = {}\nmax_shell_timeout = 10\n",
+        1024 * 1024,
+        1024 * 1024,
+    ));
+    std::fs::write(&conf_path, conf).unwrap();
+    let token = token_from_conf(&conf_path);
+
     // Make sure nothing stale is left behind even if the test fails midway.
-    let (ok, stdout, stderr) = run_cli(&["start"]);
+    let _ = run_cli_with_env(&["stop"], &env);
+    let (ok, stdout, stderr) = run_cli_with_env(&["start"], &env);
     assert!(ok, "pcms start failed: {stdout} {stderr}");
     assert!(stdout.contains("is running"), "start output: {stdout}");
-    let (ok, stdout, _) = run_cli(&["status"]);
+    // The server that came up must answer with the config-file token
+    // (not the bogus legacy one): the live proof that legacy env vars
+    // are ignored.
+    let client = Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let resp = client
+        .get(format!("http://127.0.0.1:{port}/health"))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "health on conf port {port}");
+    let resp = client
+        .post(format!("http://127.0.0.1:{port}/mcp"))
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {},
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let (ok, stdout, _) = run_cli_with_env(&["status"], &env);
     assert!(ok, "pcms status should exit 0 while running: {stdout}");
     assert!(stdout.contains("is running"), "status output: {stdout}");
-    let (ok, stdout, _) = run_cli(&["start"]);
+    let (ok, stdout, _) = run_cli_with_env(&["start"], &env);
     assert!(ok, "second start should report already running: {stdout}");
     assert!(
         stdout.contains("already running"),
         "second start output: {stdout}"
     );
-    let (ok, stdout, _) = run_cli(&["stop"]);
+    let (ok, stdout, _) = run_cli_with_env(&["stop"], &env);
     assert!(ok, "pcms stop failed: {stdout}");
     assert!(stdout.contains("stopped"), "stop output: {stdout}");
-    let out = Command::new(bin())
-        .args(["status"])
-        .env("REMOTE_PC_MCP_TOKEN", &token)
-        .env("REMOTE_PC_MCP_HOST", "127.0.0.1")
-        .env("REMOTE_PC_MCP_PORT", port.to_string())
-        .env("REMOTE_PC_MCP_HOME", &home)
-        .output()
-        .unwrap();
+    let (ok, stdout, _) = run_cli_with_env(&["status"], &env);
+    assert!(!ok, "status after stop should fail: {stdout}");
+    assert!(stdout.contains("is stopped"), "status output: {stdout}");
+    // `status` after stop exits 3 — check the code explicitly.
+    let mut cmd = Command::new(bin());
+    cmd.args(["status"]);
+    for (k, v) in &env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
     assert_eq!(
         out.status.code(),
         Some(3),
         "status after stop should exit 3: {}",
         String::from_utf8_lossy(&out.stdout)
     );
-    assert!(
-        String::from_utf8_lossy(&out.stdout).contains("is stopped"),
-        "status output: {}",
-        String::from_utf8_lossy(&out.stdout)
-    );
+    let _ = std::fs::remove_dir_all(&config_home);
+    let _ = std::fs::remove_dir_all(&state_home);
 }

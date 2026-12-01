@@ -1,12 +1,11 @@
-//! Logging: `tracing` to `<app dir>/server.log` (rotating, 10 MiB x 5)
-//! and to stderr, in the Python format `<ts> <LEVEL> <target> <msg>`
-//! with local-time timestamps (`YYYY-MM-DD HH:MM:SS,mmm`).
+//! Logging: `tracing` to `<state dir>/server.log` (rotating, 10 MiB x 5)
+//! and to stderr, in the format `<ts> <LEVEL> <target> <msg>` with
+//! local-time timestamps (`YYYY-MM-DD HH:MM:SS,mmm`).
 //!
 //! `tracing-appender` only offers time-based rotation, so size-based
 //! rotation is implemented here by [`SizeRotatingWriter`]: when the current
 //! file would exceed 10 MiB it is rotated to `server.log.1` … `server.log.5`
-//! (oldest dropped), matching Python's `RotatingFileHandler(maxBytes=10MiB,
-//! backupCount=5)`.
+//! (oldest dropped).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -109,10 +108,10 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SizeRotatingWriter {
     }
 }
 
-/// Format events exactly like Python: `<ts> <LEVEL> <target> <msg>`.
-struct PythonFormat;
+/// Format events as `<ts> <LEVEL> <target> <msg>`.
+struct LogFormat;
 
-impl<S, N> FormatEvent<S, N> for PythonFormat
+impl<S, N> FormatEvent<S, N> for LogFormat
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
     N: for<'a> FormatFields<'a> + 'static,
@@ -131,18 +130,17 @@ where
     }
 }
 
-/// Initialise logging: file appender to `<app_dir>/server.log` plus stderr.
-/// Must be called once, before the token check, so a missing token still
-/// leaves a `server.log` side effect (matching Python's import-time setup).
-pub fn init(app_dir: &std::path::Path) {
-    let log_path = app_dir.join("server.log");
-    let file_writer = SizeRotatingWriter::new(log_path).expect("open server.log");
+/// Initialise logging: file appender to `log_path` (the state dir's
+/// `server.log`) plus stderr. Must be called once. It is called after
+/// the CLI token check, so a refused token leaves no log side effect.
+pub fn init(log_path: &std::path::Path) {
+    let file_writer = SizeRotatingWriter::new(log_path.to_path_buf()).expect("open server.log");
     let file_layer = fmt::layer()
-        .event_format(PythonFormat)
+        .event_format(LogFormat)
         .with_ansi(false)
         .with_writer(file_writer);
     let stderr_layer = fmt::layer()
-        .event_format(PythonFormat)
+        .event_format(LogFormat)
         .with_ansi(false)
         .with_writer(io::stderr);
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));

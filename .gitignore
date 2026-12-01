@@ -1,20 +1,9 @@
 # Rust build output
 target/
 
-# Local configuration (contains the bearer token — never commit)
-.env
-
-# Launcher runtime state (pid file, logs, build stamp, process registry)
-.state/
-
-# Logs
+# Logs (the server log lives in the XDG state dir, not the checkout,
+# but a stray log file here should never be committed either)
 *.log
-server.log
-run.log
-
-# Python leftovers (not used by the Rust server, but harmless to ignore)
-.venv/
-venv/
 
 # Temporary files
 *.tmp

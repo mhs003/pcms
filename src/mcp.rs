@@ -12,7 +12,7 @@
 //! DECISIONS (spec §13 item 1 — SDK behaviour not pinned by the Python code):
 //! * `initialize` echoes the client's `protocolVersion` when present,
 //!   else `2024-11-05`; capabilities are `{"tools": {}}`; serverInfo is
-//!   `{name: "pc-control-mcp", version: "0.7.0"}`.
+//!   `{name: "pc-control-mcp", version: "0.8.0"}`.
 //! * Unknown tool → JSON-RPC error -32602 `Unknown tool: <name>`.
 //! * Missing/invalid required argument → JSON-RPC error -32602
 //!   `Invalid params: missing or invalid argument '<name>'`.
@@ -258,13 +258,14 @@ mod tests {
                 max_download_bytes: 2 * 1024 * 1024 * 1024,
                 screen_max_edge: 1568,
                 screen_max_pixels: 1_150_000,
-                app_dir: dir.clone(),
+                config_dir: dir.clone(),
+                state_dir: dir.join("state"),
                 home_dir: "/home/test".into(),
             }),
             redactor: Arc::new(Redactor::new("/home/test", dir.to_str().unwrap(), "tok")),
             ui_lock: Arc::new(tokio::sync::Mutex::new(())),
             registry: Arc::new(tokio::sync::Mutex::new(ProcessRegistry::load(
-                &dir.join(".state"),
+                &dir.join("state"),
             ))),
         }
     }
@@ -280,7 +281,7 @@ mod tests {
         let result = &r.body.unwrap()["result"];
         assert_eq!(result["protocolVersion"], "2024-11-05");
         assert_eq!(result["serverInfo"]["name"], "pc-control-mcp");
-        assert_eq!(result["serverInfo"]["version"], "0.7.0");
+        assert_eq!(result["serverInfo"]["version"], "0.8.0");
         assert_eq!(result["capabilities"], serde_json::json!({"tools": {}}));
     }
 

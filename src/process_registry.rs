@@ -1,4 +1,4 @@
-//! Background-process registry (`<app dir>/.state/procs.json`).
+//! Background-process registry (`<state dir>/procs.json`).
 //!
 //! Keys are PID strings; values are the entry dicts from `start_process`.
 //! Missing or corrupt/unparseable JSON loads as an empty registry (no error,

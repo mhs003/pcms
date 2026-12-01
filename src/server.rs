@@ -49,7 +49,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: Arc<Config>, redactor: Arc<Redactor>) -> Self {
-        let registry = ProcessRegistry::load(&config.state_dir());
+        let registry = ProcessRegistry::load(&config.state_dir);
         Self {
             config,
             redactor,

@@ -3,13 +3,13 @@
 //! The redaction list is built once at startup and consists of three
 //! substitutions, applied in this order:
 //! 1. home directory path → `~`
-//! 2. app directory path → `<server-dir>`
+//! 2. server directory path (the state dir) → `<server-dir>`
 //! 3. bearer token (only if non-empty) → `<token>`
 //!
 //! Substitution is plain case-sensitive substring replacement, then the
 //! result is truncated to 500 characters (after replacement). The order is
 //! reproduced exactly, not "improved": a home path that is a prefix of the
-//! app dir is replaced first, so the app-dir replacement may never match
+//! server dir is replaced first, so the server-dir replacement may never match
 //! inside such paths.
 
 /// Maximum length of a sanitised error string, in characters.
@@ -21,10 +21,10 @@ pub struct Redactor {
 }
 
 impl Redactor {
-    pub fn new(home_dir: &str, app_dir: &str, token: &str) -> Self {
+    pub fn new(home_dir: &str, server_dir: &str, token: &str) -> Self {
         let mut replacements = vec![
             (home_dir.to_string(), "~".to_string()),
-            (app_dir.to_string(), "<server-dir>".to_string()),
+            (server_dir.to_string(), "<server-dir>".to_string()),
         ];
         if !token.is_empty() {
             replacements.push((token.to_string(), "<token>".to_string()));
@@ -61,23 +61,23 @@ mod tests {
     fn redactor() -> Redactor {
         Redactor::new(
             "/home/bruce",
-            "/home/bruce/pc-control-mcp",
+            "/home/bruce/.local/state/pcms",
             "sekrit-token-123",
         )
     }
 
     #[test]
-    fn home_replaced_before_app_dir() {
-        // Home is a prefix of the app dir, so home wins (order preserved).
+    fn home_replaced_before_server_dir() {
+        // Home is a prefix of the server dir, so home wins (order preserved).
         let r = redactor();
         assert_eq!(
-            r.sanitize("oops /home/bruce/pc-control-mcp/server.py"),
-            "oops ~/pc-control-mcp/server.py"
+            r.sanitize("oops /home/bruce/.local/state/pcms/server.log"),
+            "oops ~/.local/state/pcms/server.log"
         );
     }
 
     #[test]
-    fn token_and_app_dir_replaced() {
+    fn token_and_server_dir_replaced() {
         let r = redactor();
         assert_eq!(
             r.sanitize("token sekrit-token-123 leaked"),

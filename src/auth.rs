@@ -6,7 +6,7 @@
 //! prefix; the prefix is case-sensitive). Missing/malformed/wrong →
 //! 401 JSON `{"error": "Unauthorized"}`.
 //!
-//! Host allowlist: `REMOTE_PC_MCP_ALLOWED_HOSTS` empty → protection OFF
+//! Host allowlist: `allowed_hosts` in conf.toml empty → protection OFF
 //! (any Host accepted — the default, and the correct default for tailnet/LAN
 //! use). Non-empty → a Host not on the list is rejected.
 //!

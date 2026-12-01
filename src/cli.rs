@@ -1,13 +1,16 @@
 //! `pcms` command-line interface (clap derive).
 //!
-//! Subcommands: `start`, `status`, `logs`, `stop`, `serve`, `restart`,
-//! `enable [--now]`, `disable`. No args prints help.
+//! Subcommands: `init`, `start`, `status`, `logs`, `stop`, `serve`,
+//! `restart`, `enable [--now]`, `disable`. No args prints help.
 //!
-//! Behaviour mirrors the original `run.sh` (§10 of the spec) with the
-//! server binary renamed to `pcms` and the launcher folded into the
-//! binary itself: there is no `run.sh` any more. `start` spawns `pcms
-//! serve` detached (own process group, stdout/stderr to `.state/run.log`,
-//! PID in `.state/run.pid`) and polls `/health` for ~20 s.
+//! Configuration comes from a single TOML file,
+//! `$XDG_CONFIG_HOME/pcms/conf.toml` (else `~/.config/pcms/conf.toml`);
+//! see `config`. `init` creates it with a fresh random token.
+//! `start` spawns `pcms serve` detached (own process group,
+//! stdout/stderr to `<state dir>/run.log`, PID in `<state dir>/run.pid`)
+//! and polls `/health` for ~20 s. Runtime state lives in the XDG state
+//! dir (`$XDG_STATE_HOME/pcms`, else `~/.local/state/pcms/`); nothing
+//! runtime-written lives in the project checkout.
 //!
 //! There is deliberately NO daemon/supervisor: no in-process crash-restart
 //! loop and no watch-takeover. Restarts come from systemd only when the
@@ -15,11 +18,12 @@
 //! rebind-backoff stays inside `serve`.
 //!
 //! The PID-ownership guard (`is_our_pid`) requires: alive, `comm` is
-//! `pcms`, the cmdline points at THIS checkout's `pcms` binary, and (on
-//! Unix) the process's working directory is this home's app dir — `serve`
-//! runs with cwd set to the app dir, so a `pcms` server from a DIFFERENT
-//! home on the same host is not ours (wave-2 fix: without the cwd check,
-//! two homes sharing one binary confused each other's start/stop).
+//! `pcms`, the cmdline points at this `pcms` binary, and (on Unix) the
+//! process's working directory is this config's state dir — `serve`
+//! runs with cwd set to the state dir, so a `pcms` server from a
+//! DIFFERENT config/state home on the same host is not ours (without
+//! the cwd check, two homes sharing one binary confused each other's
+//! start/stop).
 
 use crate::config::{self, Config};
 use crate::process_registry::pid_is_alive;
@@ -29,18 +33,19 @@ use clap::{CommandFactory, Parser, Subcommand};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Placeholder token from `.env.example` — refused by the CLI (not by the
-/// server core, which only refuses an empty token).
+/// Placeholder token — refused by the CLI (not by the server core, which
+/// only refuses an empty token). `pcms init` never writes it, but a
+/// hand-edited config file could still contain it.
 pub const PLACEHOLDER_TOKEN: &str = "change-me-to-a-long-random-string";
 
 /// `pcms` — expose a PC's capabilities as MCP tools over streamable HTTP.
 #[derive(Parser)]
-#[command(name = "pcms", version = "0.7.0", about = "pc-control-mcp server CLI")]
+#[command(name = "pcms", version, about = "pc-control-mcp server CLI")]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,
@@ -48,6 +53,8 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
+    /// Create the config file with a fresh random token (refuses if it already exists).
+    Init,
     /// Start the server detached in the background (default way to run it).
     Start,
     /// Show whether the server is running (exit 0 running, 1 unhealthy, 3 stopped).
@@ -77,17 +84,19 @@ fn die(msg: &str) -> ExitCode {
 }
 
 /// Token check for the CLI (stricter than the server core): missing AND
-/// placeholder are both refused, with the `run.sh`-style hints.
+/// placeholder are both refused, with hints pointing at the config file.
 fn check_token(cfg: &Config) -> Result<(), ExitCode> {
     if cfg.token.is_empty() {
         eprintln!(
-            "ERROR: REMOTE_PC_MCP_TOKEN is not set. Copy .env.example to .env and fill it in:\n       cp .env.example .env && $EDITOR .env"
+            "ERROR: token is not set in {}. Edit it and set token to a long random string:\n   openssl rand -hex 32",
+            cfg.config_path().display()
         );
         return Err(ExitCode::from(1));
     }
     if cfg.token == PLACEHOLDER_TOKEN {
         eprintln!(
-            "ERROR: REMOTE_PC_MCP_TOKEN is still the placeholder. Generate a real one:\n       openssl rand -hex 32"
+            "ERROR: token in {} is still the placeholder. Generate a real one:\n   openssl rand -hex 32",
+            cfg.config_path().display()
         );
         return Err(ExitCode::from(1));
     }
@@ -127,15 +136,15 @@ fn health_url(cfg: &Config) -> String {
 }
 
 fn run_log(cfg: &Config) -> PathBuf {
-    cfg.state_dir().join("run.log")
+    cfg.state_dir.join("run.log")
 }
 
 fn pid_file(cfg: &Config) -> PathBuf {
-    cfg.state_dir().join("run.pid")
+    cfg.state_dir.join("run.pid")
 }
 
 fn server_log(cfg: &Config) -> PathBuf {
-    cfg.app_dir.join("server.log")
+    cfg.log_file()
 }
 
 async fn health_ok(cfg: &Config) -> bool {
@@ -195,12 +204,12 @@ fn pid_comm(pid: u32) -> Option<String> {
 }
 
 /// A PID is "ours" only if ALL hold: alive, `comm` is `pcms`, the
-/// cmdline mentions this checkout's `pcms` binary path, and (on Unix) the
-/// process's working directory is `app_dir`. The `comm` check exists so a
+/// cmdline mentions this `pcms` binary path, and (on Unix) the
+/// process's working directory is the state dir. The `comm` check exists so a
 /// shell or editor whose cmdline merely mentions the binary is never
-/// killed; the cwd check exists so a server from another home is never
+/// killed; the cwd check exists so a server from another config home is never
 /// stopped by this home's `stop`.
-fn is_our_pid(pid: u32, binary_path: &str, app_dir: &std::path::Path) -> bool {
+fn is_our_pid(pid: u32, binary_path: &str, state_dir: &std::path::Path) -> bool {
     // Never match our own CLI process: the CLI binary is `pcms`, its
     // comm is `pcms`, and its cmdline contains its own path — without this
     // exclusion every invocation would find itself as "already running",
@@ -210,13 +219,13 @@ fn is_our_pid(pid: u32, binary_path: &str, app_dir: &std::path::Path) -> bool {
     }
     #[cfg(unix)]
     {
-        let want = fs::canonicalize(app_dir).unwrap_or_else(|_| app_dir.to_path_buf());
+        let want = fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
         match fs::read_link(format!("/proc/{pid}/cwd")) {
             Ok(cwd) if cwd == want => {}
             _ => return false,
         }
     }
-    let _ = app_dir;
+    let _ = state_dir;
     if pid_comm(pid).as_deref() != Some("pcms") {
         return false;
     }
@@ -239,7 +248,7 @@ fn find_server_pids(cfg: &Config) -> Vec<u32> {
     let binary_path = own_binary_path();
     let mut out: Vec<u32> = Vec::new();
     if let Some(pid) = read_pid_file(cfg) {
-        if is_our_pid(pid, &binary_path, &cfg.app_dir) {
+        if is_our_pid(pid, &binary_path, &cfg.state_dir) {
             out.push(pid);
         }
     }
@@ -248,7 +257,7 @@ fn find_server_pids(cfg: &Config) -> Vec<u32> {
         if let Ok(entries) = fs::read_dir("/proc") {
             for entry in entries.flatten() {
                 if let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() {
-                    if !out.contains(&pid) && is_our_pid(pid, &binary_path, &cfg.app_dir) {
+                    if !out.contains(&pid) && is_our_pid(pid, &binary_path, &cfg.state_dir) {
                         out.push(pid);
                     }
                 }
@@ -271,6 +280,58 @@ fn last_lines(path: &PathBuf, n: usize) -> Vec<String> {
         }
         Err(_) => Vec::new(),
     }
+}
+
+/// Create the config file with a fresh random token. Refuses to
+/// overwrite an existing file. The token is never printed.
+fn cmd_init() -> ExitCode {
+    let path = match config::config_path() {
+        Ok(p) => p,
+        Err(msg) => return die(&msg),
+    };
+    if path.exists() {
+        eprintln!("ERROR: config file already exists: {}", path.display());
+        eprintln!("Edit it directly, or remove it and run `pcms init` again to start fresh.");
+        return ExitCode::from(1);
+    }
+    let dir = path.parent().unwrap_or(Path::new("."));
+    if let Err(e) = fs::create_dir_all(dir) {
+        return die(&format!("cannot create {}: {e}", dir.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    let token = config::generate_token();
+    let content = config::default_conf_toml(&token);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(content.as_bytes()) {
+                    return die(&format!("cannot write {}: {e}", path.display()));
+                }
+            }
+            Err(e) => return die(&format!("cannot write {}: {e}", path.display())),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if fs::write(&path, content).is_err() {
+            return die(&format!("cannot write {}", path.display()));
+        }
+    }
+    println!("Wrote config file: {}", path.display());
+    println!("Next: edit it if you need a different host or port, then run `pcms start`.");
+    println!("The token is inside the file (0600, readable only by you) — keep it secret.");
+    ExitCode::SUCCESS
 }
 
 async fn cmd_start(cfg: &Config) -> ExitCode {
@@ -297,14 +358,15 @@ async fn cmd_start(cfg: &Config) -> ExitCode {
     }
     if port_in_use(cfg) {
         return die(&format!(
-            "port {} is already in use by another program (see `.env` / REMOTE_PC_MCP_PORT)",
-            cfg.port
+            "port {} is already in use by another program (see `port` in {})",
+            cfg.port,
+            cfg.config_path().display()
         ));
     }
-    if let Err(e) = fs::create_dir_all(cfg.state_dir()) {
+    if let Err(e) = fs::create_dir_all(&cfg.state_dir) {
         return die(&format!(
             "cannot create state dir {}: {e}",
-            cfg.state_dir().display()
+            cfg.state_dir.display()
         ));
     }
     remove_pid_file(cfg);
@@ -315,6 +377,9 @@ async fn cmd_start(cfg: &Config) -> ExitCode {
 
     // Detached launch: own process group (setsid-equivalent for group-kill
     // purposes), stdin /dev/null, stdout+stderr appended to run.log.
+    // The child runs with cwd = the state dir (which is also what the
+    // PID-ownership guard checks) and inherits the config path from the
+    // environment's XDG variables — no variables are set for it.
     let log_file = match fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -334,8 +399,7 @@ async fn cmd_start(cfg: &Config) -> ExitCode {
             std::env::current_exe().unwrap_or_else(|_| PathBuf::from("pcms")),
         )
         .arg("serve")
-        .current_dir(&cfg.app_dir)
-        .env("REMOTE_PC_MCP_HOME", &cfg.app_dir)
+        .current_dir(&cfg.state_dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(log_file))
         .stderr(std::process::Stdio::from(log_file2))
@@ -347,8 +411,7 @@ async fn cmd_start(cfg: &Config) -> ExitCode {
         std::env::current_exe().unwrap_or_else(|_| PathBuf::from("pcms")),
     )
     .arg("serve")
-    .current_dir(&cfg.app_dir)
-    .env("REMOTE_PC_MCP_HOME", &cfg.app_dir)
+    .current_dir(&cfg.state_dir)
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::from(log_file))
     .stderr(std::process::Stdio::from(log_file2))
@@ -413,7 +476,7 @@ async fn cmd_start(cfg: &Config) -> ExitCode {
 async fn cmd_status(cfg: &Config) -> ExitCode {
     let url = base_url(cfg);
     if let Some(pid) = read_pid_file(cfg) {
-        if is_our_pid(pid, &own_binary_path(), &cfg.app_dir) {
+        if is_our_pid(pid, &own_binary_path(), &cfg.state_dir) {
             if health_ok(cfg).await {
                 println!("pc-control-mcp is running (pid {pid}) at {url}");
                 return ExitCode::SUCCESS;
@@ -548,7 +611,7 @@ async fn cmd_serve(cfg: Config) -> ExitCode {
     #[cfg(windows)]
     {
         // Per-monitor DPI awareness v2, falling back to v1, ignoring
-        // failure — mirrors the Python startup (spec §1.6).
+        // failure.
         use windows::Win32::UI::HiDpi::{
             SetProcessDpiAwareness, SetProcessDpiAwarenessContext,
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, PROCESS_PER_MONITOR_DPI_AWARE,
@@ -563,17 +626,17 @@ async fn cmd_serve(cfg: Config) -> ExitCode {
     if let Err(code) = check_token(&cfg) {
         return code;
     }
-    if let Err(e) = fs::create_dir_all(cfg.state_dir()) {
+    if let Err(e) = fs::create_dir_all(&cfg.state_dir) {
         eprintln!(
             "ERROR: cannot create state dir {}: {e}",
-            cfg.state_dir().display()
+            cfg.state_dir.display()
         );
         return ExitCode::from(1);
     }
-    crate::logging::init(&cfg.app_dir);
+    crate::logging::init(&cfg.log_file());
     let redactor = Arc::new(Redactor::new(
         &cfg.home_dir.to_string_lossy(),
-        &cfg.app_dir.to_string_lossy(),
+        &cfg.state_dir.to_string_lossy(),
         &cfg.token,
     ));
     let cfg = Arc::new(cfg);
@@ -596,17 +659,33 @@ fn systemctl(args: &[&str]) -> std::io::Result<std::process::Output> {
         .output()
 }
 
+/// Directory for systemd user units: `$XDG_CONFIG_HOME/systemd/user`
+/// (else `~/.config/systemd/user`) — the config base, not the `pcms`
+/// config dir itself.
+fn systemd_unit_dir(cfg: &Config) -> PathBuf {
+    config::config_dir(&cfg.home_dir)
+        .parent()
+        .map(|p| p.join("systemd/user"))
+        .unwrap_or_else(|| cfg.home_dir.join(".config/systemd/user"))
+}
+
 fn cmd_enable(cfg: &Config, now: bool) -> ExitCode {
-    let unit_dir = dirs_home().join(".config/systemd/user");
+    let unit_dir = systemd_unit_dir(cfg);
     let unit_path = unit_dir.join("pcms.service");
     if let Err(e) = fs::create_dir_all(&unit_dir) {
         return die(&format!("cannot create {}: {e}", unit_dir.display()));
     }
     let binary = own_binary_path();
+    // No EnvironmentFile and no reference to the project directory: the
+    // service reads its configuration from the config file
+    // ($XDG_CONFIG_HOME/pcms/conf.toml, else ~/.config/pcms/conf.toml),
+    // so the unit needs nothing but the binary. WorkingDirectory is the
+    // state dir: `serve` runs with cwd = state dir, which is what the
+    // PID-ownership guard checks — without it, `pcms status`/`stop`
+    // would not recognise the service-started server as ours.
     let content = format!(
-        "[Unit]\nDescription=pc-control-mcp server\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nWorkingDirectory={}\nEnvironmentFile={}/.env\nExecStart={} serve\nRestart=on-failure\nRestartSec=5s\n\n[Install]\nWantedBy=default.target\n",
-        cfg.app_dir.display(),
-        cfg.app_dir.display(),
+        "[Unit]\nDescription=pc-control-mcp server\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nWorkingDirectory={}\nExecStart={} serve\nRestart=on-failure\nRestartSec=5s\n\n[Install]\nWantedBy=default.target\n",
+        cfg.state_dir.display(),
         binary
     );
     if let Err(e) = fs::write(&unit_path, content) {
@@ -660,12 +739,6 @@ fn cmd_enable(cfg: &Config, now: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn dirs_home() -> PathBuf {
-    std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("~"))
-}
-
 fn cmd_disable() -> ExitCode {
     match systemctl(&["stop", "pcms"]) {
         Ok(out) if out.status.success() => println!("Stopped pcms service."),
@@ -697,9 +770,12 @@ pub async fn run_cli() -> ExitCode {
         let _ = writeln!(std::io::stdout());
         return ExitCode::SUCCESS;
     };
-    // `serve` and `start` need the config (and .env); the others work
-    // without a token, but still resolve the app dir the same way.
+    // `init` and `disable` work without a config file; every other
+    // command loads it first (a missing file fails with the exact path
+    // and a pointer at `pcms init`).
     match command {
+        Commands::Init => cmd_init(),
+        Commands::Disable => cmd_disable(),
         Commands::Serve => {
             let cfg = match load_config() {
                 Ok(c) => c,
@@ -750,6 +826,5 @@ pub async fn run_cli() -> ExitCode {
             };
             cmd_enable(&cfg, now)
         }
-        Commands::Disable => cmd_disable(),
     }
 }

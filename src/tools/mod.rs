@@ -138,7 +138,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "shell_exec",
-            description: "Run a shell command. Returns stdout, stderr, exit_code.\n\ntimeout is capped at REMOTE_PC_MCP_MAX_SHELL_TIMEOUT (default 600s).",
+            description: "Run a shell command. Returns stdout, stderr, exit_code.\n\ntimeout is capped at max_shell_timeout in conf.toml (default 600s).",
             input_schema: schema(
                 serde_json::json!({
                     "command": {"type": "string"},
@@ -150,7 +150,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "read_file",
-            description: "Read a file as text, with base64 fallback for binary files.\n\nFiles larger than REMOTE_PC_MCP_MAX_READ_BYTES (default 50 MB) are rejected.",
+            description: "Read a file as text, with base64 fallback for binary files.\n\nFiles larger than max_read_bytes in conf.toml (default 50 MB) are rejected.",
             input_schema: schema(
                 serde_json::json!({
                     "path": {"type": "string"},
@@ -161,7 +161,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "write_file",
-            description: "Write content to a file. Set base64_encoded=True for binary data.\n\nContent larger than REMOTE_PC_MCP_MAX_WRITE_BYTES (default 50 MB) is rejected.",
+            description: "Write content to a file. Set base64_encoded=True for binary data.\n\nContent larger than max_write_bytes in conf.toml (default 50 MB) is rejected.",
             input_schema: schema(
                 serde_json::json!({
                     "path": {"type": "string"},
