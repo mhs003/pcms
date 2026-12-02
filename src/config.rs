@@ -57,6 +57,8 @@ pub struct Config {
     pub max_concurrent_requests: usize,
     pub screen_max_edge: i64,
     pub screen_max_pixels: i64,
+    /// Safety controls (`[safety.*]` tables in conf.toml).
+    pub safety: SafetyConfig,
     /// Directory holding `conf.toml` (`$XDG_CONFIG_HOME/pcms` or
     /// `~/.config/pcms`).
     pub config_dir: PathBuf,
@@ -65,6 +67,38 @@ pub struct Config {
     pub state_dir: PathBuf,
     /// User's home directory, used for redaction.
     pub home_dir: PathBuf,
+}
+
+/// Safety controls, grouped under the `[safety]` umbrella in conf.toml:
+/// `[safety.network]`, `[safety.download]`, and (later slices)
+/// `[safety.shell]`, `[safety.tools]`, `[safety.paths]`,
+/// `[safety.kill]`, `[safety.audit]`, plus a `read_only` flag. Every
+/// default is the safe one; unknown keys are rejected at every level.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SafetyConfig {
+    pub network: NetworkSafetyConfig,
+    pub download: DownloadSafetyConfig,
+}
+
+/// `[safety.network]`: network reach of server-initiated requests.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NetworkSafetyConfig {
+    /// Allow downloads from non-public addresses (loopback, private,
+    /// link-local, ...). Default false: `download_file` is SSRF-guarded
+    /// and only public addresses are reachable. This skips IP
+    /// classification only; scheme/credential/host checks still apply.
+    pub allow_private: bool,
+}
+
+/// `[safety.download]`: `download_file` target restrictions.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DownloadSafetyConfig {
+    /// Hosts `download_file` may fetch from (exact or subdomain match).
+    /// Empty (default) allows any host that passes the SSRF guard.
+    pub allowed_hosts: Vec<String>,
 }
 
 impl Config {
@@ -180,6 +214,17 @@ token = "{token}"
 # Screenshot size limits (pixels). 0 disables that limit.
 # screen_max_edge = 1568
 # screen_max_pixels = 1150000
+
+# Safety: download_file is SSRF-guarded by default (public addresses
+# only, http/https, no URL credentials, every redirect re-checked).
+# Uncomment to allow downloads from loopback/private addresses:
+# [safety.network]
+# allow_private = true
+
+# Restrict download_file to these hosts (exact or subdomain match).
+# Empty allows any host that passes the SSRF guard.
+# [safety.download]
+# allowed_hosts = []
 "#
     )
 }
@@ -323,6 +368,8 @@ struct FileConfig {
     screen_max_edge: i64,
     #[serde(default = "default_screen_max_pixels")]
     screen_max_pixels: i64,
+    #[serde(default)]
+    safety: SafetyConfig,
 }
 
 /// Load configuration from the resolved config path.
@@ -391,6 +438,7 @@ pub fn load_from(
         max_concurrent_requests: file.max_concurrent_requests,
         screen_max_edge: file.screen_max_edge,
         screen_max_pixels: file.screen_max_pixels,
+        safety: file.safety,
         config_dir: cfg_dir.to_path_buf(),
         state_dir: st_dir.to_path_buf(),
         home_dir: home.to_path_buf(),
@@ -605,6 +653,8 @@ mod tests {
         assert!(token_acceptable(&"x".repeat(MIN_TOKEN_LEN)));
         assert_eq!(cfg.screen_max_edge, 1568);
         assert_eq!(cfg.screen_max_pixels, 1_150_000);
+        assert!(!cfg.safety.network.allow_private);
+        assert!(cfg.safety.download.allowed_hosts.is_empty());
         assert_eq!(cfg.procs_file(), dir.join("state").join("procs.json"));
         assert_eq!(cfg.log_file(), dir.join("state").join("server.log"));
         let _ = stdfs::remove_dir_all(&dir);
@@ -625,6 +675,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.allowed_hosts, vec!["a.example", "b.example"]);
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safety_tables_parse_and_reject_unknown_keys() {
+        let dir = tmp_dir("safety");
+        let cfg = load_toml(
+            &dir,
+            "token = \"t\"\n[safety.network]\nallow_private = true\n[safety.download]\nallowed_hosts = [\"example.com\"]\n",
+        )
+        .unwrap();
+        assert!(cfg.safety.network.allow_private);
+        assert_eq!(cfg.safety.download.allowed_hosts, vec!["example.com"]);
+        let err = load_toml(
+            &dir,
+            "token = \"t\"\n[safety.network]\nallow_privte = true\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown field"), "error: {err}");
+        let err = load_toml(&dir, "token = \"t\"\n[safety.bogus]\nx = 1\n").unwrap_err();
+        assert!(err.contains("unknown field"), "error: {err}");
         let _ = stdfs::remove_dir_all(&dir);
     }
 

@@ -262,6 +262,7 @@ mod tests {
                 max_concurrent_requests: 32,
                 screen_max_edge: 1568,
                 screen_max_pixels: 1_150_000,
+                safety: Default::default(),
                 config_dir: dir.clone(),
                 state_dir: dir.join("state"),
                 home_dir: "/home/test".into(),

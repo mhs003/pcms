@@ -7,6 +7,19 @@ This file records releases of `pc-control-mcp` from 0.7.0 onward.
 
 ## [Unreleased]
 
+### Added
+
+- `download_file` SSRF guard: only http/https URLs without embedded
+  credentials; targets resolving to non-public addresses (loopback,
+  private, link-local, CGNAT, documentation, reserved — including
+  IPv4-mapped IPv6) are rejected unless the new
+  `[safety.network] allow_private = true` is set; the new
+  `[safety.download] allowed_hosts` list optionally restricts download
+  hosts (exact or subdomain). Redirects are followed manually (max 20)
+  with every hop re-validated and the connection pinned to the
+  validated addresses. Safety settings live under `[safety.*]` tables
+  in `conf.toml`.
+
 ### Fixed
 
 - `read_file` now rejects anything that is not a regular file (devices

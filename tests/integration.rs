@@ -301,7 +301,7 @@ fn any_process_cmdline_contains(needle: &str) -> bool {
 }
 
 /// Minimal HTTP file server for the download tests: /small → 11 bytes,
-/// /big → 2000 bytes, anything else → 404.
+/// /big → 2000 bytes, /redirect → 302 to /small, anything else → 404.
 struct FileServer {
     port: u16,
     stop: Arc<AtomicBool>,
@@ -336,13 +336,14 @@ impl FileServer {
                         }
                         let text = String::from_utf8_lossy(&req);
                         let path = text.split_whitespace().nth(1).unwrap_or("/");
-                        let (status, body): (&str, Vec<u8>) = match path {
-                            "/small" => ("200 OK", b"hello world".to_vec()),
-                            "/big" => ("200 OK", vec![b'x'; 2000]),
-                            _ => ("404 Not Found", Vec::new()),
+                        let (status, body, extra): (&str, Vec<u8>, &str) = match path {
+                            "/small" => ("200 OK", b"hello world".to_vec(), ""),
+                            "/big" => ("200 OK", vec![b'x'; 2000], ""),
+                            "/redirect" => ("302 Found", Vec::new(), "Location: /small\r\n"),
+                            _ => ("404 Not Found", Vec::new(), ""),
                         };
                         let head = format!(
-                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
                             body.len()
                         );
                         let _ = stream.write_all(head.as_bytes());
@@ -895,7 +896,8 @@ async fn kill_and_poll_unknown_pid_errors() {
 async fn download_small_missing_and_cap() {
     let files = FileServer::start();
     let base = format!("http://127.0.0.1:{}/", files.port);
-    let mut s = Server::spawn(&[]);
+    // Loopback target: opt in to private addresses explicitly.
+    let mut s = Server::spawn(&["[safety.network]", "allow_private = true"]);
     s.wait_health().await;
     let dir = unique_dir("download");
     // Small download succeeds.
@@ -909,6 +911,16 @@ async fn download_small_missing_and_cap() {
     assert_eq!(sc(&r)["success"], true);
     assert_eq!(sc(&r)["size"], 11);
     assert_eq!(std::fs::read_to_string(&dest).unwrap(), "hello world");
+    // Redirect is followed (and re-validated) when allowed.
+    let dest_redir = dir.join("redirect.txt");
+    let r = s
+        .call(
+            "download_file",
+            json!({"url": format!("{base}redirect"), "destination": dest_redir.to_string_lossy()}),
+        )
+        .await;
+    assert_eq!(sc(&r)["success"], true, "redirect download: {r}");
+    assert_eq!(std::fs::read_to_string(&dest_redir).unwrap(), "hello world");
     // 404 → error, and the destination is NOT created.
     let dest404 = dir.join("missing.txt");
     let r = s
@@ -920,7 +932,11 @@ async fn download_small_missing_and_cap() {
     assert!(sc(&r)["error"].as_str().is_some());
     assert!(!dest404.exists());
     // Cap: a second server with a 100-byte download cap.
-    let mut capped = Server::spawn(&["max_download_bytes = 100"]);
+    let mut capped = Server::spawn(&[
+        "max_download_bytes = 100",
+        "[safety.network]",
+        "allow_private = true",
+    ]);
     capped.wait_health().await;
     let dest_big = dir.join("big.bin");
     let r = capped
@@ -934,6 +950,59 @@ async fn download_small_missing_and_cap() {
         !dest_big.exists(),
         "the over-cap partial file must be deleted"
     );
+}
+
+#[tokio::test]
+async fn download_ssrf_blocked_by_default() {
+    let files = FileServer::start();
+    let base = format!("http://127.0.0.1:{}/", files.port);
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let dir = unique_dir("download-ssrf");
+    // Loopback is blocked by default, and neither the destination nor
+    // its (nonexistent) parent directory is created.
+    let dest = dir.join("sub").join("small.txt");
+    let r = s
+        .call(
+            "download_file",
+            json!({"url": format!("{base}small"), "destination": dest.to_string_lossy()}),
+        )
+        .await;
+    assert!(sc(&r)["error"].as_str().is_some(), "loopback: {r}");
+    assert!(!dest.exists());
+    assert!(!dir.join("sub").exists(), "parent must not be created");
+    // Non-http scheme and URL credentials are rejected.
+    for url in [
+        "file:///etc/passwd".to_string(),
+        format!("http://user:pass@127.0.0.1:{}/small", files.port),
+    ] {
+        let dest = dir.join("nope.txt");
+        let r = s
+            .call(
+                "download_file",
+                json!({"url": url, "destination": dest.to_string_lossy()}),
+            )
+            .await;
+        assert!(sc(&r)["error"].as_str().is_some(), "{url}: {r}");
+        assert!(!dest.exists());
+    }
+    // allowed_hosts mismatch blocks even with allow_private on.
+    let mut restricted = Server::spawn(&[
+        "[safety.network]",
+        "allow_private = true",
+        "[safety.download]",
+        "allowed_hosts = [\"example.com\"]",
+    ]);
+    restricted.wait_health().await;
+    let dest = dir.join("restricted.txt");
+    let r = restricted
+        .call(
+            "download_file",
+            json!({"url": format!("{base}small"), "destination": dest.to_string_lossy()}),
+        )
+        .await;
+    assert!(sc(&r)["error"].as_str().is_some(), "allowed_hosts: {r}");
+    assert!(!dest.exists());
 }
 
 #[tokio::test]

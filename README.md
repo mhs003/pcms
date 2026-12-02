@@ -425,6 +425,13 @@ max_download_bytes = 2147483648
 # Screenshot size limits (pixels). 0 disables that limit.
 screen_max_edge = 1568
 screen_max_pixels = 1150000
+
+# Safety: download_file is SSRF-guarded (public addresses only).
+# [safety.network]
+# allow_private = false
+#
+# [safety.download]
+# allowed_hosts = []
 ```
 
 | Key | Default | Description |
@@ -439,6 +446,8 @@ screen_max_pixels = 1150000
 | `max_download_bytes` | `2147483648` (2 GiB) | `download_file` size cap in bytes. |
 | `screen_max_edge` | `1568` (px) | Longest edge of the `take_screenshot` image. `0` disables this limit. |
 | `screen_max_pixels` | `1150000` | Total pixels of the `take_screenshot` image. `0` disables this limit. |
+| `safety.network.allow_private` | `false` | Allow `download_file` to fetch non-public addresses (loopback, private, link-local, ...). Off = SSRF guard rejects them. |
+| `safety.download.allowed_hosts` | _(empty)_ | Hosts `download_file` may fetch from (exact or subdomain match). Empty allows any host that passes the SSRF guard. |
 
 ### Migrating from 0.7.0
 
@@ -601,6 +610,17 @@ root-equivalent credential.
   deepest first, then the process itself). Any other PID is killed alone,
   never its children. In both cases: SIGTERM, wait up to 5 s, then SIGKILL
   any survivors (`force_killed: true` iff the SIGKILL path was needed).
+- **`download_file` SSRF guard.** Only http/https URLs without embedded
+  credentials are fetched; the host must match
+  `safety.download.allowed_hosts` when that list is non-empty; and every
+  resolved address must be a public IP (loopback, private, link-local
+  including cloud metadata, CGNAT, documentation and reserved ranges are
+  rejected, including IPv4-mapped IPv6 forms) unless
+  `safety.network.allow_private = true`. Redirects (max 20) are followed
+  manually with every hop re-validated and re-resolved, and the
+  connection is pinned to the validated addresses so DNS cannot change
+  between check and connect. Validation happens before any directory or
+  file is created.
 - **`download_file`: streaming cap, abort, partial delete, no credential
   forwarding.** The body is streamed in 8,192-byte chunks; if the running
   byte count exceeds the cap, the file is closed and deleted and the call

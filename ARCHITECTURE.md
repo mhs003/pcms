@@ -296,7 +296,9 @@ The config file is `$XDG_CONFIG_HOME/pcms/conf.toml` (else
 It holds every setting — `token` (required), `host`, `port`,
 `allowed_hosts`, `max_shell_timeout`, `max_read_bytes`,
 `max_write_bytes`, `max_download_bytes`, `screen_max_edge`,
-`screen_max_pixels` — with the same names and defaults as before, in
+`screen_max_pixels`, and the `[safety.*]` tables
+(`[safety.network] allow_private`, `[safety.download] allowed_hosts`)
+— with the same names and defaults as before, in
 TOML form (see the README for the full example). Missing keys take the
 built-in defaults; unknown keys are rejected so a typo fails loudly
 instead of silently doing nothing. A missing file fails startup with
@@ -398,6 +400,16 @@ What the server does protect:
   partial file on the cap path; it never sends an `Authorization`
   header to the download target. `take_screenshot` delay is capped at
   10 s.
+- **Download SSRF guard:** `download_file` accepts only http/https
+  URLs without credentials, enforces `[safety.download] allowed_hosts`
+  when non-empty, and rejects any target resolving to a non-public
+  address (loopback/private/link-local/CGNAT/documentation/reserved,
+  IPv4-mapped IPv6 classified by the embedded IPv4) unless
+  `[safety.network] allow_private = true`. Redirects are followed
+  manually (≤20), each hop re-validated and re-resolved, with the
+  connection pinned to the validated addresses
+  (`resolve_to_addrs`) against DNS rebinding. Validation precedes any
+  filesystem creation; errors never echo resolved addresses.
 - **Plain HTTP, no TLS:** the server speaks plain HTTP. It is intended
   for a private network behind a strong token — never expose it
   directly to the public internet.
