@@ -160,7 +160,7 @@ cargo run -- serve
 
 ## Repo layout
 
-- `Cargo.toml` — crate `pcms` 0.9.0, single binary + library.
+- `Cargo.toml` — crate `pcms` 0.10.0, single binary + library.
 - `src/main.rs` — thin binary; all behaviour lives in the library.
 - `src/lib.rs` — module list, `SERVER_NAME` / `VERSION` constants.
 - `src/config.rs` — `conf.toml` (TOML) loading, defaults, XDG config/state-dir resolution, token generation, the `init` template, in-place token replacement (`rotate_token_in_file`).
@@ -226,6 +226,10 @@ cargo run -- serve
 - No junk in commits: no scratch files, no probe scripts, no temp
   configs, no commented-out code, no unrelated drive-by edits. Check
   `git status` and `git diff --stat` before every commit.
+- Every meaningful user-visible pushed change must bump semver
+  appropriately (patch for fixes, minor for features/breaking changes
+  while pre-1.0) and update `CHANGELOG.md` in the same commit/push.
+  No meaningful push without a version/changelog decision.
 
 ## Testing
 
@@ -252,7 +256,7 @@ cargo run -- serve
 ## Release gate checklist
 
 - No tag without the user's explicit go-ahead. Tagging is the
-  user's call; agents never create or push a tag.
+  user's call.
 - Before any release: full gate green locally (build, test,
   clippy, fmt), CI green on master, `Cargo.toml` version is the
   release version, CHANGELOG.md has a `## [X.Y.Z]` section for it

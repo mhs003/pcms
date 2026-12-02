@@ -7,7 +7,7 @@ This file records releases of `pcms` from 0.7.0 onward.
 
 ## [Unreleased]
 
-## [0.9.0] — 2026-12-02
+## [0.10.0] — 2026-12-02
 
 ### Added
 
@@ -23,8 +23,6 @@ This file records releases of `pcms` from 0.7.0 onward.
   workflow hardened: least-privilege permissions
   (`contents: write` only on the release job), full test suite
   in the validate job, idempotent release create/upload.
-
-### Added
 
 - Eight new tools (23 total): `search_files` (recursive name-substring
   search with optional content-substring filter, capped and
@@ -56,8 +54,6 @@ This file records releases of `pcms` from 0.7.0 onward.
   state-dir cwd when readable). Windows runtime remains unverified
   until run on Windows — CI proves build + clippy only.
 
-### Added
-
 - Safety controls: `[safety] read_only`, `[safety.tools] allow/deny`
   (deny > allow > read-only; hidden tools are filtered from
   `tools/list` and fail like unknown tools; names validated at
@@ -73,26 +69,6 @@ This file records releases of `pcms` from 0.7.0 onward.
   Note: `read_file`/`list_directory` on the state dir or
   `conf.toml` now fail, and every tool call writes an audit entry
   unless `[safety.audit] enabled = false`.
-
-### Fixed
-
-- Hardening lows: screenshot capture stays direct-argv (a save path
-  with spaces/quotes is one argument); shell/start audit log lines
-  escape control characters and redact current and retired (last 4)
-  tokens, so a command cannot forge log lines or leak a rotated
-  token; Windows token files are created with `create_new` plus a
-  best-effort owner-only DACL, and capture geometry uses checked
-  math with a pixel cap; a corrupt `procs.json` is renamed aside and
-  recovered from `procs.json.bak`, loaded registry entries are
-  validated (output paths must be `pcms-*.out/err.txt` in the temp
-  dir) and `remove` re-validates before unlinking; Host headers and
-  `allowed_hosts` entries are parsed strictly (bracketed IPv6,
-  port 1-65535, no whitespace/`@`/`/`); config numeric ranges are
-  validated at load with `ERROR: ... in <path>` messages; unknown
-  tool arguments are rejected with JSON-RPC -32602; the unused
-  `tracing-appender` dependency is removed.
-
-### Added
 
 - `kill_process` kill policy: only jobs started via `start_process`
   can be killed by default, and only after verifying the live
@@ -113,9 +89,11 @@ This file records releases of `pcms` from 0.7.0 onward.
   `mode = "unrestricted"` restores full `sh -c` / `cmd.exe /C`;
   `mode = "deny"` disables the shell tools. **Breaking:** commands
   using pipes/redirects/`;` now fail unless unrestricted is set.
+
 - Self-protection: `write_file`, `download_file` destinations and
   explicit `take_screenshot` save paths refuse targets resolving into
   the pcms config/state dirs or onto the running binary.
+
 - `download_file` SSRF guard: only http/https URLs without embedded
   credentials; targets resolving to non-public addresses (loopback,
   private, link-local, CGNAT, documentation, reserved — including
@@ -133,19 +111,44 @@ This file records releases of `pcms` from 0.7.0 onward.
   stream and `ttl_secs = 86400` job lifetime, both enforced by a
   watcher that kills over-cap jobs; orphaned job output files are
   swept at startup.
+
 - `list_directory` caps: `max_list_entries = 10000` and
   `max_list_depth = 32`; the result now carries `"truncated": bool`.
+
 - UI argument bounds validated before the UI lock/display (clicks
   1–100, move duration 0–30 s, type interval 0–5 s, text ≤ 100 KiB,
   screenshot delay 0–10 s, scroll ±10000; non-finite rejected, never
   clamped), matching schema min/max, and a 60 s per-call deadline
   for UI blocking work.
+
 - Log bounds: `pcms start` rotates `run.log` past 10 MiB (× 5
   backups) instead of truncating it; `pcms logs` tails by seeking
   from the end and follows in bounded chunks, resetting after
   rotation.
 
+### Changed
+
+- Final project/server name is `pcms`: MCP `serverInfo` name and
+  `/health` `server` field now report `pcms`, and CLI/service
+  descriptions use `pcms` consistently.
+
 ### Fixed
+
+- Hardening lows: screenshot capture stays direct-argv (a save path
+  with spaces/quotes is one argument); shell/start audit log lines
+  escape control characters and redact current and retired (last 4)
+  tokens, so a command cannot forge log lines or leak a rotated
+  token; Windows token files are created with `create_new` plus a
+  best-effort owner-only DACL, and capture geometry uses checked
+  math with a pixel cap; a corrupt `procs.json` is renamed aside and
+  recovered from `procs.json.bak`, loaded registry entries are
+  validated (output paths must be `pcms-*.out/err.txt` in the temp
+  dir) and `remove` re-validates before unlinking; Host headers and
+  `allowed_hosts` entries are parsed strictly (bracketed IPv6,
+  port 1-65535, no whitespace/`@`/`/`); config numeric ranges are
+  validated at load with `ERROR: ... in <path>` messages; unknown
+  tool arguments are rejected with JSON-RPC -32602; the unused
+  `tracing-appender` dependency is removed.
 
 - `read_file` now rejects anything that is not a regular file (devices
   such as `/dev/zero`, FIFOs, sockets) without opening it, reads
@@ -153,12 +156,14 @@ This file records releases of `pcms` from 0.7.0 onward.
   that grows after the stat check, or understates its size like
   `/proc` files, is still bounded), and reports the size actually
   read. Directories keep their `IsADirectoryError`.
+
 - `shell_exec` output is capped per stream by the new
   `max_shell_output_bytes` setting (default 1 MiB): excess output is
   drained and discarded so the command never blocks on a full pipe,
   and a truncated stream ends with an `[output truncated: ...]`
   marker. Reader collection is time-bounded, so a grandchild holding
   a pipe open can no longer hang the call.
+
 - `get_process_output` reads at most `max_process_output_bytes`
   (new setting, default 1 MiB) from the end of a job's output file,
   dropping the partial first line and prefixing
@@ -170,12 +175,14 @@ This file records releases of `pcms` from 0.7.0 onward.
   `write_file` at the write cap still fits while unbounded bodies no
   longer buffer in memory. Auth runs first: an unauthenticated
   oversize body still gets 401.
+
 - Failed authentication is rate-limited per client IP
   (`auth_failure_limit`, default 20 failures per 60 s): further
   attempts get 429 with `Retry-After` until the window passes, and a
   successful auth clears the bucket. Concurrent requests are bounded
   (`max_concurrent_requests`, default 32; excess gets 503 with
   `Retry-After`). `/health` is exempt from both.
+
 - Tokens shorter than 32 characters are refused: `serve`/`start`
   fail naming the config file (never echoing the token), a reload to
   a short token keeps the old token serving, and a short configured

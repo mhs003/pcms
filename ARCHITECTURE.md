@@ -1,6 +1,6 @@
 # ARCHITECTURE.md
 
-Design record for `pcms` 0.9.0: a single Rust binary, `pcms`,
+Design record for `pcms` 0.10.0: a single Rust binary, `pcms`,
 that exposes one PC's capabilities — shell, filesystem, background
 processes, system stats, screenshots, UI control, and file transfer —
 as 23 MCP tools over streamable HTTP, plus a `/health` endpoint.
@@ -29,7 +29,7 @@ Dependency direction: `main` → `cli` → `server` → `mcp` → `tools` →
 | Module | Owns | Must NOT depend on |
 |---|---|---|
 | `main` | Binary entry point only; calls `cli::run_cli` | Anything except `cli` |
-| `lib` | Module list; `SERVER_NAME` (`pcms`) and `VERSION` (`0.9.0`) constants | — |
+| `lib` | Module list; `SERVER_NAME` (`pcms`) and `VERSION` (`0.10.0`) constants | — |
 | `config` | `conf.toml` (TOML) loading, defaults, platform config/state-dir resolution (`dirs` crate), token generation, the `init` template, in-place token replacement (`rotate_token_in_file`); `config_path()` / `procs_file()` / `log_file()` paths | `server`, `cli`, `tools` |
 | `auth` | Pure auth decision: bearer-token check, Host allowlist, `/health` exemption | Everything (pure function over path + headers + token + allowlist) |
 | `redact` | Sanitiser: home → `~`, server dir (state dir) → `<server-dir>`, token → `<token>`, 500-char cap; also the live token store (`token()` / `set_token()`, swapped on SIGHUP) | Everything |
@@ -115,7 +115,7 @@ Wire contract (as implemented in `mcp.rs`):
 
 - `initialize` echoes the client's `protocolVersion` when present,
   else `2024-11-05`; capabilities are `{"tools": {}}`; `serverInfo`
-  is `{name: "pcms", version: "0.7.0"}`.
+  is `{name: "pcms", version: "0.10.0"}`.
 - `tools/list` returns the 23 tool definitions from `tools/mod.rs`.
 - `tools/call` validates required arguments first: unknown tool →
   `-32602 Unknown tool: <name>`; missing/invalid required argument →
@@ -528,7 +528,7 @@ What the server does protect:
   directly to the public internet.
 - **`/health` is unauthenticated by design:** it answers liveness
   only (`{"status": "ok", "server": "pcms", "version":
-  "0.9.0"}`) and reveals nothing else.
+  "0.10.0"}`) and reveals nothing else.
 - **Logging discipline:** `server.log` rotates at 10 MiB × 5 backups
   and never contains the token (redaction); command text is logged
   raw, truncated to 200 chars — never put a secret in a command.

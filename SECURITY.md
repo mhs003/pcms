@@ -86,7 +86,7 @@ it anywhere.
   directory listing, UI arguments, and log rotation — see the
   README's Configuration and Security sections.
 
-## Audit findings F1–F24 (fixed in 0.9.0)
+## Audit findings F1–F24 (fixed in 0.10.0)
 
 A full audit of the tool surface produced 24 findings. All are
 fixed; the table records the fix and the config knob (if any)
