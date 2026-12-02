@@ -9,6 +9,22 @@ This file records releases of `pc-control-mcp` from 0.7.0 onward.
 
 ### Added
 
+- Eight new tools (23 total): `search_files` (recursive name-substring
+  search with optional content-substring filter, capped and
+  paginated), `edit_file` (single exact-match replacement, atomic
+  write, refuses 0 or 2+ matches), `file_stat` (metadata without
+  following symlinks), `copy_file` / `move_file` (regular files only,
+  overwrite only with `overwrite=true`, cross-filesystem move falls
+  back to copy+delete), `delete_file` (directories need
+  `recursive=true`; protected paths, home and root always refused),
+  `list_processes` (pid/name/CPU/memory/start time, paginated) and
+  `disk_usage` (per-filesystem totals, or one path's filesystem).
+  `search_files`/`file_stat`/`list_processes`/`disk_usage` are allowed
+  in read-only mode (8 read tools visible); the other four are
+  mutating and audit-logged fail-closed (`old_text`/`new_text` are
+  omitted from audit entries). `list_directory` gains additive
+  `offset`/`limit` pagination with `total`/`next_offset` fields.
+
 - Windows support: config/state paths resolve via the `dirs` crate
   (config `%APPDATA%\pcms\conf.toml`, state `%LOCALAPPDATA%\pcms`;
   a legacy `%USERPROFILE%\.config\pcms\conf.toml` is still used when

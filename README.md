@@ -8,7 +8,7 @@ custom agents — anything that speaks the
 HTTP.
 
 `pcms` is a single-binary Rust server that exposes one
-PC's capabilities over MCP: 15 MCP tools, configuration through a single
+PC's capabilities over MCP: 23 MCP tools, configuration through a single
 TOML file (Linux `~/.config/pcms/conf.toml`, Windows
 `%APPDATA%\pcms\conf.toml`), and a `/health` endpoint — with
 no daemon and no shipped installer.
@@ -43,7 +43,7 @@ restarts it — you re-run `pcms start`. Start-on-login is opt-in via
 
 **Interface guarantees**
 
-- All 15 tool names, parameter names, types, defaults, and return shapes.
+- All 23 tool names, parameter names, types, defaults, and return shapes.
 - All `conf.toml` keys and defaults (see [Configuration](#configuration)).
 - Auth: `Authorization: Bearer <token>` on every route except `/health`,
   constant-time comparison, HTTP 401 `{"error": "Unauthorized"}` otherwise.
@@ -76,6 +76,22 @@ restarts it — you re-run `pcms start`. Start-on-login is opt-in via
 | `type_text` | Input | Type a string into the focused window |
 | `press_key` | Input | Press a single key or hotkey combo (e.g. `enter`, `f11`, `ctrl+c`, `win+d`) |
 | `scroll` | Input | Scroll the mouse wheel up or down, optionally at a specific point |
+| `search_files` | Files | Recursive search by file-name substring, optionally requiring a content substring; paginated |
+| `edit_file` | Files | Replace the single exact occurrence of a text snippet, atomically |
+| `file_stat` | Files | File metadata (size, times, type, permissions) without following symlinks |
+| `copy_file` | Files | Copy a regular file; refuses to overwrite unless `overwrite=true` |
+| `move_file` | Files | Move a regular file; refuses to overwrite unless `overwrite=true` |
+| `delete_file` | Files | Delete a file, or a directory with `recursive=true`; protected paths always refused |
+| `list_processes` | Processes | Running processes (pid, name, CPU, memory, start time), paginated |
+| `disk_usage` | System | Total/available/used bytes per mounted filesystem, or for one path |
+
+`search_files`, `file_stat`, `list_processes` and `disk_usage` are read
+tools (allowed in `[safety] read_only` mode); `edit_file`, `copy_file`,
+`move_file` and `delete_file` are mutating. `copy_file`/`move_file`
+handle regular files only in this version — directories are refused.
+`list_directory`, `search_files` and `list_processes` accept
+`offset`/`limit` pagination and report `count`, `total`, `truncated`
+and `next_offset`.
 
 Tool-call details (parameter defaults, exact return shapes, error cases)
 are defined in the sections below; see the per-tool notes in
@@ -532,7 +548,7 @@ max_list_depth = 32
 | `safety.process.ttl_secs` | `86400` (24 h) | Maximum job lifetime; the watcher kills a running job older than this. |
 | `safety.shell.mode` | `allowlist` | `allowlist`: no shell, metacharacters rejected, argv[0] must be in `allowed_commands`, exec'd directly. `unrestricted`: full `sh -c` / `cmd.exe /C` (root-equivalent). `deny`: shell tools always fail. |
 | `safety.shell.allowed_commands` | _(read-mostly list)_ | Commands allowed in allowlist mode (basename match; empty list denies all). Default: ls, cat, head, tail, grep, rg, find, echo, pwd, whoami, date, df, du, ps, uname, hostname, wc, sort, uniq, cut, tr, stat, file, which, mkdir, touch, cp, mv, seq, sleep, true, false, test, basename, dirname, realpath, readlink, id, uptime, free, lsblk, ip, ping. Network fetchers (curl/wget), interpreters/shells, and git are deliberately excluded. |
-| `safety.read_only` | `false` | Only `read_file`, `list_directory`, `system_info`, `get_process_output` are visible/callable (unless `[safety.tools] allow` lists more; deny still wins). |
+| `safety.read_only` | `false` | Only `read_file`, `list_directory`, `system_info`, `get_process_output`, `search_files`, `file_stat`, `list_processes`, `disk_usage` are visible/callable (unless `[safety.tools] allow` lists more; deny still wins). |
 | `safety.tools.allow` | _(empty)_ | When non-empty, only these tools are visible/callable. Names validated at startup. |
 | `safety.tools.deny` | _(empty)_ | These tools are hidden from `tools/list`; calls fail exactly like an unknown tool (-32602). Deny beats allow and read-only. |
 | `safety.paths.allow` | _(empty)_ | When non-empty, file/download/screenshot/working-dir targets must be under an allow root (`~/` expands). |
@@ -658,15 +674,16 @@ root-equivalent credential. Treat it like one either way.
   disable the shell tools. Internal commands (screenshot capture) are
   not user commands and bypass this gate via direct exec.
 - **Tool gating.** `[safety] read_only = true` leaves only
-  `read_file`, `list_directory`, `system_info` and
-  `get_process_output` visible/callable. `[safety.tools] allow/deny`
+  `read_file`, `list_directory`, `system_info`, `get_process_output`,
+  `search_files`, `file_stat`, `list_processes` and `disk_usage`
+  visible/callable. `[safety.tools] allow/deny`
   refine that (precedence: deny > allow > read-only; a non-empty
   allow list means only those tools). Hidden tools disappear from
   `tools/list` and calls fail exactly like an unknown tool, so their
   existence is not leaked. Tool names are validated at startup — a
   typo is a startup error.
 - **Path policy + self-protection.** `[safety.paths] allow/deny`
-  roots apply to `read_file`/`write_file`/`list_directory`,
+  roots apply to the file tools (`read_file`/`write_file`/`list_directory`/`search_files`/`edit_file`/`file_stat`/`copy_file`/`move_file`/`delete_file`),
   `download_file` destinations, explicit `take_screenshot` save
   paths, and explicit shell/`start_process` working directories
   (deny wins; a non-empty allow list confines targets to its roots;

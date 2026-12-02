@@ -497,7 +497,7 @@ async fn host_header_allowlist_enforced_when_set() {
 }
 
 #[tokio::test]
-async fn tools_list_returns_all_fifteen() {
+async fn tools_list_returns_all_twenty_three() {
     let mut s = Server::spawn(&[]);
     s.wait_health().await;
     let (status, body) = s
@@ -519,7 +519,7 @@ async fn tools_list_returns_all_fifteen() {
         .await;
     assert_eq!(status, 200);
     let tools = body["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 23);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
@@ -539,6 +539,14 @@ async fn tools_list_returns_all_fifteen() {
             "type_text",
             "press_key",
             "scroll",
+            "search_files",
+            "edit_file",
+            "file_stat",
+            "copy_file",
+            "move_file",
+            "delete_file",
+            "list_processes",
+            "disk_usage",
         ]
     );
 }
@@ -2197,7 +2205,11 @@ async fn read_only_mode_hides_and_blocks_mutating_tools() {
             "read_file",
             "list_directory",
             "system_info",
-            "get_process_output"
+            "get_process_output",
+            "search_files",
+            "file_stat",
+            "list_processes",
+            "disk_usage"
         ]
     );
     // Mutating calls fail exactly like an unknown tool.
@@ -2231,7 +2243,7 @@ async fn tools_allow_and_deny_lists() {
         Server::spawn_raw(&["[safety.tools]", "deny = [\"shell_exec\", \"write_file\"]"]);
     denied.wait_health().await;
     let names = listed_tool_names(&denied).await;
-    assert_eq!(names.len(), 13);
+    assert_eq!(names.len(), 21);
     assert!(!names.contains(&"shell_exec".to_string()));
     let body = raw_call(&denied, "shell_exec", json!({"command": "echo hi"})).await;
     assert_eq!(body["error"]["code"], -32602);
@@ -2385,8 +2397,353 @@ async fn status_prints_safety_posture() {
     assert!(stdout.contains("stopped"), "{stdout}");
     assert!(stdout.contains("safety posture:"), "{stdout}");
     assert!(stdout.contains("read_only=true"), "{stdout}");
-    assert!(stdout.contains("tools_visible=4/15"), "{stdout}");
+    assert!(stdout.contains("tools_visible=8/23"), "{stdout}");
     assert!(stdout.contains("audit=enabled"), "{stdout}");
     let _ = std::fs::remove_dir_all(&config_home);
     let _ = std::fs::remove_dir_all(&state_home);
+}
+
+#[tokio::test]
+async fn new_file_tools_edit_stat_copy_move_delete() {
+    let mut s = Server::spawn_raw(&[]);
+    s.wait_health().await;
+    let dir = unique_dir("new-file-tools");
+    let file = dir.join("note.txt");
+    std::fs::write(&file, "hello world\nhello again\n").unwrap();
+    let fp = file.to_string_lossy().into_owned();
+
+    // file_stat shape.
+    let r = s.call("file_stat", json!({"path": fp})).await;
+    assert_eq!(sc(&r)["is_file"], true, "{r}");
+    assert_eq!(sc(&r)["is_dir"], false);
+    assert_eq!(sc(&r)["is_symlink"], false);
+    assert_eq!(sc(&r)["size"], 24);
+    assert!(sc(&r)["modified"].as_str().is_some());
+    assert!(sc(&r)["mode"].as_u64().is_some(), "unix mode: {r}");
+    let r = s
+        .call(
+            "file_stat",
+            json!({"path": dir.join("missing").to_string_lossy()}),
+        )
+        .await;
+    assert!(
+        sc(&r)["error"].as_str().unwrap().contains("Not found"),
+        "{r}"
+    );
+
+    // edit_file: ambiguous (2 matches) and absent (0) both refuse,
+    // file unchanged; unique match edits atomically.
+    let r = s
+        .call(
+            "edit_file",
+            json!({"path": fp, "old_text": "hello", "new_text": "bye"}),
+        )
+        .await;
+    assert!(sc(&r)["error"].as_str().unwrap().contains("2 times"), "{r}");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "hello world\nhello again\n"
+    );
+    let r = s
+        .call(
+            "edit_file",
+            json!({"path": fp, "old_text": "absent", "new_text": "x"}),
+        )
+        .await;
+    assert!(
+        sc(&r)["error"].as_str().unwrap().contains("0 matches"),
+        "{r}"
+    );
+    let r = s
+        .call(
+            "edit_file",
+            json!({"path": fp, "old_text": "world", "new_text": "there"}),
+        )
+        .await;
+    assert_eq!(sc(&r)["success"], true, "{r}");
+    assert_eq!(sc(&r)["replacements"], 1);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "hello there\nhello again\n"
+    );
+    // No temp files left behind by the atomic write.
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".pcms-tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "temp leftovers: {leftovers:?}");
+
+    // copy_file: copy, overwrite refusal, overwrite=true, dir refusal.
+    let copy = dir.join("sub/copy.txt");
+    let cp = copy.to_string_lossy().into_owned();
+    let r = s.call("copy_file", json!({"src": fp, "dst": cp})).await;
+    assert_eq!(sc(&r)["success"], true, "{r}");
+    assert_eq!(
+        std::fs::read_to_string(&copy).unwrap(),
+        "hello there\nhello again\n"
+    );
+    let r = s.call("copy_file", json!({"src": fp, "dst": cp})).await;
+    assert!(
+        sc(&r)["error"].as_str().unwrap().contains("already exists"),
+        "{r}"
+    );
+    std::fs::write(&file, "changed\n").unwrap();
+    let r = s
+        .call(
+            "copy_file",
+            json!({"src": fp, "dst": cp, "overwrite": true}),
+        )
+        .await;
+    assert_eq!(sc(&r)["success"], true, "{r}");
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "changed\n");
+    let r = s
+        .call(
+            "copy_file",
+            json!({"src": dir.to_string_lossy(), "dst": dir.join("x").to_string_lossy()}),
+        )
+        .await;
+    assert!(
+        sc(&r)["error"].as_str().unwrap().contains("directory"),
+        "{r}"
+    );
+
+    // move_file: rename, overwrite refusal.
+    let moved = dir.join("moved.txt");
+    let mp = moved.to_string_lossy().into_owned();
+    let r = s.call("move_file", json!({"src": cp, "dst": mp})).await;
+    assert_eq!(sc(&r)["success"], true, "{r}");
+    assert!(!copy.exists() && moved.exists());
+    let r = s.call("move_file", json!({"src": fp, "dst": mp})).await;
+    assert!(
+        sc(&r)["error"].as_str().unwrap().contains("already exists"),
+        "{r}"
+    );
+    assert!(file.exists(), "refused move must not delete src");
+
+    // delete_file: file, dir without recursive refused, recursive ok,
+    // protected config refused.
+    let r = s.call("delete_file", json!({"path": mp})).await;
+    assert_eq!(sc(&r)["deleted"], "file", "{r}");
+    assert!(!moved.exists());
+    let tree = dir.join("tree");
+    std::fs::create_dir_all(tree.join("inner")).unwrap();
+    std::fs::write(tree.join("inner/f.txt"), "x").unwrap();
+    let r = s
+        .call("delete_file", json!({"path": tree.to_string_lossy()}))
+        .await;
+    assert!(
+        sc(&r)["error"].as_str().unwrap().contains("recursive=true"),
+        "{r}"
+    );
+    assert!(tree.exists());
+    let r = s
+        .call(
+            "delete_file",
+            json!({"path": tree.to_string_lossy(), "recursive": true}),
+        )
+        .await;
+    assert_eq!(sc(&r)["deleted"], "dir", "{r}");
+    assert!(!tree.exists());
+    let conf = s.config_dir.join("conf.toml");
+    let r = s
+        .call(
+            "delete_file",
+            json!({"path": conf.to_string_lossy(), "recursive": true}),
+        )
+        .await;
+    assert!(sc(&r)["error"].as_str().is_some(), "conf delete: {r}");
+    assert!(conf.exists());
+    let r = s
+        .call(
+            "delete_file",
+            json!({"path": s.state_dir.to_string_lossy(), "recursive": true}),
+        )
+        .await;
+    assert!(sc(&r)["error"].as_str().is_some(), "state delete: {r}");
+    assert!(s.state_dir.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn search_files_and_list_pagination() {
+    let mut s = Server::spawn_raw(&[]);
+    s.wait_health().await;
+    let dir = unique_dir("search-files");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("alpha.txt"), "needle one\n").unwrap();
+    std::fs::write(dir.join("beta.txt"), "nothing here\n").unwrap();
+    std::fs::write(dir.join("sub/alpha-two.log"), "needle two\n").unwrap();
+    std::fs::write(dir.join("gamma.log"), "needle three\n").unwrap();
+    let dp = dir.to_string_lossy().into_owned();
+
+    // Name substring search, recursive, sorted.
+    let r = s
+        .call("search_files", json!({"path": dp, "pattern": "alpha"}))
+        .await;
+    assert_eq!(sc(&r)["total"], 2, "{r}");
+    assert_eq!(sc(&r)["count"], 2);
+    assert_eq!(sc(&r)["truncated"], false);
+    assert!(sc(&r)["next_offset"].is_null());
+    // Content search with empty pattern matches by content only.
+    let r = s
+        .call(
+            "search_files",
+            json!({"path": dp, "pattern": "", "content": "needle"}),
+        )
+        .await;
+    assert_eq!(sc(&r)["total"], 3, "{r}");
+    // Name AND content.
+    let r = s
+        .call(
+            "search_files",
+            json!({"path": dp, "pattern": "alpha", "content": "two"}),
+        )
+        .await;
+    assert_eq!(sc(&r)["total"], 1, "{r}");
+    assert_eq!(sc(&r)["entries"][0]["matched"], json!(["name", "content"]));
+    // Pagination: limit 2 of 3 content matches, then the rest.
+    let r = s
+        .call(
+            "search_files",
+            json!({"path": dp, "pattern": "", "content": "needle", "limit": 2}),
+        )
+        .await;
+    assert_eq!(sc(&r)["count"], 2, "{r}");
+    assert_eq!(sc(&r)["next_offset"], 2);
+    let r = s
+        .call(
+            "search_files",
+            json!({"path": dp, "pattern": "", "content": "needle", "limit": 2, "offset": 2}),
+        )
+        .await;
+    assert_eq!(sc(&r)["count"], 1, "{r}");
+    assert!(sc(&r)["next_offset"].is_null());
+    // Invalid pagination and empty pattern+content are errors.
+    let r = s
+        .call(
+            "search_files",
+            json!({"path": dp, "pattern": "a", "limit": 1001}),
+        )
+        .await;
+    assert!(sc(&r)["error"].as_str().unwrap().contains("limit"), "{r}");
+    let r = s
+        .call("search_files", json!({"path": dp, "pattern": ""}))
+        .await;
+    assert!(sc(&r)["error"].as_str().is_some(), "{r}");
+
+    // list_directory pagination fields (additive).
+    let r = s
+        .call("list_directory", json!({"path": dp, "limit": 2}))
+        .await;
+    assert_eq!(sc(&r)["count"], 2, "{r}");
+    assert_eq!(sc(&r)["total"], 4);
+    assert_eq!(sc(&r)["next_offset"], 2);
+    assert_eq!(sc(&r)["truncated"], false);
+    let r = s
+        .call(
+            "list_directory",
+            json!({"path": dp, "limit": 2, "offset": 2}),
+        )
+        .await;
+    assert_eq!(sc(&r)["count"], 2, "{r}");
+    assert!(sc(&r)["next_offset"].is_null());
+    // No limit: previous shape still works, total == count.
+    let r = s.call("list_directory", json!({"path": dp})).await;
+    assert_eq!(sc(&r)["count"], 4, "{r}");
+    assert_eq!(sc(&r)["total"], 4);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn list_processes_and_disk_usage_shapes() {
+    let mut s = Server::spawn_raw(&[]);
+    s.wait_health().await;
+    let r = s.call("list_processes", json!({"limit": 5})).await;
+    assert_eq!(sc(&r)["count"], 5, "{r}");
+    assert!(sc(&r)["total"].as_u64().unwrap() >= 5);
+    assert_eq!(sc(&r)["next_offset"], 5);
+    let procs = sc(&r)["processes"].as_array().unwrap();
+    let pids: Vec<u64> = procs.iter().map(|p| p["pid"].as_u64().unwrap()).collect();
+    let mut sorted = pids.clone();
+    sorted.sort_unstable();
+    assert_eq!(pids, sorted, "sorted by pid");
+    for p in procs {
+        assert!(p["name"].as_str().is_some(), "{p}");
+        assert!(p["cpu_percent"].as_f64().is_some(), "{p}");
+        assert!(p["memory_bytes"].as_u64().is_some(), "{p}");
+        assert!(p["start_time"].as_u64().is_some(), "{p}");
+    }
+    let r = s.call("list_processes", json!({"limit": 1001})).await;
+    assert!(sc(&r)["error"].as_str().unwrap().contains("limit"), "{r}");
+
+    let dir = unique_dir("disk-usage");
+    let r = s
+        .call("disk_usage", json!({"path": dir.to_string_lossy()}))
+        .await;
+    let disks = sc(&r)["disks"].as_array().unwrap();
+    assert_eq!(disks.len(), 1, "{r}");
+    assert!(disks[0]["total_bytes"].as_u64().unwrap() > 0);
+    assert!(
+        disks[0]["available_bytes"].as_u64().unwrap() <= disks[0]["total_bytes"].as_u64().unwrap()
+    );
+    assert!(disks[0]["mount_point"].as_str().is_some());
+    let r = s.call("disk_usage", json!({})).await;
+    assert!(!sc(&r)["disks"].as_array().unwrap().is_empty(), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn read_only_mode_allows_new_reads_blocks_new_writes() {
+    let mut s = Server::spawn_raw(&["[safety]", "read_only = true"]);
+    s.wait_health().await;
+    let dir = unique_dir("read-only-new-tools");
+    std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+    let dp = dir.to_string_lossy().into_owned();
+    // New read tools work in read-only mode.
+    let r = s
+        .call("search_files", json!({"path": dp, "pattern": "a.txt"}))
+        .await;
+    assert_eq!(sc(&r)["total"], 1, "{r}");
+    let r = s
+        .call(
+            "file_stat",
+            json!({"path": dir.join("a.txt").to_string_lossy()}),
+        )
+        .await;
+    assert_eq!(sc(&r)["is_file"], true, "{r}");
+    let r = s.call("list_processes", json!({"limit": 1})).await;
+    assert_eq!(sc(&r)["count"], 1, "{r}");
+    let r = s.call("disk_usage", json!({"path": dp})).await;
+    assert_eq!(sc(&r)["disks"].as_array().unwrap().len(), 1, "{r}");
+    // New mutating tools fail like unknown tools.
+    for (name, args) in [
+        (
+            "edit_file",
+            json!({"path": dir.join("a.txt").to_string_lossy(), "old_text": "hello", "new_text": "bye"}),
+        ),
+        (
+            "copy_file",
+            json!({"src": dir.join("a.txt").to_string_lossy(), "dst": dir.join("b.txt").to_string_lossy()}),
+        ),
+        (
+            "move_file",
+            json!({"src": dir.join("a.txt").to_string_lossy(), "dst": dir.join("b.txt").to_string_lossy()}),
+        ),
+        (
+            "delete_file",
+            json!({"path": dir.join("a.txt").to_string_lossy()}),
+        ),
+    ] {
+        let body = raw_call(&s, name, args).await;
+        assert_eq!(body["error"]["code"], -32602, "{name}: {body}");
+        assert_eq!(
+            body["error"]["message"],
+            format!("Unknown tool: {name}"),
+            "{name}: {body}"
+        );
+    }
+    assert!(dir.join("a.txt").exists());
+    assert!(!dir.join("b.txt").exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -379,13 +379,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tools_list_has_fifteen() {
+    async fn tools_list_has_twenty_three() {
         let state = test_state();
         let body = serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
         let r = dispatch(&body, &state).await;
         assert_eq!(
             r.body.unwrap()["result"]["tools"].as_array().unwrap().len(),
-            15
+            23
         );
     }
 

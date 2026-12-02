@@ -86,7 +86,8 @@ pub struct Config {
 #[serde(default, deny_unknown_fields)]
 pub struct SafetyConfig {
     /// Only read tools (`read_file`, `list_directory`, `system_info`,
-    /// `get_process_output`) are visible/callable, unless
+    /// `get_process_output`, `search_files`, `file_stat`,
+    /// `list_processes`, `disk_usage`) are visible/callable, unless
     /// `[safety.tools] allow` explicitly lists more (deny still wins).
     pub read_only: bool,
     pub network: NetworkSafetyConfig,
@@ -499,8 +500,9 @@ token = "{token}"
 # output_disk_cap_bytes = 10485760
 # ttl_secs = 86400
 
-# Read-only mode: only read_file, list_directory, system_info and
-# get_process_output are visible/callable.
+# Read-only mode: only read_file, list_directory, system_info,
+# get_process_output, search_files, file_stat, list_processes and
+# disk_usage are visible/callable.
 # [safety]
 # read_only = true
 #

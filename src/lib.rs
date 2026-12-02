@@ -24,7 +24,7 @@ pub const SERVER_NAME: &str = "pc-control-mcp";
 /// Server version, reported by `/health` and `system_info`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The 15 tool names in registration order. Kept here (not in
+/// The 23 tool names in registration order. Kept here (not in
 /// `tools`) so `config` can validate `[safety.tools]` names at load
 /// without depending on the tools module; a `tools` test pins this
 /// list to `tool_defs()`.
@@ -44,4 +44,12 @@ pub const TOOL_NAMES: &[&str] = &[
     "type_text",
     "press_key",
     "scroll",
+    "search_files",
+    "edit_file",
+    "file_stat",
+    "copy_file",
+    "move_file",
+    "delete_file",
+    "list_processes",
+    "disk_usage",
 ];

@@ -1,4 +1,4 @@
-//! `system_info` — implemented for real in wave 1 (spec §5.5).
+//! `system_info` (spec §5.5), plus `list_processes` / `disk_usage`.
 //!
 //! Runs on a blocking thread (`spawn_blocking`): `cpu_percent` blocks for
 //! 1 s sampling, exactly like Python's `psutil.cpu_percent(interval=1)`.
@@ -143,6 +143,124 @@ pub async fn run(_args: &Value, _state: &AppState) -> ToolResult {
         .await
         .map_err(|e| crate::tools::ToolError(format!("system_info failed: {e}")))?;
     crate::tools::ok_dict(info)
+}
+
+/// `list_processes`: pid/name/cpu/memory/start_time for every running
+/// process, sorted by pid, paginated. CPU usage needs two samples,
+/// so the process table is refreshed twice 200 ms apart. Command
+/// lines and exe paths are deliberately not reported.
+pub async fn list_processes(args: &Value, state: &AppState) -> ToolResult {
+    let (offset, limit) = match crate::tools::pagination(args, Some(100), Some(1000)) {
+        Ok(v) => v,
+        Err(msg) => return crate::tools::err_dict(state.redactor.sanitize(&msg)),
+    };
+    let out = tokio::task::spawn_blocking(move || {
+        let mut sys = System::new();
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        std::thread::sleep(Duration::from_millis(200));
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        let mut processes: Vec<Value> = sys
+            .processes()
+            .values()
+            .map(|p| {
+                serde_json::json!({
+                    "pid": p.pid().as_u32(),
+                    "name": p.name().to_string_lossy(),
+                    "cpu_percent": p.cpu_usage(),
+                    "memory_bytes": p.memory(),
+                    "start_time": p.start_time(),
+                })
+            })
+            .collect();
+        processes.sort_by_key(|p| p["pid"].as_u64().unwrap_or(0));
+        let total = processes.len();
+        let (page_items, next_offset) = crate::tools::page(processes, offset, limit);
+        crate::tools::ok_dict(serde_json::json!({
+            "count": page_items.len(),
+            "total": total,
+            "processes": page_items,
+            "truncated": false,
+            "next_offset": next_offset,
+        }))
+    })
+    .await
+    .map_err(|e| crate::tools::ToolError(format!("list_processes failed: {e}")))?;
+    out
+}
+
+/// `disk_usage`: every mounted filesystem, or only the one containing
+/// `path` (longest mount-point prefix match) when a path is given.
+pub async fn disk_usage(args: &Value, state: &AppState) -> ToolResult {
+    let path = match crate::tools::arg_opt_str_checked(args, "path") {
+        Ok(v) => v.map(|s| s.to_string()),
+        Err(msg) => return crate::tools::err_dict(state.redactor.sanitize(&msg)),
+    };
+    if let Some(path) = &path {
+        if let Err(msg) = crate::safety::check_path(
+            state,
+            std::path::Path::new(path),
+            crate::safety::PathAccess::Read,
+        ) {
+            return crate::tools::err_dict(state.redactor.sanitize(&msg));
+        }
+    }
+    let redactor = state.redactor.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let disks = sysinfo::Disks::new_with_refreshed_list();
+        let mut entries: Vec<Value> = disks
+            .iter()
+            .map(|d| {
+                let total = d.total_space();
+                let available = d.available_space();
+                serde_json::json!({
+                    "name": d.name().to_string_lossy(),
+                    "mount_point": d.mount_point().to_string_lossy(),
+                    "file_system": d.file_system().to_string_lossy(),
+                    "total_bytes": total,
+                    "available_bytes": available,
+                    "used_bytes": total.saturating_sub(available),
+                })
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            a["mount_point"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["mount_point"].as_str().unwrap_or(""))
+        });
+        if let Some(path) = &path {
+            let target = std::fs::canonicalize(path).unwrap_or_else(|_| {
+                let p = std::path::PathBuf::from(path);
+                if p.is_absolute() {
+                    p
+                } else {
+                    std::env::current_dir().map(|cwd| cwd.join(&p)).unwrap_or(p)
+                }
+            });
+            // Longest mount-point prefix wins (nested mounts).
+            let best = entries
+                .iter()
+                .filter(|e| {
+                    let mount = e["mount_point"].as_str().unwrap_or("");
+                    target.starts_with(mount)
+                })
+                .max_by_key(|e| e["mount_point"].as_str().unwrap_or("").len())
+                .cloned();
+            return match best {
+                Some(entry) => crate::tools::ok_dict(serde_json::json!({
+                    "path": target.to_string_lossy(),
+                    "disks": [entry],
+                })),
+                None => crate::tools::err_dict(
+                    redactor.sanitize(&format!("No filesystem found for path: {path}")),
+                ),
+            };
+        }
+        crate::tools::ok_dict(serde_json::json!({ "disks": entries }))
+    })
+    .await
+    .map_err(|e| crate::tools::ToolError(format!("disk_usage failed: {e}")))?;
+    out
 }
 
 #[cfg(test)]

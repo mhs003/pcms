@@ -43,7 +43,7 @@ impl std::fmt::Display for ToolError {
 
 impl std::error::Error for ToolError {}
 
-/// What a tool call produces: a structured dict (14 tools) or, for
+/// What a tool call produces: a structured dict (22 tools) or, for
 /// `take_screenshot` only, a JPEG image plus its info block (spec §5.10).
 #[derive(Debug, Clone)]
 pub enum ToolOutcome {
@@ -110,6 +110,85 @@ pub fn arg_f64(args: &Value, name: &str, default: f64) -> f64 {
 
 pub fn arg_bool(args: &Value, name: &str, default: bool) -> bool {
     args.get(name).and_then(|v| v.as_bool()).unwrap_or(default)
+}
+
+/// Validate an optional boolean argument: absent/`null` takes the
+/// default, a boolean is used as-is, anything else is an error
+/// (never silently defaulted).
+pub fn arg_bool_checked(args: &Value, name: &str, default: bool) -> Result<bool, String> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| format!("ValueError: {name} must be a boolean")),
+    }
+}
+
+/// Validate an optional string argument (`null`/absent = `None`).
+pub fn arg_opt_str_checked<'a>(args: &'a Value, name: &str) -> Result<Option<&'a str>, String> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| format!("ValueError: {name} must be a string")),
+    }
+}
+
+/// Parse `offset`/`limit` pagination arguments. `offset` defaults to
+/// 0 and must be a non-negative integer; `limit` defaults to
+/// `default_limit` (`None` = no limit) and must be a positive integer
+/// no greater than `max_limit` when that is set. Out-of-range values
+/// are rejected, never clamped.
+pub fn pagination(
+    args: &Value,
+    default_limit: Option<usize>,
+    max_limit: Option<usize>,
+) -> Result<(usize, Option<usize>), String> {
+    let offset = match args.get("offset") {
+        None | Some(Value::Null) => 0usize,
+        Some(v) => {
+            let n = v
+                .as_i64()
+                .ok_or_else(|| "ValueError: offset must be an integer".to_string())?;
+            usize::try_from(n).map_err(|_| "ValueError: offset must be >= 0".to_string())?
+        }
+    };
+    let limit = match args.get("limit") {
+        None | Some(Value::Null) => default_limit,
+        Some(v) => {
+            let n = v
+                .as_i64()
+                .ok_or_else(|| "ValueError: limit must be an integer".to_string())?;
+            if n < 1 {
+                return Err("ValueError: limit must be >= 1".to_string());
+            }
+            let n = n as usize;
+            if let Some(max) = max_limit {
+                if n > max {
+                    return Err(format!("ValueError: limit must be <= {max}, got {n}"));
+                }
+            }
+            Some(n)
+        }
+    };
+    Ok((offset, limit))
+}
+
+/// Apply pagination to a collected list, returning the page plus the
+/// `next_offset` for the following page (`None` when this page
+/// reaches the end of what was collected).
+pub fn page<T>(items: Vec<T>, offset: usize, limit: Option<usize>) -> (Vec<T>, Option<usize>) {
+    let total = items.len();
+    let start = offset.min(total);
+    let end = match limit {
+        Some(limit) => start.saturating_add(limit).min(total),
+        None => total,
+    };
+    let next_offset = if end < total { Some(end) } else { None };
+    let mut items = items;
+    let page_items: Vec<T> = items.drain(start..end).collect();
+    (page_items, next_offset)
 }
 
 // ---- UI argument validation (pure; runs BEFORE the UI lock and
@@ -220,7 +299,8 @@ fn schema(props: Value, required: &[&str]) -> Value {
     })
 }
 
-/// All 15 tools, in the Python registration order, with the JSON schemas
+/// All 23 tools (the original 15 in Python registration order, then the
+/// file/process additions), with the JSON schemas
 /// matching the Python FastMCP-generated schemas for the function signatures
 /// (spec §5). `Optional[X]` parameters render as `anyOf: [X, null]` with a
 /// `null` default, as Pydantic v2 generates them; parameters with a
@@ -265,11 +345,13 @@ pub fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "list_directory",
-            description: "List files and subdirectories at a path.",
+            description: "List files and subdirectories at a path. Optional offset/limit paginate the sorted entries; the result carries count, total, truncated and next_offset.",
             input_schema: schema(
                 serde_json::json!({
                     "path": {"type": "string"},
                     "recursive": {"type": "boolean", "default": false},
+                    "offset": {"type": "integer", "default": 0, "minimum": 0},
+                    "limit": { "anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}], "default": null },
                 }),
                 &["path"],
             ),
@@ -391,6 +473,98 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 &["amount"],
             ),
         },
+        ToolDef {
+            name: "search_files",
+            description: "Recursively search under a directory: pattern is a case-sensitive substring of the file name (empty matches every name); optional content additionally requires that substring in the file's text (files over 1 MiB or non-UTF-8 are skipped for content). Results are sorted, capped by max_list_entries/max_list_depth, and paginated with offset/limit (limit max 1000).",
+            input_schema: schema(
+                serde_json::json!({
+                    "path": {"type": "string"},
+                    "pattern": {"type": "string"},
+                    "content": { "anyOf": [{"type": "string"}, {"type": "null"}], "default": null },
+                    "offset": {"type": "integer", "default": 0, "minimum": 0},
+                    "limit": {"type": "integer", "default": 100, "minimum": 1, "maximum": 1000},
+                }),
+                &["path", "pattern"],
+            ),
+        },
+        ToolDef {
+            name: "edit_file",
+            description: "Replace the single exact occurrence of old_text with new_text in a UTF-8 file, atomically (temp file + rename). Fails when old_text occurs zero times or more than once.",
+            input_schema: schema(
+                serde_json::json!({
+                    "path": {"type": "string"},
+                    "old_text": {"type": "string"},
+                    "new_text": {"type": "string"},
+                }),
+                &["path", "old_text", "new_text"],
+            ),
+        },
+        ToolDef {
+            name: "file_stat",
+            description: "Metadata for a path (symlinks are not followed): size, modified/created times, is_dir/is_file/is_symlink, permissions.",
+            input_schema: schema(
+                serde_json::json!({
+                    "path": {"type": "string"},
+                }),
+                &["path"],
+            ),
+        },
+        ToolDef {
+            name: "copy_file",
+            description: "Copy a regular file (directories are refused). Refuses to overwrite unless overwrite=true. Size is capped by max_write_bytes.",
+            input_schema: schema(
+                serde_json::json!({
+                    "src": {"type": "string"},
+                    "dst": {"type": "string"},
+                    "overwrite": {"type": "boolean", "default": false},
+                }),
+                &["src", "dst"],
+            ),
+        },
+        ToolDef {
+            name: "move_file",
+            description: "Move a regular file (directories are refused). Refuses to overwrite unless overwrite=true. Cross-filesystem moves fall back to copy+delete.",
+            input_schema: schema(
+                serde_json::json!({
+                    "src": {"type": "string"},
+                    "dst": {"type": "string"},
+                    "overwrite": {"type": "boolean", "default": false},
+                }),
+                &["src", "dst"],
+            ),
+        },
+        ToolDef {
+            name: "delete_file",
+            description: "Delete a file, or a directory when recursive=true. Protected paths (pcms config/state, ~/.ssh, ~/.gnupg, the binary, the home directory) are always refused.",
+            input_schema: schema(
+                serde_json::json!({
+                    "path": {"type": "string"},
+                    "recursive": {"type": "boolean", "default": false},
+                }),
+                &["path"],
+            ),
+        },
+        ToolDef {
+            name: "list_processes",
+            description: "List running processes (pid, name, cpu_percent, memory_bytes, start_time), sorted by pid, paginated with offset/limit (limit max 1000).",
+            input_schema: schema(
+                serde_json::json!({
+                    "offset": {"type": "integer", "default": 0, "minimum": 0},
+                    "limit": {"type": "integer", "default": 100, "minimum": 1, "maximum": 1000},
+                }),
+                &[],
+            ),
+        },
+        ToolDef {
+            name: "disk_usage",
+            description: "Disk usage per mounted filesystem (mount_point, total/available/used bytes). With path, only the filesystem containing that path.",
+            input_schema: schema(
+                serde_json::json!({
+                    "path": { "anyOf": [{"type": "string"}, {"type": "null"}], "default": null },
+                }),
+                &[],
+            ),
+        },
     ]
 }
 
@@ -408,6 +582,14 @@ pub fn required_args(name: &str) -> &'static [(&'static str, &'static str)] {
         "type_text" => &[("text", "string")],
         "press_key" => &[("key", "string")],
         "scroll" => &[("amount", "integer")],
+        "search_files" => &[("path", "string"), ("pattern", "string")],
+        "edit_file" => &[
+            ("path", "string"),
+            ("old_text", "string"),
+            ("new_text", "string"),
+        ],
+        "file_stat" | "delete_file" => &[("path", "string")],
+        "copy_file" | "move_file" => &[("src", "string"), ("dst", "string")],
         _ => &[],
     }
 }
@@ -460,6 +642,14 @@ pub async fn dispatch(
         "type_text" => Some(input::type_text(args, state).await),
         "press_key" => Some(input::press_key(args, state).await),
         "scroll" => Some(screen::scroll(args, state).await),
+        "search_files" => Some(fs::search_files(args, state).await),
+        "edit_file" => Some(fs::edit_file(args, state).await),
+        "file_stat" => Some(fs::file_stat(args, state).await),
+        "copy_file" => Some(fs::copy_file(args, state).await),
+        "move_file" => Some(fs::move_file(args, state).await),
+        "delete_file" => Some(fs::delete_file(args, state).await),
+        "list_processes" => Some(system::list_processes(args, state).await),
+        "disk_usage" => Some(system::disk_usage(args, state).await),
         _ => None,
     })
 }
@@ -469,9 +659,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fifteen_tools_in_registration_order() {
+    fn twenty_three_tools_in_registration_order() {
         let defs = tool_defs();
-        assert_eq!(defs.len(), 15);
+        assert_eq!(defs.len(), 23);
         let names: Vec<&str> = defs.iter().map(|d| d.name).collect();
         assert_eq!(names, crate::TOOL_NAMES);
         assert_eq!(
@@ -492,6 +682,14 @@ mod tests {
                 "type_text",
                 "press_key",
                 "scroll",
+                "search_files",
+                "edit_file",
+                "file_stat",
+                "copy_file",
+                "move_file",
+                "delete_file",
+                "list_processes",
+                "disk_usage",
             ]
         );
     }
@@ -565,5 +763,42 @@ mod tests {
             serde_json::json!(["command"])
         );
         assert_eq!(shell.input_schema["properties"]["timeout"]["default"], 30);
+    }
+
+    #[test]
+    fn pagination_validation_and_paging() {
+        let args = serde_json::json!({});
+        assert_eq!(
+            pagination(&args, Some(100), Some(1000)).unwrap(),
+            (0, Some(100))
+        );
+        assert_eq!(pagination(&args, None, None).unwrap(), (0, None));
+        let args = serde_json::json!({"offset": 5, "limit": 10});
+        assert_eq!(
+            pagination(&args, Some(100), Some(1000)).unwrap(),
+            (5, Some(10))
+        );
+        for bad in [
+            serde_json::json!({"offset": -1}),
+            serde_json::json!({"offset": "x"}),
+            serde_json::json!({"limit": 0}),
+            serde_json::json!({"limit": -3}),
+            serde_json::json!({"limit": 1001}),
+            serde_json::json!({"limit": 1.5}),
+        ] {
+            assert!(pagination(&bad, Some(100), Some(1000)).is_err(), "{bad}");
+        }
+        let (items, next) = page(vec![1, 2, 3, 4, 5], 0, Some(2));
+        assert_eq!(items, [1, 2]);
+        assert_eq!(next, Some(2));
+        let (items, next) = page(vec![1, 2, 3, 4, 5], 4, Some(2));
+        assert_eq!(items, [5]);
+        assert_eq!(next, None);
+        let (items, next) = page(vec![1, 2, 3], 99, Some(2));
+        assert!(items.is_empty());
+        assert_eq!(next, None);
+        let (items, next) = page(vec![1, 2, 3], 1, None);
+        assert_eq!(items, [2, 3]);
+        assert_eq!(next, None);
     }
 }

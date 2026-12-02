@@ -106,10 +106,13 @@ impl AuditLog {
 }
 
 /// Redact/truncate tool arguments for the audit log (recursive,
-/// depth-capped). `content`/`text` values are omitted entirely.
+/// depth-capped). `content`/`text`/`old_text`/`new_text` values are omitted entirely.
 pub fn redact_args(args: &Value, redactor: &Redactor) -> Value {
     fn walk(value: &Value, key: Option<&str>, depth: usize, redactor: &Redactor) -> Value {
-        if matches!(key, Some("content") | Some("text")) {
+        if matches!(
+            key,
+            Some("content") | Some("text") | Some("old_text") | Some("new_text")
+        ) {
             if let Some(s) = value.as_str() {
                 return Value::String(format!("<omitted {} chars>", s.chars().count()));
             }

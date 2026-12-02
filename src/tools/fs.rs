@@ -1,4 +1,9 @@
-//! `read_file` / `write_file` / `list_directory` (spec §5.2–§5.4).
+//! `read_file` / `write_file` / `list_directory` (spec §5.2–§5.4), plus
+//! `search_files` / `edit_file` / `file_stat` / `copy_file` /
+//! `move_file` / `delete_file`. The mutating additions are files-only
+//! (directories refused, except `delete_file` with `recursive=true`),
+//! refuse to overwrite without `overwrite=true`, and go through the
+//! same `[safety.paths]` + always-on protection as `write_file`.
 //!
 //! Order of checks is exactly the Python order: exists → size cap (before
 //! any read/write) → read/write. Text is tried first; a decode failure
@@ -20,7 +25,10 @@
 
 use crate::redact::Redactor;
 use crate::server::AppState;
-use crate::tools::{arg_bool, arg_str, err_dict, io_error_string, ok_dict, ToolResult};
+use crate::tools::{
+    arg_bool, arg_bool_checked, arg_opt_str_checked, arg_str, err_dict, io_error_string, ok_dict,
+    page, pagination, ToolResult,
+};
 use base64::Engine;
 use serde_json::Value;
 use std::io::Read;
@@ -421,7 +429,14 @@ pub async fn list_directory(args: &Value, state: &AppState) -> ToolResult {
     {
         return err_dict(state.redactor.sanitize(&msg));
     }
-    let recursive = arg_bool(args, "recursive", false);
+    let recursive = match arg_bool_checked(args, "recursive", false) {
+        Ok(v) => v,
+        Err(msg) => return err_dict(state.redactor.sanitize(&msg)),
+    };
+    let (offset, limit) = match pagination(args, None, None) {
+        Ok(v) => v,
+        Err(msg) => return err_dict(state.redactor.sanitize(&msg)),
+    };
     let max_entries = state.config.max_list_entries;
     let max_depth = state.config.max_list_depth;
     let redactor: Arc<Redactor> = state.redactor.clone();
@@ -470,15 +485,664 @@ pub async fn list_directory(args: &Value, state: &AppState) -> ToolResult {
                 "modified": mtime_iso(&st),
             }));
         }
+        // Pagination over the collected (capped, sorted) entries:
+        // `total` is what was collected, `truncated` says the caps
+        // stopped collection, so paging cannot go past the cap.
+        let total = entries.len();
+        let (entries, next_offset) = page(entries, offset, limit);
         ok_dict(serde_json::json!({
             "path": resolved(&p),
             "count": entries.len(),
+            "total": total,
             "entries": entries,
             "truncated": truncated,
+            "next_offset": next_offset,
         }))
     })
     .await
     .map_err(|e| crate::tools::ToolError(format!("list_directory failed: {e}")))?;
+    out
+}
+
+/// Per-file content-search cap: files larger than this (or than
+/// `max_read_bytes`, if smaller) are skipped for content matching.
+const SEARCH_CONTENT_MAX_BYTES: u64 = 1024 * 1024;
+/// Total bytes read across one `search_files` content scan.
+const SEARCH_CONTENT_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+pub async fn search_files(args: &Value, state: &AppState) -> ToolResult {
+    let path = arg_str(args, "path", "").to_string();
+    let pattern = arg_str(args, "pattern", "").to_string();
+    let content = match arg_opt_str_checked(args, "content") {
+        Ok(v) => v.map(|s| s.to_string()),
+        Err(msg) => return err_dict(state.redactor.sanitize(&msg)),
+    };
+    if pattern.is_empty() && content.as_deref().unwrap_or("").is_empty() {
+        return err_dict(
+            "ValueError: pattern must be non-empty unless content is given".to_string(),
+        );
+    }
+    if let Err(msg) =
+        crate::safety::check_path(state, Path::new(&path), crate::safety::PathAccess::Read)
+    {
+        return err_dict(state.redactor.sanitize(&msg));
+    }
+    let (offset, limit) = match pagination(args, Some(100), Some(1000)) {
+        Ok(v) => v,
+        Err(msg) => return err_dict(state.redactor.sanitize(&msg)),
+    };
+    let max_entries = state.config.max_list_entries;
+    let max_depth = state.config.max_list_depth;
+    let content_cap = state.config.max_read_bytes.min(SEARCH_CONTENT_MAX_BYTES);
+    let config = state.config.clone();
+    let redactor: Arc<Redactor> = state.redactor.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let p = PathBuf::from(&path);
+        let md = match std::fs::metadata(&p) {
+            Ok(m) => m,
+            Err(_) => return err_dict(redactor.sanitize(&format!("Not found: {path}"))),
+        };
+        if !md.is_dir() {
+            return err_dict(redactor.sanitize(&format!("Not a directory: {path}")));
+        }
+        let (mut items, mut truncated) =
+            match collect_entries(&p, true, max_entries, max_depth, &redactor) {
+                Ok(v) => v,
+                Err(msg) => return err_dict(msg),
+            };
+        items.sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
+        let mut matches: Vec<Value> = Vec::new();
+        let mut scanned_bytes: u64 = 0;
+        for item in &items {
+            let name = item
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if !pattern.is_empty() && !name.contains(&pattern) {
+                continue;
+            }
+            let st = match std::fs::metadata(item) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let mut matched: Vec<&str> = Vec::new();
+            if !pattern.is_empty() {
+                matched.push("name");
+            }
+            if let Some(needle) = &content {
+                // Content is read only from regular files that pass
+                // the read path policy themselves (a symlink inside
+                // the tree must not leak a protected target).
+                if !st.is_file() || st.len() > content_cap {
+                    continue;
+                }
+                if crate::safety::check_path_config(&config, item, crate::safety::PathAccess::Read)
+                    .is_err()
+                {
+                    continue;
+                }
+                if scanned_bytes.saturating_add(st.len()) > SEARCH_CONTENT_TOTAL_BYTES {
+                    truncated = true;
+                    break;
+                }
+                scanned_bytes = scanned_bytes.saturating_add(st.len());
+                let bytes = match std::fs::read(item) {
+                    Ok(b) => b,
+                    Err(_) => continue,
+                };
+                let Ok(text) = String::from_utf8(bytes) else {
+                    continue;
+                };
+                if !text.contains(needle.as_str()) {
+                    continue;
+                }
+                matched.push("content");
+            }
+            matches.push(serde_json::json!({
+                "name": name,
+                "path": item.to_string_lossy(),
+                "type": if st.is_dir() { "dir" } else { "file" },
+                "size": if st.is_file() { Some(st.len()) } else { None },
+                "modified": mtime_iso(&st),
+                "matched": matched,
+            }));
+        }
+        let total = matches.len();
+        let (entries, next_offset) = page(matches, offset, limit);
+        ok_dict(serde_json::json!({
+            "path": resolved(&p),
+            "count": entries.len(),
+            "total": total,
+            "entries": entries,
+            "truncated": truncated,
+            "next_offset": next_offset,
+        }))
+    })
+    .await
+    .map_err(|e| crate::tools::ToolError(format!("search_files failed: {e}")))?;
+    out
+}
+
+/// Write `data` to `path` atomically: a `create_new` temp file in the
+/// same directory, then rename over the target. The temp file is
+/// removed on any failure. Unix permissions of an existing target
+/// are preserved when `preserve_mode_of` is given.
+fn atomic_write(path: &Path, data: &[u8], preserve_mode_of: Option<&Path>) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut tmp: Option<PathBuf> = None;
+    let mut file: Option<std::fs::File> = None;
+    for attempt in 0..16 {
+        let candidate = parent.join(format!(
+            ".pcms-tmp-{}-{}-{attempt}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp = Some(candidate);
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp, mut file) = match (tmp, file) {
+        (Some(t), Some(f)) => (t, f),
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not create a temp file",
+            ))
+        }
+    };
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(unix)]
+        if let Some(src) = preserve_mode_of {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(md) = std::fs::metadata(src) {
+                let _ = std::fs::set_permissions(
+                    &tmp,
+                    std::fs::Permissions::from_mode(md.permissions().mode()),
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = preserve_mode_of;
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+pub async fn edit_file(args: &Value, state: &AppState) -> ToolResult {
+    let path = arg_str(args, "path", "").to_string();
+    let old_text = arg_str(args, "old_text", "").to_string();
+    let new_text = arg_str(args, "new_text", "").to_string();
+    if old_text.is_empty() {
+        return err_dict("ValueError: old_text must be non-empty".to_string());
+    }
+    if let Err(msg) =
+        crate::safety::check_path(state, Path::new(&path), crate::safety::PathAccess::Write)
+    {
+        return err_dict(state.redactor.sanitize(&msg));
+    }
+    let max_read = state.config.max_read_bytes;
+    let max_write = state.config.max_write_bytes;
+    let redactor: Arc<Redactor> = state.redactor.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let p = PathBuf::from(&path);
+        let md = match std::fs::metadata(&p) {
+            Ok(m) => m,
+            Err(_) => return err_dict(redactor.sanitize(&format!("Not found: {path}"))),
+        };
+        if !md.is_file() {
+            return err_dict(redactor.sanitize(&format!("Not a regular file: {path}")));
+        }
+        if md.len() > max_read {
+            return err_dict(format!(
+                "File too large ({} bytes, max {max_read})",
+                md.len()
+            ));
+        }
+        let bytes = match std::fs::read(&p) {
+            Ok(b) => b,
+            Err(e) => return err_dict(io_error_string(&redactor, &e, Some(&path))),
+        };
+        let text = match String::from_utf8(bytes) {
+            Ok(t) => t,
+            Err(_) => {
+                return err_dict(redactor.sanitize(&format!("Not a UTF-8 text file: {path}")))
+            }
+        };
+        let occurrences = text.matches(old_text.as_str()).count();
+        if occurrences == 0 {
+            return err_dict("old_text not found (0 matches); file unchanged".to_string());
+        }
+        if occurrences > 1 {
+            return err_dict(format!(
+                "old_text matches {occurrences} times; refusing ambiguous edit, file unchanged"
+            ));
+        }
+        let edited = text.replacen(old_text.as_str(), new_text.as_str(), 1);
+        if edited.len() as u64 > max_write {
+            return err_dict(format!(
+                "Edited content too large ({} bytes, max {max_write})",
+                edited.len()
+            ));
+        }
+        if let Err(e) = atomic_write(&p, edited.as_bytes(), Some(&p)) {
+            return err_dict(io_error_string(&redactor, &e, Some(&path)));
+        }
+        ok_dict(serde_json::json!({
+            "success": true,
+            "path": resolved(&p),
+            "size": edited.len(),
+            "replacements": 1,
+        }))
+    })
+    .await
+    .map_err(|e| crate::tools::ToolError(format!("edit_file failed: {e}")))?;
+    out
+}
+
+/// ISO-8601 local time for an optional `SystemTime`.
+fn time_iso(t: std::io::Result<std::time::SystemTime>) -> Option<String> {
+    let t = t.ok()?;
+    let dt: chrono::DateTime<chrono::Local> =
+        chrono::DateTime::<chrono::Utc>::from(t).with_timezone(&chrono::Local);
+    Some(if dt.timestamp_subsec_nanos() == 0 {
+        dt.format("%Y-%m-%dT%H:%M:%S").to_string()
+    } else {
+        dt.format("%Y-%m-%dT%H:%M:%S%.6f").to_string()
+    })
+}
+
+pub async fn file_stat(args: &Value, state: &AppState) -> ToolResult {
+    let path = arg_str(args, "path", "").to_string();
+    if let Err(msg) =
+        crate::safety::check_path(state, Path::new(&path), crate::safety::PathAccess::Read)
+    {
+        return err_dict(state.redactor.sanitize(&msg));
+    }
+    let redactor: Arc<Redactor> = state.redactor.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let p = PathBuf::from(&path);
+        // symlink_metadata: the link itself is statted, never
+        // followed, so non-regular files and broken links report
+        // metadata instead of errors.
+        let md = match std::fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(_) => return err_dict(redactor.sanitize(&format!("Not found: {path}"))),
+        };
+        let ft = md.file_type();
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            Some(md.permissions().mode())
+        };
+        #[cfg(not(unix))]
+        let mode: Option<u32> = None;
+        ok_dict(serde_json::json!({
+            "path": resolved(&p),
+            "size": md.len(),
+            "modified": time_iso(md.modified()),
+            "created": time_iso(md.created()),
+            "accessed": time_iso(md.accessed()),
+            "is_dir": ft.is_dir(),
+            "is_file": ft.is_file(),
+            "is_symlink": ft.is_symlink(),
+            "readonly": md.permissions().readonly(),
+            "mode": mode,
+        }))
+    })
+    .await
+    .map_err(|e| crate::tools::ToolError(format!("file_stat failed: {e}")))?;
+    out
+}
+
+/// Shared copy/move argument + guard validation. Returns an error
+/// dict result on failure.
+fn copy_move_args(args: &Value, state: &AppState) -> Result<(String, String, bool), ToolResult> {
+    let src = arg_str(args, "src", "").to_string();
+    let dst = arg_str(args, "dst", "").to_string();
+    let overwrite = match arg_bool_checked(args, "overwrite", false) {
+        Ok(v) => v,
+        Err(msg) => return Err(err_dict(state.redactor.sanitize(&msg))),
+    };
+    if src.is_empty() || dst.is_empty() {
+        return Err(err_dict(
+            "ValueError: src and dst must be non-empty".to_string(),
+        ));
+    }
+    if let Err(msg) =
+        crate::safety::check_path(state, Path::new(&src), crate::safety::PathAccess::Read)
+    {
+        return Err(err_dict(state.redactor.sanitize(&msg)));
+    }
+    if let Err(msg) =
+        crate::safety::check_path(state, Path::new(&dst), crate::safety::PathAccess::Write)
+    {
+        return Err(err_dict(state.redactor.sanitize(&msg)));
+    }
+    Ok((src, dst, overwrite))
+}
+
+/// Validate the source of a copy/move: exists, regular file (v1 is
+/// files-only), and not the same file as the destination.
+fn validate_copy_source(
+    src: &Path,
+    dst: &Path,
+    redactor: &Redactor,
+) -> Result<std::fs::Metadata, ToolResult> {
+    let md = match std::fs::metadata(src) {
+        Ok(m) => m,
+        Err(_) => {
+            return Err(err_dict(
+                redactor.sanitize(&format!("Not found: {}", src.display())),
+            ))
+        }
+    };
+    if md.is_dir() {
+        return Err(err_dict(redactor.sanitize(&format!(
+            "Is a directory (only regular files are supported): {}",
+            src.display()
+        ))));
+    }
+    if !md.is_file() {
+        return Err(err_dict(
+            redactor.sanitize(&format!("Not a regular file: {}", src.display())),
+        ));
+    }
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(src), std::fs::canonicalize(dst)) {
+        if a == b {
+            return Err(err_dict(
+                "ValueError: src and dst are the same file".to_string(),
+            ));
+        }
+    }
+    Ok(md)
+}
+
+/// Validate the destination of a copy/move: no overwrite without the
+/// flag, never a directory; parent directories are created.
+fn validate_copy_dest(dst: &Path, overwrite: bool, redactor: &Redactor) -> Result<(), ToolResult> {
+    if let Ok(md) = std::fs::symlink_metadata(dst) {
+        if md.is_dir() {
+            return Err(err_dict(redactor.sanitize(&format!(
+                "Destination is a directory: {}",
+                dst.display()
+            ))));
+        }
+        if !overwrite {
+            return Err(err_dict(redactor.sanitize(&format!(
+                "Destination already exists (pass overwrite=true to replace it): {}",
+                dst.display()
+            ))));
+        }
+    }
+    if let Some(parent) = dst.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                return Err(err_dict(io_error_string(
+                    redactor,
+                    &e,
+                    Some(&parent.to_string_lossy()),
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Stream-copy `src` to `dst` via a temp file + rename, capped at
+/// `max_bytes` (detected one byte past the cap, never buffered).
+fn copy_file_capped(src: &Path, dst: &Path, max_bytes: u64) -> Result<u64, std::io::Error> {
+    let mut input = std::fs::File::open(src)?;
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let tmp = parent.join(format!(
+        ".pcms-tmp-{}-{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let result = (|| -> Result<u64, std::io::Error> {
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        let copied = std::io::copy(
+            &mut std::io::Read::by_ref(&mut input).take(max_bytes.saturating_add(1)),
+            &mut output,
+        )?;
+        if copied > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                format!("file too large (>{max_bytes} bytes, max {max_bytes})"),
+            ));
+        }
+        output.sync_all()?;
+        drop(output);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(md) = std::fs::metadata(src) {
+                let _ = std::fs::set_permissions(
+                    &tmp,
+                    std::fs::Permissions::from_mode(md.permissions().mode()),
+                );
+            }
+        }
+        std::fs::rename(&tmp, dst)?;
+        Ok(copied)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+pub async fn copy_file(args: &Value, state: &AppState) -> ToolResult {
+    let (src, dst, overwrite) = match copy_move_args(args, state) {
+        Ok(v) => v,
+        Err(result) => return result,
+    };
+    let max_write = state.config.max_write_bytes;
+    let redactor: Arc<Redactor> = state.redactor.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let src_p = PathBuf::from(&src);
+        let dst_p = PathBuf::from(&dst);
+        let md = match validate_copy_source(&src_p, &dst_p, &redactor) {
+            Ok(m) => m,
+            Err(result) => return result,
+        };
+        if md.len() > max_write {
+            return err_dict(format!(
+                "File too large ({} bytes, max {max_write})",
+                md.len()
+            ));
+        }
+        if let Err(result) = validate_copy_dest(&dst_p, overwrite, &redactor) {
+            return result;
+        }
+        match copy_file_capped(&src_p, &dst_p, max_write) {
+            Ok(size) => ok_dict(serde_json::json!({
+                "success": true,
+                "src": resolved(&src_p),
+                "dst": resolved(&dst_p),
+                "size": size,
+            })),
+            Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => err_dict(e.to_string()),
+            Err(e) => err_dict(io_error_string(&redactor, &e, Some(&dst))),
+        }
+    })
+    .await
+    .map_err(|e| crate::tools::ToolError(format!("copy_file failed: {e}")))?;
+    out
+}
+
+pub async fn move_file(args: &Value, state: &AppState) -> ToolResult {
+    let (src, dst, overwrite) = match copy_move_args(args, state) {
+        Ok(v) => v,
+        Err(result) => return result,
+    };
+    let max_write = state.config.max_write_bytes;
+    let redactor: Arc<Redactor> = state.redactor.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let src_p = PathBuf::from(&src);
+        let dst_p = PathBuf::from(&dst);
+        let md = match validate_copy_source(&src_p, &dst_p, &redactor) {
+            Ok(m) => m,
+            Err(result) => return result,
+        };
+        if let Err(result) = validate_copy_dest(&dst_p, overwrite, &redactor) {
+            return result;
+        }
+        match std::fs::rename(&src_p, &dst_p) {
+            Ok(()) => ok_dict(serde_json::json!({
+                "success": true,
+                "src": resolved(&src_p),
+                "dst": resolved(&dst_p),
+                "size": md.len(),
+            })),
+            Err(e)
+                if matches!(e.raw_os_error(), Some(18) | Some(17))
+                    || e.kind() == std::io::ErrorKind::CrossesDevices =>
+            {
+                // Cross-filesystem: copy (capped) then delete the
+                // source only after the copy lands.
+                if md.len() > max_write {
+                    return err_dict(format!(
+                        "File too large for cross-filesystem move ({} bytes, max {max_write})",
+                        md.len()
+                    ));
+                }
+                match copy_file_capped(&src_p, &dst_p, max_write) {
+                    Ok(size) => match std::fs::remove_file(&src_p) {
+                        Ok(()) => ok_dict(serde_json::json!({
+                            "success": true,
+                            "src": resolved(&src_p),
+                            "dst": resolved(&dst_p),
+                            "size": size,
+                        })),
+                        Err(e) => err_dict(io_error_string(&redactor, &e, Some(&src))),
+                    },
+                    Err(e) => err_dict(io_error_string(&redactor, &e, Some(&dst))),
+                }
+            }
+            Err(e) => err_dict(io_error_string(&redactor, &e, Some(&dst))),
+        }
+    })
+    .await
+    .map_err(|e| crate::tools::ToolError(format!("move_file failed: {e}")))?;
+    out
+}
+
+pub async fn delete_file(args: &Value, state: &AppState) -> ToolResult {
+    let path = arg_str(args, "path", "").to_string();
+    let recursive = match arg_bool_checked(args, "recursive", false) {
+        Ok(v) => v,
+        Err(msg) => return err_dict(state.redactor.sanitize(&msg)),
+    };
+    if path.is_empty() {
+        return err_dict("ValueError: path must be non-empty".to_string());
+    }
+    // Always-on write protection (config/state dirs, ~/.ssh,
+    // ~/.gnupg, the binary) plus [safety.paths] roots.
+    if let Err(msg) =
+        crate::safety::check_path(state, Path::new(&path), crate::safety::PathAccess::Write)
+    {
+        return err_dict(state.redactor.sanitize(&msg));
+    }
+    let config = state.config.clone();
+    let redactor: Arc<Redactor> = state.redactor.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let p = PathBuf::from(&path);
+        let md = match std::fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(_) => return err_dict(redactor.sanitize(&format!("Not found: {path}"))),
+        };
+        // Extra always-on refusals beyond check_path: the home
+        // directory itself, the filesystem root, and the server's
+        // working directory can never be deleted through this tool.
+        let target = std::fs::canonicalize(&p).unwrap_or_else(|_| {
+            if p.is_absolute() {
+                p.clone()
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(&p))
+                    .unwrap_or_else(|_| p.clone())
+            }
+        });
+        let home =
+            std::fs::canonicalize(&config.home_dir).unwrap_or_else(|_| config.home_dir.clone());
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        if target == home
+            || target.parent().is_none()
+            || target == cwd
+            || target == config.config_dir
+            || target == config.state_dir
+        {
+            return err_dict(
+                redactor.sanitize(&format!("Refusing to delete protected path: {path}")),
+            );
+        }
+        let ft = md.file_type();
+        let deleted = if ft.is_symlink() {
+            // Delete the link itself, never its target.
+            #[cfg(windows)]
+            let result = if std::fs::metadata(&p).map(|m| m.is_dir()).unwrap_or(false) {
+                std::fs::remove_dir(&p)
+            } else {
+                std::fs::remove_file(&p)
+            };
+            #[cfg(not(windows))]
+            let result = std::fs::remove_file(&p);
+            match result {
+                Ok(()) => "symlink",
+                Err(e) => return err_dict(io_error_string(&redactor, &e, Some(&path))),
+            }
+        } else if ft.is_dir() {
+            if !recursive {
+                return err_dict(redactor.sanitize(&format!(
+                    "Is a directory (pass recursive=true to delete it): {path}"
+                )));
+            }
+            match std::fs::remove_dir_all(&p) {
+                Ok(()) => "dir",
+                Err(e) => return err_dict(io_error_string(&redactor, &e, Some(&path))),
+            }
+        } else {
+            match std::fs::remove_file(&p) {
+                Ok(()) => "file",
+                Err(e) => return err_dict(io_error_string(&redactor, &e, Some(&path))),
+            }
+        };
+        ok_dict(serde_json::json!({
+            "success": true,
+            "path": target.to_string_lossy(),
+            "deleted": deleted,
+        }))
+    })
+    .await
+    .map_err(|e| crate::tools::ToolError(format!("delete_file failed: {e}")))?;
     out
 }
 

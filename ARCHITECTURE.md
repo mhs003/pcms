@@ -3,7 +3,7 @@
 Design record for `pc-control-mcp` 0.9.0: a single Rust binary, `pcms`,
 that exposes one PC's capabilities — shell, filesystem, background
 processes, system stats, screenshots, UI control, and file transfer —
-as 15 MCP tools over streamable HTTP, plus a `/health` endpoint.
+as 23 MCP tools over streamable HTTP, plus a `/health` endpoint.
 
 > Living doc: update this file (and AGENTS.md) whenever a design decision
 > changes. Where this doc and the code disagree, the code wins — fix the
@@ -42,20 +42,32 @@ Dependency direction: `main` → `cli` → `server` → `mcp` → `tools` →
 | `mcp` | JSON-RPC 2.0 dispatch for `POST /mcp`: `initialize`, `tools/list`, `tools/call`, `ping`, notifications; argument validation; result/error rendering | `cli` |
 | `server` | axum app (`GET /health`, `POST /mcp`), auth middleware (live token from the redactor), shared `AppState` (config, redactor, UI lock, registry), listener rebind loop, graceful shutdown, token reload (SIGHUP on Unix, config-file mtime watch on every platform) | `cli` |
 | `cli` | `pcms` subcommands: `init`, `start`, `status`, `logs`, `stop`, `serve`, `restart`, `rotate-token`, `enable [--now]`, `disable`; PID-ownership guard; systemd user unit / Task Scheduler task | `mcp`, `tools` (except through `server`) |
-| `tools/mod` | Tool registry: the 15 `ToolDef`s (name, description, input schema), `required_args`, `dispatch`, shared arg helpers and error formatting | `cli`, `mcp` |
+| `tools/mod` | Tool registry: the 23 `ToolDef`s (name, description, input schema), `required_args`, `dispatch`, shared arg helpers and error formatting | `cli`, `mcp` |
 | `tools/shell` | `shell_exec`; shared blocking shell runner used by screenshot capture | `cli`, `mcp` |
-| `tools/fs` | `read_file`, `write_file`, `list_directory` | `cli`, `mcp` |
+| `tools/fs` | `read_file`, `write_file`, `list_directory`, `search_files`, `edit_file`, `file_stat`, `copy_file`, `move_file`, `delete_file` | `cli`, `mcp` |
 | `tools/process` | `start_process`, `get_process_output`, `kill_process`; in-memory child-handle map; descendant walk + tree kills | `cli`, `mcp` |
 | `tools/download` | `download_file` (streaming, capped) | `cli`, `mcp` |
 | `tools/screen` | `take_screenshot`, `click`, `move_mouse`, `scroll`; live desktop geometry; capture chain | `cli`, `mcp` |
 | `tools/input` | `type_text`, `press_key`; wires `keys` builders to the platform sender | `cli`, `mcp` |
-| `tools/system` | `system_info` (OS / CPU / RAM / GPU) | `cli`, `mcp` |
+| `tools/system` | `system_info` (OS / CPU / RAM / GPU), `list_processes`, `disk_usage` | `cli`, `mcp` |
 
-The 15 tools, in registration order: `shell_exec`, `read_file`,
+The 23 tools, in registration order: `shell_exec`, `read_file`,
 `write_file`, `list_directory`, `system_info`, `start_process`,
 `get_process_output`, `kill_process`, `download_file`,
 `take_screenshot`, `click`, `move_mouse`, `type_text`, `press_key`,
-`scroll`.
+`scroll`, `search_files`, `edit_file`, `file_stat`, `copy_file`,
+`move_file`, `delete_file`, `list_processes`, `disk_usage`. The last
+eight are additions after the original fifteen; `search_files`,
+`file_stat`, `list_processes` and `disk_usage` join the read-only set
+(8 read tools), while `edit_file`/`copy_file`/`move_file`/
+`delete_file` are mutating (audit intent entry, fail-closed).
+`copy_file`/`move_file` are regular-files-only in v1 (directories
+refused, overwrite only with `overwrite=true`); `edit_file` requires
+exactly one exact match and writes atomically (temp + rename);
+`delete_file` refuses protected paths, the home directory and the
+filesystem root, and needs `recursive=true` for directories.
+`list_directory`/`search_files`/`list_processes` paginate with
+`offset`/`limit` and report `count`/`total`/`truncated`/`next_offset`.
 
 ## Design decisions
 
@@ -104,7 +116,7 @@ Wire contract (as implemented in `mcp.rs`):
 - `initialize` echoes the client's `protocolVersion` when present,
   else `2024-11-05`; capabilities are `{"tools": {}}`; `serverInfo`
   is `{name: "pc-control-mcp", version: "0.7.0"}`.
-- `tools/list` returns the 15 tool definitions from `tools/mod.rs`.
+- `tools/list` returns the 23 tool definitions from `tools/mod.rs`.
 - `tools/call` validates required arguments first: unknown tool →
   `-32602 Unknown tool: <name>`; missing/invalid required argument →
   `-32602 Invalid params: missing or invalid argument '<name>'`.
@@ -566,7 +578,7 @@ Verified (implementation work, counts confirmed from the source):
   reports zero warnings (`-D warnings`); `cargo fmt --check` is clean.
 - **Live verification with a real MCP client on port 18765** (the
   production port 8765 was never used for testing).
-- **All 15 tools** are implemented and listed by `tools/list`;
+- **All 23 tools** are implemented and listed by `tools/list`;
   integration tests cover auth, host allowlist, shell/files/process/
   download/system tools, registry survival across restart,
   concurrency (`/health` stays fast), the `pcms

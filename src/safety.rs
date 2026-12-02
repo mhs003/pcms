@@ -43,6 +43,10 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "list_directory",
     "system_info",
     "get_process_output",
+    "search_files",
+    "file_stat",
+    "list_processes",
+    "disk_usage",
 ];
 
 /// True iff `name` is visible/callable under the tool gate.
