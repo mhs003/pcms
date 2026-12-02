@@ -2,8 +2,8 @@
 //! and to stderr, in the format `<ts> <LEVEL> <target> <msg>` with
 //! local-time timestamps (`YYYY-MM-DD HH:MM:SS,mmm`).
 //!
-//! `tracing-appender` only offers time-based rotation, so size-based
-//! rotation is implemented here by [`SizeRotatingWriter`]: when the current
+//! Size-based rotation is implemented here by [`SizeRotatingWriter`]:
+//! when the current
 //! file would exceed 10 MiB it is rotated to `server.log.1` … `server.log.5`
 //! (oldest dropped).
 

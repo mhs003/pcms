@@ -55,7 +55,8 @@ pub fn scale_for(desktop: Desktop, max_edge: i64, max_pixels: i64) -> f64 {
         scale = scale.min(max_edge as f64 / desktop.width.max(desktop.height) as f64);
     }
     if max_pixels > 0 {
-        scale = scale.min((max_pixels as f64 / (desktop.width * desktop.height) as f64).sqrt());
+        scale =
+            scale.min((max_pixels as f64 / (desktop.width as f64 * desktop.height as f64)).sqrt());
     }
     scale
 }

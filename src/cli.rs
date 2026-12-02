@@ -395,8 +395,21 @@ fn cmd_init() -> ExitCode {
     }
     #[cfg(not(unix))]
     {
-        if fs::write(&path, content).is_err() {
-            return die(&format!("cannot write {}", path.display()));
+        // create_new (never truncate a pre-planted file), then a
+        // best-effort owner-only DACL on Windows.
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(content.as_bytes()) {
+                    return die(&format!("cannot write {}: {e}", path.display()));
+                }
+                drop(f);
+                config::restrict_file_owner_only(&path);
+            }
+            Err(e) => return die(&format!("cannot write {}: {e}", path.display())),
         }
     }
     println!("Wrote config file: {}", path.display());

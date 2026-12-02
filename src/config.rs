@@ -21,7 +21,6 @@ use serde::Deserialize;
 use std::env;
 use std::fs;
 use std::io;
-#[cfg(unix)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -549,21 +548,19 @@ pub fn load_from(
     };
     let file: FileConfig = toml::from_str(&content)
         .map_err(|e| format!("ERROR: cannot parse config file {}: {e}", path.display()))?;
-    // Port range: TOML gives us an integer, but a value > 65535 would
-    // fail at bind time. Truncating via `as u16` would silently change
-    // the port, so reject out-of-range values explicitly instead.
-    if file.port > 65535 {
-        return Err(format!(
-            "ERROR: port out of range in {}: {} (must be 0-65535)",
-            path.display(),
-            file.port
-        ));
-    }
+    validate(&file, path)?;
+    // Normalise the Host allowlist to canonical form (lowercase, one
+    // trailing dot stripped, bracketed IPv6) once, at load.
+    let allowed_hosts: Vec<String> = file
+        .allowed_hosts
+        .iter()
+        .filter_map(|h| crate::auth::parse_host(h).map(|p| p.canonical()))
+        .collect();
     Ok(Config {
         token: file.token,
         host: file.host,
         port: file.port as u16,
-        allowed_hosts: file.allowed_hosts,
+        allowed_hosts,
         max_shell_timeout: file.max_shell_timeout,
         max_read_bytes: file.max_read_bytes,
         max_write_bytes: file.max_write_bytes,
@@ -581,6 +578,144 @@ pub fn load_from(
         state_dir: st_dir.to_path_buf(),
         home_dir: home.to_path_buf(),
     })
+}
+
+/// Range-check every numeric setting (and the Host allowlist) so a
+/// typo fails startup with a clear error instead of silently
+/// disabling a cap or wrapping a value. Zero safety-process caps
+/// keep their documented fail-closed meaning and stay allowed.
+fn validate(file: &FileConfig, path: &Path) -> Result<(), String> {
+    fn err(path: &Path, field: &str, value: impl std::fmt::Display, rule: &str) -> String {
+        format!(
+            "ERROR: {field} out of range in {}: {value} (must be {rule})",
+            path.display()
+        )
+    }
+    if file.port == 0 || file.port > 65535 {
+        return Err(err(path, "port", file.port, "1-65535"));
+    }
+    if file.host.trim().is_empty()
+        || file
+            .host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!(
+            "ERROR: host is empty or invalid in {}: {:?}",
+            path.display(),
+            file.host
+        ));
+    }
+    if !(1..=86_400).contains(&file.max_shell_timeout) {
+        return Err(err(
+            path,
+            "max_shell_timeout",
+            file.max_shell_timeout,
+            "1-86400",
+        ));
+    }
+    // Byte caps: > 0, with sane ceilings (read/write are held in
+    // memory; output caps likewise; downloads stream to disk).
+    for (field, value, ceiling) in [
+        ("max_read_bytes", file.max_read_bytes, 1024 * 1024 * 1024),
+        ("max_write_bytes", file.max_write_bytes, 1024 * 1024 * 1024),
+        (
+            "max_download_bytes",
+            file.max_download_bytes,
+            1024 * 1024 * 1024 * 1024,
+        ),
+        (
+            "max_shell_output_bytes",
+            file.max_shell_output_bytes,
+            64 * 1024 * 1024,
+        ),
+        (
+            "max_process_output_bytes",
+            file.max_process_output_bytes,
+            64 * 1024 * 1024,
+        ),
+    ] {
+        if value == 0 || value > ceiling {
+            return Err(err(path, field, value, &format!("1-{ceiling}")));
+        }
+    }
+    if !(0..=65_536).contains(&file.screen_max_edge) {
+        return Err(err(
+            path,
+            "screen_max_edge",
+            file.screen_max_edge,
+            "0-65536",
+        ));
+    }
+    if !(0..=1_000_000_000).contains(&file.screen_max_pixels) {
+        return Err(err(
+            path,
+            "screen_max_pixels",
+            file.screen_max_pixels,
+            "0-1000000000",
+        ));
+    }
+    if file.max_list_entries > 10_000_000 {
+        return Err(err(
+            path,
+            "max_list_entries",
+            file.max_list_entries,
+            "0-10000000",
+        ));
+    }
+    if file.max_list_depth > 1024 {
+        return Err(err(path, "max_list_depth", file.max_list_depth, "0-1024"));
+    }
+    if file.auth_failure_limit == 0 || file.auth_failure_limit > 100_000 {
+        return Err(err(
+            path,
+            "auth_failure_limit",
+            file.auth_failure_limit,
+            "1-100000",
+        ));
+    }
+    if file.max_concurrent_requests == 0 || file.max_concurrent_requests > 10_000 {
+        return Err(err(
+            path,
+            "max_concurrent_requests",
+            file.max_concurrent_requests,
+            "1-10000",
+        ));
+    }
+    let proc_cfg = &file.safety.process;
+    if proc_cfg.max_processes > 10_000 {
+        return Err(err(
+            path,
+            "safety.process.max_processes",
+            proc_cfg.max_processes,
+            "0-10000",
+        ));
+    }
+    if proc_cfg.output_disk_cap_bytes > 1024 * 1024 * 1024 {
+        return Err(err(
+            path,
+            "safety.process.output_disk_cap_bytes",
+            proc_cfg.output_disk_cap_bytes,
+            "0-1073741824",
+        ));
+    }
+    if proc_cfg.ttl_secs > 31_536_000 {
+        return Err(err(
+            path,
+            "safety.process.ttl_secs",
+            proc_cfg.ttl_secs,
+            "0-31536000",
+        ));
+    }
+    for host in &file.allowed_hosts {
+        if crate::auth::parse_host(host).is_none() {
+            return Err(format!(
+                "ERROR: allowed_hosts entry is not a valid host[:port] in {}: {host:?}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Replace the `token = "..."` line in the config file at `path` with
@@ -655,7 +790,102 @@ fn create_token_temp(path: &Path, content: &str) -> io::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        fs::write(path, content)
+        // create_new on every platform: never follow/truncate a
+        // pre-planted temp file. On Windows the fresh file then gets
+        // an owner-only DACL (best effort; see below).
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        restrict_file_owner_only(path);
+        Ok(())
+    }
+}
+
+/// Best-effort owner-only DACL for a file holding the token
+/// (Windows): replace the DACL with a single allow ACE for the
+/// current user and mark it protected (no inherited ACEs). Any
+/// failure is ignored — the file was still created with
+/// `create_new` inside the user's config dir — because refusing to
+/// rotate/init over an ACL quirk would be worse. No-op elsewhere
+/// (Unix uses mode 0600 at creation).
+#[cfg(not(unix))]
+pub(crate) fn restrict_file_owner_only(path: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
+        use windows::Win32::Security::{
+            AddAccessAllowedAce, GetLengthSid, GetTokenInformation, InitializeAcl, TokenUser, ACL,
+            ACL_REVISION, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+            TOKEN_QUERY, TOKEN_USER,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        // SAFETY: every handle/buffer below is owned by this function
+        // and freed before return; sizes come from the OS queries.
+        unsafe {
+            let mut token = HANDLE::default();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+                return;
+            }
+            let mut needed: u32 = 0;
+            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+            if needed == 0 {
+                let _ = CloseHandle(token);
+                return;
+            }
+            let mut buf = vec![0u8; needed as usize];
+            let ok = GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+                needed,
+                &mut needed,
+            )
+            .is_ok();
+            let _ = CloseHandle(token);
+            if !ok {
+                return;
+            }
+            let user = &*(buf.as_ptr() as *const TOKEN_USER);
+            let sid = user.User.Sid;
+            let sid_len = GetLengthSid(sid) as usize;
+            // ACL + one ACCESS_ALLOWED_ACE (whose SidStart DWORD is
+            // replaced by the SID itself) + the SID.
+            let acl_len = std::mem::size_of::<ACL>() + 8 + sid_len;
+            let mut acl_buf = vec![0u32; acl_len.div_ceil(4)];
+            let acl = acl_buf.as_mut_ptr() as *mut ACL;
+            if InitializeAcl(acl, acl_len as u32, ACL_REVISION).is_err() {
+                return;
+            }
+            // GENERIC_ALL.
+            if AddAccessAllowedAce(acl, ACL_REVISION, 0x1000_0000, sid).is_err() {
+                return;
+            }
+            let wide: Vec<u16> = path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let _ = SetNamedSecurityInfoW(
+                PCWSTR(wide.as_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(acl),
+                None,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
     }
 }
 
@@ -827,6 +1057,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.allowed_hosts, vec!["a.example", "b.example"]);
+        // Entries are normalised at load (lowercase, trailing dot off).
+        let cfg = load_toml(
+            &dir,
+            "token = \"t\"\nallowed_hosts = [\"A.Example.:8765\", \"[::1]:8765\"]\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.allowed_hosts, vec!["a.example:8765", "[::1]:8765"]);
         let cfg = load_toml(
             &dir,
             "token = \"t\"\nallowed_hosts = \"a.example, b.example\"\n",
@@ -897,6 +1134,52 @@ mod tests {
         let dir = tmp_dir("port");
         let err = load_toml(&dir, "token = \"t\"\nport = 70000\n").unwrap_err();
         assert!(err.contains("out of range"), "error: {err}");
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_ranges_validated() {
+        let dir = tmp_dir("ranges");
+        for (toml, field) in [
+            ("port = 0\n", "port"),
+            ("host = \"\"\n", "host"),
+            ("host = \"a b\"\n", "host"),
+            ("max_shell_timeout = 0\n", "max_shell_timeout"),
+            ("max_shell_timeout = 86401\n", "max_shell_timeout"),
+            ("max_read_bytes = 0\n", "max_read_bytes"),
+            ("max_write_bytes = 0\n", "max_write_bytes"),
+            ("max_download_bytes = 0\n", "max_download_bytes"),
+            ("max_shell_output_bytes = 0\n", "max_shell_output_bytes"),
+            (
+                "max_process_output_bytes = 999999999\n",
+                "max_process_output_bytes",
+            ),
+            ("screen_max_edge = -1\n", "screen_max_edge"),
+            ("screen_max_pixels = -5\n", "screen_max_pixels"),
+            ("screen_max_edge = 999999\n", "screen_max_edge"),
+            ("auth_failure_limit = 0\n", "auth_failure_limit"),
+            ("max_concurrent_requests = 0\n", "max_concurrent_requests"),
+            ("allowed_hosts = [\"a:b:c\"]\n", "allowed_hosts"),
+            ("allowed_hosts = [\"host:0\"]\n", "allowed_hosts"),
+            ("[safety.process]\nmax_processes = 99999\n", "max_processes"),
+            ("[safety.process]\nttl_secs = 999999999\n", "ttl_secs"),
+        ] {
+            let err = load_toml(&dir, &format!("token = \"t\"\n{toml}")).unwrap_err();
+            assert!(err.starts_with("ERROR: "), "{toml}: {err}");
+            assert!(err.contains(field), "{toml}: {err}");
+            assert!(
+                err.contains(&dir.join("conf.toml").display().to_string()),
+                "{toml}: {err}"
+            );
+        }
+        // Boundary values load fine, including fail-closed zeroes.
+        let cfg = load_toml(
+            &dir,
+            "token = \"t\"\nport = 65535\nmax_shell_timeout = 86400\nscreen_max_edge = 0\nscreen_max_pixels = 0\n[safety.process]\nmax_processes = 0\noutput_disk_cap_bytes = 0\nttl_secs = 0\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.port, 65535);
+        assert_eq!(cfg.safety.process.max_processes, 0);
         let _ = stdfs::remove_dir_all(&dir);
     }
 

@@ -403,10 +403,15 @@ pub async fn run(args: &Value, state: &AppState) -> ToolResult {
         format!("{}...", command.chars().take(200).collect::<String>())
     };
     // Log line mirrors Python: shell_exec timeout=<capped> cwd=<working_dir> cmd='<cmd>'.
-    // The command text is logged raw (spec §8.1), truncated to 200 chars.
+    // The command text is truncated to 200 chars, then log-sanitised:
+    // control characters are escaped (no forged log lines) and tokens
+    // are redacted.
     tracing::info!(
-        "shell_exec timeout={capped} cwd={} cmd='{audit}'",
-        working_dir.as_deref().unwrap_or("None")
+        "shell_exec timeout={capped} cwd={} cmd='{}'",
+        state
+            .redactor
+            .sanitize_log(working_dir.as_deref().unwrap_or("None")),
+        state.redactor.sanitize_log(&audit)
     );
     let gated = match gate_command(&command, &state.config.safety.shell) {
         Ok(g) => g,

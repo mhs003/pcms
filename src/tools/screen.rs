@@ -165,20 +165,7 @@ fn capture_and_resize(
         // treating it as "tool not usable" is the safer equivalent and
         // is unobservable when the tools are simply absent).
         let mut taken = false;
-        for argv in [
-            vec!["scrot".to_string(), save_path.to_string()],
-            vec![
-                "gnome-screenshot".to_string(),
-                "-f".to_string(),
-                save_path.to_string(),
-            ],
-            vec![
-                "import".to_string(),
-                "-window".to_string(),
-                "root".to_string(),
-                save_path.to_string(),
-            ],
-        ] {
+        for argv in screenshot_argv_chain(save_path) {
             match crate::tools::shell::run_argv_blocking(
                 &argv,
                 Duration::from_secs(10),
@@ -267,6 +254,50 @@ fn capture_and_resize(
     })
 }
 
+/// Linux capture commands as direct argv (never a shell string), so a
+/// save path containing spaces or quotes stays one argument.
+#[cfg(any(not(windows), test))]
+fn screenshot_argv_chain(save_path: &str) -> Vec<Vec<String>> {
+    vec![
+        vec!["scrot".to_string(), save_path.to_string()],
+        vec![
+            "gnome-screenshot".to_string(),
+            "-f".to_string(),
+            save_path.to_string(),
+        ],
+        vec![
+            "import".to_string(),
+            "-window".to_string(),
+            "root".to_string(),
+            save_path.to_string(),
+        ],
+    ]
+}
+
+/// Hard cap on captured pixels (multi-monitor desktops included):
+/// bounds the Windows capture buffers regardless of reported geometry.
+#[cfg(any(windows, test))]
+pub(crate) const MAX_CAPTURE_PIXELS: i64 = 100_000_000;
+
+/// Checked capture-buffer size: `width * height * bytes_per_pixel`
+/// with i64 overflow checks and the pixel cap. `None` for
+/// non-positive dimensions, over-cap geometry, or overflow.
+#[cfg(any(windows, test))]
+pub(crate) fn checked_capture_bytes(
+    width: i64,
+    height: i64,
+    bytes_per_pixel: i64,
+) -> Option<usize> {
+    if width <= 0 || height <= 0 || bytes_per_pixel <= 0 {
+        return None;
+    }
+    let pixels = width.checked_mul(height)?;
+    if pixels > MAX_CAPTURE_PIXELS {
+        return None;
+    }
+    usize::try_from(pixels.checked_mul(bytes_per_pixel)?).ok()
+}
+
 fn image_error_string(redactor: &Redactor, e: &image::ImageError, path: &str) -> String {
     match e {
         image::ImageError::IoError(io) => io_error_string(redactor, io, Some(path)),
@@ -287,6 +318,12 @@ fn capture_windows(save_path: &str, redactor: &Redactor) -> Result<(), String> {
         HBITMAP, SRCCOPY,
     };
     let desktop = desktop_geometry_with(redactor)?;
+    let (Some(rgba_len), Some(rgb_len)) = (
+        checked_capture_bytes(desktop.width, desktop.height, 4),
+        checked_capture_bytes(desktop.width, desktop.height, 3),
+    ) else {
+        return Err(redactor.safe_error("OSError", "desktop geometry is too large to capture"));
+    };
     let (w, h) = (desktop.width as i32, desktop.height as i32);
     unsafe {
         let screen_dc = GetDC(None);
@@ -336,7 +373,7 @@ fn capture_windows(save_path: &str, redactor: &Redactor) -> Result<(), String> {
             },
             ..Default::default()
         };
-        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        let mut pixels = vec![0u8; rgba_len];
         let lines = GetDIBits(
             mem_dc,
             bmp,
@@ -354,7 +391,7 @@ fn capture_windows(save_path: &str, redactor: &Redactor) -> Result<(), String> {
             return Err(redactor.safe_error("OSError", "GetDIBits failed"));
         }
         // BGRA → RGB.
-        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        let mut rgb = Vec::with_capacity(rgb_len);
         for px in pixels.as_chunks::<4>().0 {
             rgb.push(px[2]);
             rgb.push(px[1]);
@@ -535,5 +572,33 @@ pub async fn scroll(args: &Value, state: &AppState) -> ToolResult {
     match out {
         Ok(()) => ok_dict(serde_json::json!({"success": true, "amount": amount})),
         Err(msg) => err_dict(msg),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshot_argv_keeps_quoted_path_as_one_arg() {
+        let path = "/tmp/my shots/it's a \"shot\".png";
+        for argv in screenshot_argv_chain(path) {
+            assert_eq!(argv.last().map(|s| s.as_str()), Some(path));
+            assert!(!argv.iter().any(|a| a.contains("sh -c")));
+        }
+        assert_eq!(screenshot_argv_chain(path).len(), 3);
+    }
+
+    #[test]
+    fn checked_capture_bytes_bounds() {
+        assert_eq!(checked_capture_bytes(1920, 1080, 4), Some(1920 * 1080 * 4));
+        assert_eq!(checked_capture_bytes(0, 1080, 4), None);
+        assert_eq!(checked_capture_bytes(-1, 1080, 4), None);
+        assert_eq!(checked_capture_bytes(1920, -1080, 4), None);
+        // Over the pixel cap.
+        assert_eq!(checked_capture_bytes(20_000, 20_000, 4), None);
+        // i64 overflow geometry.
+        assert_eq!(checked_capture_bytes(i64::MAX, i64::MAX, 4), None);
+        assert_eq!(checked_capture_bytes(i64::MAX, 2, 4), None);
     }
 }

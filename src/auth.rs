@@ -16,14 +16,16 @@
 //!   host validation sees 401. (The Python middleware/SDK ordering is
 //!   unpinned; auth-first keeps the token as the single gate for unauthenticated
 //!   callers and matches the middleware-wraps-everything structure.)
-//! * Host matching: the header's host part (port stripped) is compared to
-//!   the allowlist, and the full `host:port` value is also accepted if it
-//!   appears literally in the list. Host comparison is case-insensitive
-//!   (DNS names are case-insensitive; the Python SDK compares case-insensitively).
+//! * Host matching: both the header and each allowlist entry are parsed
+//!   strictly ([`parse_host`]): whitespace/control/`@`/`/` are rejected,
+//!   IPv6 must be bracketed, a port (single colon) must be 1-65535, and
+//!   the host is lowercased with one trailing dot stripped. An entry
+//!   without a port matches any port; an entry with a port matches only
+//!   that port.
 
 use axum::http::{HeaderMap, StatusCode};
 use std::collections::{HashMap, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
@@ -178,12 +180,97 @@ pub fn authorize(
     Ok(())
 }
 
+/// A strictly parsed Host header / allowlist entry: normalised host
+/// (lowercase, one trailing dot stripped, IPv6 bracketed) plus an
+/// optional port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedHost {
+    pub host: String,
+    pub port: Option<u16>,
+}
+
+impl ParsedHost {
+    /// Canonical string form (`host`, `host:port`, `[::1]:8765`).
+    pub fn canonical(&self) -> String {
+        match self.port {
+            Some(port) => format!("{}:{port}", self.host),
+            None => self.host.clone(),
+        }
+    }
+}
+
+fn parse_port(text: &str) -> Option<u16> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u32 = text.parse().ok()?;
+    if (1..=65535).contains(&port) {
+        Some(port as u16)
+    } else {
+        None
+    }
+}
+
+/// Strictly parse a Host header value or an `allowed_hosts` entry.
+/// Rejects whitespace, control characters, `@` and `/` anywhere;
+/// bracketed IPv6 with an optional port; otherwise at most one colon
+/// introducing a numeric port in 1-65535. The hostname is lowercased
+/// and one trailing dot is stripped (`host.` == `host`).
+pub fn parse_host(value: &str) -> Option<ParsedHost> {
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '@' || c == '/')
+    {
+        return None;
+    }
+    if let Some(rest) = value.strip_prefix('[') {
+        let (inside, after) = rest.split_once(']')?;
+        let ip: Ipv6Addr = inside.parse().ok()?;
+        let port = match after {
+            "" => None,
+            _ => Some(parse_port(after.strip_prefix(':')?)?),
+        };
+        return Some(ParsedHost {
+            host: format!("[{ip}]"),
+            port,
+        });
+    }
+    let (host, port) = match value.split_once(':') {
+        Some((h, p)) => {
+            if p.contains(':') {
+                return None;
+            }
+            (h, Some(parse_port(p)?))
+        }
+        None => (value, None),
+    };
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+    {
+        return None;
+    }
+    Some(ParsedHost { host, port })
+}
+
 fn host_allowed(host: &str, allowed_hosts: &[String]) -> bool {
-    // Strip a single trailing :port for the bare-host comparison.
-    let bare = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
+    let Some(header) = parse_host(host) else {
+        return false;
+    };
     allowed_hosts
         .iter()
-        .any(|allowed| allowed.eq_ignore_ascii_case(host) || allowed.eq_ignore_ascii_case(bare))
+        .any(|allowed| match parse_host(allowed) {
+            Some(entry) => {
+                entry.host == header.host && (entry.port.is_none() || entry.port == header.port)
+            }
+            None => false,
+        })
 }
 
 #[cfg(test)]
@@ -301,6 +388,58 @@ mod tests {
         );
         // /health stays exempt regardless.
         assert!(authorize("/health", &headers(None, None), "", &[]).is_ok());
+    }
+
+    #[test]
+    fn parse_host_table() {
+        let ok = |v: &str| parse_host(v).map(|h| h.canonical());
+        assert_eq!(ok("[::1]:8765").as_deref(), Some("[::1]:8765"));
+        assert_eq!(ok("[::1]").as_deref(), Some("[::1]"));
+        assert_eq!(ok("[0:0:0:0:0:0:0:1]:80").as_deref(), Some("[::1]:80"));
+        assert_eq!(ok("host.").as_deref(), Some("host"));
+        assert_eq!(
+            ok("HOST.Example.:8765").as_deref(),
+            Some("host.example:8765")
+        );
+        assert_eq!(ok("127.0.0.1:8765").as_deref(), Some("127.0.0.1:8765"));
+        for bad in [
+            "host:0",
+            "host:99999",
+            "host:65536",
+            "a:b:c",
+            "::1",
+            "ho st",
+            "host\t:80",
+            "user@host",
+            "host/path",
+            "host:",
+            ":8765",
+            "host:abc",
+            "host:-1",
+            "[::1",
+            "[::1]x",
+            "[not-ipv6]:80",
+            "",
+            ".host",
+            "host..",
+            "ho|st",
+        ] {
+            assert_eq!(parse_host(bad), None, "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn host_allowlist_port_semantics() {
+        // Bare entry matches any port; ported entry only that port.
+        assert!(host_allowed("example.com:9999", &["example.com".into()]));
+        assert!(host_allowed("EXAMPLE.com.", &["example.com".into()]));
+        assert!(host_allowed("[::1]:8765", &["[::1]".into()]));
+        assert!(host_allowed("[::1]:8765", &["[::1]:8765".into()]));
+        assert!(!host_allowed("[::1]:9999", &["[::1]:8765".into()]));
+        assert!(!host_allowed("example.com", &["example.com:8765".into()]));
+        // Malformed header never matches, even a malformed entry.
+        assert!(!host_allowed("a:b:c", &["a:b:c".into()]));
+        assert!(!host_allowed("evil.com@x", &["evil.com@x".into()]));
     }
 
     fn ip(last: u8) -> IpAddr {

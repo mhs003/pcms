@@ -7,6 +7,24 @@ This file records releases of `pc-control-mcp` from 0.7.0 onward.
 
 ## [Unreleased]
 
+### Fixed
+
+- Hardening lows: screenshot capture stays direct-argv (a save path
+  with spaces/quotes is one argument); shell/start audit log lines
+  escape control characters and redact current and retired (last 4)
+  tokens, so a command cannot forge log lines or leak a rotated
+  token; Windows token files are created with `create_new` plus a
+  best-effort owner-only DACL, and capture geometry uses checked
+  math with a pixel cap; a corrupt `procs.json` is renamed aside and
+  recovered from `procs.json.bak`, loaded registry entries are
+  validated (output paths must be `pcms-*.out/err.txt` in the temp
+  dir) and `remove` re-validates before unlinking; Host headers and
+  `allowed_hosts` entries are parsed strictly (bracketed IPv6,
+  port 1-65535, no whitespace/`@`/`/`); config numeric ranges are
+  validated at load with `ERROR: ... in <path>` messages; unknown
+  tool arguments are rejected with JSON-RPC -32602; the unused
+  `tracing-appender` dependency is removed.
+
 ### Added
 
 - `kill_process` kill policy: only jobs started via `start_process`

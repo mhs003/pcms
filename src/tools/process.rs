@@ -198,7 +198,7 @@ fn persist_failure(state: &AppState, registry: &crate::process_registry::Process
     if let Err(msg) = registry.save() {
         tracing::error!(
             "Failed to persist process registry: {}",
-            state.redactor.sanitize(&msg)
+            state.redactor.sanitize_log(&msg)
         );
     }
 }
@@ -365,7 +365,10 @@ pub async fn start_process(args: &Value, state: &AppState) -> ToolResult {
     } else {
         command.chars().take(200).collect()
     };
-    tracing::info!("start_process pid={pid} cmd='{audit}'");
+    tracing::info!(
+        "start_process pid={pid} cmd='{}'",
+        state.redactor.sanitize_log(&audit)
+    );
     ok_dict(serde_json::json!({"pid": pid, "command": command}))
 }
 

@@ -29,7 +29,7 @@ restarts it — you re-run `pcms start`. Start-on-login is opt-in via
 - Single binary: the server is one Rust binary, `pcms`, built with
   `cargo build --release`.
 - Names: the product is `pcms`; the binary is `pcms`; the MCP server name and the `/health` `server`
-  field are `pc-control-mcp`; version is `0.8.0`.
+  field are `pc-control-mcp`; version is `0.9.0`.
 - Launcher: there is no daemon, no `install.sh`, no shipped systemd
   unit, and no Windows autostart. The **only** launcher is the `pcms`
   CLI built into the binary itself: `pcms start` runs a temporary
@@ -47,7 +47,7 @@ restarts it — you re-run `pcms start`. Start-on-login is opt-in via
 - Auth: `Authorization: Bearer <token>` on every route except `/health`,
   constant-time comparison, HTTP 401 `{"error": "Unauthorized"}` otherwise.
 - `/health` response shape: `{"status": "ok", "server": "pc-control-mcp",
-  "version": "0.8.0"}`.
+  "version": "0.9.0"}`.
 - Error sanitisation (token / home directory / server directory redaction,
   500-character cap) and every resource cap and default.
 - The process registry (`<state dir>/procs.json`), its atomic persistence,
@@ -165,7 +165,7 @@ cargo build --release   # produces ./target/release/pcms
 `pcms` takes no arguments of its own: with no subcommand it prints help
 and exits 0. `pcms --help` lists every subcommand; `pcms <subcommand>
 --help` shows that subcommand's help. An unknown subcommand is a clap
-error, exit 2. `pcms --version` prints `pcms 0.8.0`.
+error, exit 2. `pcms --version` prints `pcms 0.9.0`.
 
 ### Temporary server only
 
@@ -225,8 +225,11 @@ file is an error and is left untouched. If verification fails (the
 server did not pick the new token up) it exits 1 and says so — the new
 token is still in the file, so restart the server with `pcms restart`.
 
-Hand-editing the `token` line in `conf.toml` does NOT reload a running
-server — only `rotate-token` (or a restart) picks a changed token up.
+Hand-editing the `token` line in `conf.toml` also reloads a running
+server: it polls the file's mtime every 2 s and picks the new token up
+within ~2 s (only the token is reloaded; other settings still need a
+restart). `pcms rotate-token` remains the safe way — it generates the
+token, writes it atomically, and verifies the switch.
 
 Notes on `start`:
 
@@ -320,7 +323,7 @@ unaffected by lingering either way: it always ends at logout/reboot.
 
 ```bash
 curl http://localhost:18765/health
-# {"status":"ok","server":"pc-control-mcp","version":"0.8.0"}
+# {"status":"ok","server":"pc-control-mcp","version":"0.9.0"}
 ```
 
 (The example uses port `18765`; the default port is `8765`. Substitute your
@@ -517,7 +520,7 @@ referenced the project directory's `.env` file and must be replaced.
   It is the sole readiness signal used by `pcms start`.
 - **No TLS** in the server itself; TLS is expected from a reverse proxy if
   ever needed. The server binds one listener.
-- **`system_info`** reports `"server_version": "0.8.0"`.
+- **`system_info`** reports `"server_version": "0.9.0"`.
 
 ## Architecture
 

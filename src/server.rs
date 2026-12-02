@@ -350,7 +350,7 @@ fn reload_token(state: &AppState, source: &str) {
             );
         }
         Err(e) => {
-            let msg = state.redactor.sanitize(&e);
+            let msg = state.redactor.sanitize_log(&e);
             tracing::error!("{source} reload failed: {msg}; keeping the current token");
         }
     }

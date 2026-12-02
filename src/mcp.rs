@@ -15,7 +15,10 @@
 //!   `{name: "pc-control-mcp", version: <Cargo.toml version>}`.
 //! * Unknown tool → JSON-RPC error -32602 `Unknown tool: <name>`.
 //! * Missing/invalid required argument → JSON-RPC error -32602
-//!   `Invalid params: missing or invalid argument '<name>'`.
+//!   `Invalid params: missing or invalid argument '<name>'`; an
+//!   argument outside the tool's schema → -32602
+//!   `Invalid params: unknown argument '<name>'` (checked both in
+//!   pre-validation and at dispatch, so no path bypasses it).
 //! * Unknown method → -32601; malformed JSON → -32700 (HTTP 400);
 //!   a request with no `method` → -32600.
 //! * Tool results are returned as MCP content: dict results as a single
@@ -126,8 +129,9 @@ pub async fn dispatch(body: &Value, state: &AppState) -> RpcResponse {
                 return error(&id, -32602, "Invalid params: missing tool name".to_string());
             }
             match tools::dispatch(&name, &args, state).await {
-                None => error(&id, -32602, format!("Unknown tool: {name}")),
-                Some(Ok(crate::tools::ToolOutcome::Dict(dict))) => result(
+                Err(msg) => error(&id, -32602, msg),
+                Ok(None) => error(&id, -32602, format!("Unknown tool: {name}")),
+                Ok(Some(Ok(crate::tools::ToolOutcome::Dict(dict)))) => result(
                     &id,
                     serde_json::json!({
                         "content": [{"type": "text", "text": serde_json::to_string(&dict).unwrap_or_default()}],
@@ -137,7 +141,7 @@ pub async fn dispatch(body: &Value, state: &AppState) -> RpcResponse {
                 ),
                 // take_screenshot (spec §5.10): one JPEG image block + one
                 // JSON text block, no structuredContent (structured_output=False).
-                Some(Ok(crate::tools::ToolOutcome::Screenshot { jpeg_b64, info })) => result(
+                Ok(Some(Ok(crate::tools::ToolOutcome::Screenshot { jpeg_b64, info }))) => result(
                     &id,
                     serde_json::json!({
                         "content": [
@@ -147,7 +151,7 @@ pub async fn dispatch(body: &Value, state: &AppState) -> RpcResponse {
                         "isError": false,
                     }),
                 ),
-                Some(Err(e)) => {
+                Ok(Some(Err(e))) => {
                     let err_dict = serde_json::json!({"error": e.0});
                     result(
                         &id,
@@ -167,6 +171,9 @@ pub async fn dispatch(body: &Value, state: &AppState) -> RpcResponse {
 /// Validate required arguments for a tool before dispatch. Returns an
 /// error message on the first missing/invalid argument.
 fn validate_args(name: &str, args: &Value) -> Option<String> {
+    if let Some(arg) = tools::unknown_arg(name, args) {
+        return Some(format!("Invalid params: unknown argument '{arg}'"));
+    }
     let obj = args.as_object()?;
     for (param, expected) in tools::required_args(name) {
         match obj.get(*param) {
@@ -366,6 +373,45 @@ mod tests {
         .await;
         assert_eq!(status, 200);
         assert_eq!(body.unwrap()["error"]["code"], -32602);
+    }
+
+    #[tokio::test]
+    async fn unknown_argument_is_rpc_error() {
+        let state = test_state();
+        for (name, args) in [
+            (
+                "shell_exec",
+                serde_json::json!({"command": "echo hi", "bogus": 1}),
+            ),
+            ("system_info", serde_json::json!({"x": 1})),
+        ] {
+            let body = serde_json::json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            });
+            // Via handle_raw (pre-validation) ...
+            let raw = serde_json::to_vec(&body).unwrap();
+            let (_, resp) = handle_raw(&raw, &state).await;
+            let resp = resp.unwrap();
+            assert_eq!(resp["error"]["code"], -32602, "{name}: {resp}");
+            assert!(
+                resp["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Invalid params: unknown argument '"),
+                "{name}: {resp}"
+            );
+            // ... and via dispatch directly (no bypass).
+            let r = dispatch(&body, &state).await;
+            assert_eq!(r.body.unwrap()["error"]["code"], -32602);
+        }
+        // Valid optional arguments still pass.
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+            "params": {"name": "shell_exec", "arguments": {"command": "echo hi", "timeout": 5, "working_dir": null}},
+        });
+        let r = dispatch(&body, &state).await;
+        assert_eq!(r.body.unwrap()["result"]["isError"], false);
     }
 
     #[tokio::test]

@@ -412,10 +412,32 @@ pub fn required_args(name: &str) -> &'static [(&'static str, &'static str)] {
     }
 }
 
-/// Dispatch a tool call by name. Returns `None` for an unknown tool name
-/// (the MCP layer turns that into a JSON-RPC error).
-pub async fn dispatch(name: &str, args: &Value, state: &AppState) -> Option<ToolResult> {
-    match name {
+/// First argument name not in the tool's schema `properties`, if any.
+/// Unknown tools have no schema, so they report no unknown argument
+/// (dispatch reports the tool itself as unknown).
+pub fn unknown_arg(name: &str, args: &Value) -> Option<String> {
+    let def = tool_defs().into_iter().find(|d| d.name == name)?;
+    let props = def.input_schema.get("properties")?.as_object()?;
+    args.as_object()?
+        .keys()
+        .find(|k| !props.contains_key(k.as_str()))
+        .cloned()
+}
+
+/// Dispatch a tool call by name. `Ok(None)` for an unknown tool name
+/// (the MCP layer turns that into a JSON-RPC error); `Err(message)`
+/// for invalid params (an unknown argument), also a JSON-RPC error.
+/// The unknown-argument check lives here as well as in the MCP
+/// layer's pre-validation so no dispatch path can bypass it.
+pub async fn dispatch(
+    name: &str,
+    args: &Value,
+    state: &AppState,
+) -> Result<Option<ToolResult>, String> {
+    if let Some(arg) = unknown_arg(name, args) {
+        return Err(format!("Invalid params: unknown argument '{arg}'"));
+    }
+    Ok(match name {
         "shell_exec" => Some(shell::run(args, state).await),
         "read_file" => Some(fs::read_file(args, state).await),
         "write_file" => Some(fs::write_file(args, state).await),
@@ -432,7 +454,7 @@ pub async fn dispatch(name: &str, args: &Value, state: &AppState) -> Option<Tool
         "press_key" => Some(input::press_key(args, state).await),
         "scroll" => Some(screen::scroll(args, state).await),
         _ => None,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -495,6 +517,32 @@ mod tests {
         assert!(validate_scroll_amount(-10_000).is_ok());
         assert!(validate_scroll_amount(10_001).is_err());
         assert!(validate_scroll_amount(-10_001).is_err());
+    }
+
+    #[test]
+    fn unknown_arg_detection() {
+        assert_eq!(
+            unknown_arg(
+                "shell_exec",
+                &serde_json::json!({"command": "echo", "bogus": 1})
+            )
+            .as_deref(),
+            Some("bogus")
+        );
+        assert_eq!(
+            unknown_arg("system_info", &serde_json::json!({"x": 1})).as_deref(),
+            Some("x")
+        );
+        // Valid optional arguments pass.
+        assert_eq!(
+            unknown_arg(
+                "shell_exec",
+                &serde_json::json!({"command": "echo", "timeout": 5, "working_dir": null})
+            ),
+            None
+        );
+        assert_eq!(unknown_arg("system_info", &serde_json::json!({})), None);
+        assert_eq!(unknown_arg("nope", &serde_json::json!({"x": 1})), None);
     }
 
     #[test]

@@ -1,10 +1,18 @@
 //! Background-process registry (`<state dir>/procs.json`).
 //!
 //! Keys are PID strings; values are the entry dicts from `start_process`.
-//! Missing or corrupt/unparseable JSON loads as an empty registry (no error,
-//! no backup attempt). Saves are atomic: serialise to `procs.tmp`, then
-//! rename onto `procs.json`. GC drops entries whose PIDs are no longer
-//! running (or are zombies) and deletes their temp stdout/stderr files.
+//! A missing file loads as an empty registry. A corrupt file is renamed
+//! aside to a timestamped `procs.json.<ts>.bak` and the previous good
+//! copy (`procs.json.bak`, refreshed on every save) is loaded instead.
+//! Loaded entries are validated (key PID == entry PID, PID > 1, output
+//! paths are `pcms-*.out.txt` / `pcms-*.err.txt` directly in the temp
+//! dir, `started_at` parses) and invalid ones are dropped, so a crafted
+//! registry can never make `remove` unlink arbitrary files; `remove`
+//! re-validates the paths before unlinking. Saves are atomic: serialise
+//! to a unique temp file, fsync, copy the current file to
+//! `procs.json.bak`, then rename onto `procs.json`. GC drops entries
+//! whose PIDs are no longer running (or are zombies) and deletes their
+//! temp stdout/stderr files.
 //!
 //! The in-memory `Popen` handles that let `get_process_output` report an
 //! exit code are NOT persisted; wave 2 keeps them in the process tool
@@ -13,7 +21,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProcEntry {
@@ -43,35 +53,88 @@ pub struct ProcessRegistry {
 }
 
 impl ProcessRegistry {
-    /// Load from `<state_dir>/procs.json`; missing/corrupt → empty registry.
+    /// Load from `<state_dir>/procs.json`. Missing → empty. Corrupt →
+    /// renamed to a timestamped `.bak`, then `procs.json.bak` (the
+    /// previous good copy) is tried. Invalid entries are dropped.
     pub fn load(state_dir: &Path) -> Self {
         let file = state_dir.join("procs.json");
         let entries = match fs::read_to_string(&file) {
-            Ok(text) => serde_json::from_str::<HashMap<String, ProcEntry>>(&text)
-                .map(|m| {
-                    m.into_iter()
-                        .filter_map(|(k, v)| k.parse::<u32>().ok().map(|pid| (pid, v)))
-                        .collect()
-                })
-                .unwrap_or_default(),
+            Ok(text) => match parse_entries(&text) {
+                Some(entries) => entries,
+                None => {
+                    // Corrupt: preserve it aside (never silently
+                    // overwrite the evidence) and fall back to the
+                    // previous good copy.
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    let aside = state_dir.join(format!("procs.json.{stamp}.bak"));
+                    let _ = fs::rename(&file, &aside);
+                    fs::read_to_string(state_dir.join("procs.json.bak"))
+                        .ok()
+                        .and_then(|text| parse_entries(&text))
+                        .unwrap_or_default()
+                }
+            },
             Err(_) => HashMap::new(),
         };
         Self { file, entries }
     }
 
-    /// Atomic save: write `procs.tmp`, then rename onto `procs.json`.
-    /// A save failure is returned to the caller, which logs it and ignores
-    /// it (matching Python: `Failed to persist process registry: ...`).
+    /// Atomic save: write a unique temp file in the state dir, fsync
+    /// it, copy the current `procs.json` to `procs.json.bak`, then
+    /// rename the temp onto `procs.json`. A save failure is returned
+    /// to the caller, which logs it and ignores it (matching Python:
+    /// `Failed to persist process registry: ...`).
     pub fn save(&self) -> Result<(), String> {
-        let tmp = self.file.with_extension("tmp");
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
         let map: HashMap<String, &ProcEntry> = self
             .entries
             .iter()
             .map(|(k, v)| (k.to_string(), v))
             .collect();
         let text = serde_json::to_string(&map).map_err(|e| e.to_string())?;
-        fs::write(&tmp, text).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, &self.file).map_err(|e| e.to_string())?;
+        let dir = self.file.parent().unwrap_or(Path::new("."));
+        let mut attempt = 0;
+        let tmp = loop {
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = dir.join(format!("procs.json.tmp-{}-{n}", std::process::id()));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(mut f) => {
+                    let write = f.write_all(text.as_bytes()).and_then(|()| f.sync_all());
+                    if let Err(e) = write {
+                        drop(f);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(e.to_string());
+                    }
+                    break candidate;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 100 => {
+                    attempt += 1;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        };
+        // Refresh the backup from the file being replaced. A missing
+        // current file (first save) is fine; any other copy failure
+        // aborts the save rather than losing the fallback.
+        match fs::copy(&self.file, dir.join("procs.json.bak")) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e.to_string());
+            }
+        }
+        if let Err(e) = fs::rename(&tmp, &self.file) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
         Ok(())
     }
 
@@ -84,8 +147,14 @@ impl ProcessRegistry {
     /// Returns true if an entry was present.
     pub fn remove(&mut self, pid: u32) -> bool {
         if let Some(info) = self.entries.remove(&pid) {
-            for path in [&info.stdout_path, &info.stderr_path] {
-                if !path.is_empty() {
+            // Re-validate before unlinking: an entry inserted without
+            // going through load validation must not be able to delete
+            // arbitrary files.
+            for (path, suffix) in [
+                (&info.stdout_path, ".out.txt"),
+                (&info.stderr_path, ".err.txt"),
+            ] {
+                if valid_output_path(path, suffix) {
                     let _ = fs::remove_file(path);
                 }
             }
@@ -117,6 +186,52 @@ impl ProcessRegistry {
         }
         dead
     }
+}
+
+/// True iff `path` is a job output file this server could have
+/// created: directly in the system temp dir, named `pcms-*<suffix>`.
+fn valid_output_path(path: &str, suffix: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let p = Path::new(path);
+    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !name.starts_with("pcms-") || !name.ends_with(suffix) || name.len() <= 5 + suffix.len() {
+        return false;
+    }
+    let Some(parent) = p.parent() else {
+        return false;
+    };
+    let temp = std::env::temp_dir();
+    // Canonicalise both sides when possible (temp dir may be a symlink,
+    // e.g. /tmp on macOS); fall back to lexical comparison.
+    let canon = |q: &Path| fs::canonicalize(q).unwrap_or_else(|_| q.to_path_buf());
+    canon(parent) == canon(&temp)
+}
+
+/// Validate one loaded entry against its registry key.
+fn entry_valid(key_pid: u32, entry: &ProcEntry) -> bool {
+    key_pid == entry.pid
+        && entry.pid > 1
+        && valid_output_path(&entry.stdout_path, ".out.txt")
+        && valid_output_path(&entry.stderr_path, ".err.txt")
+        && chrono::DateTime::parse_from_rfc3339(&entry.started_at).is_ok()
+}
+
+/// Parse registry JSON, dropping invalid entries. `None` only when the
+/// JSON itself is corrupt/unparseable.
+fn parse_entries(text: &str) -> Option<HashMap<u32, ProcEntry>> {
+    let map: HashMap<String, ProcEntry> = serde_json::from_str(text).ok()?;
+    Some(
+        map.into_iter()
+            .filter_map(|(k, v)| {
+                let pid = k.parse::<u32>().ok()?;
+                entry_valid(pid, &v).then_some((pid, v))
+            })
+            .collect(),
+    )
 }
 
 /// Parse `starttime` (field 22) out of a `/proc/<pid>/stat` line.
@@ -224,11 +339,18 @@ mod tests {
     }
 
     fn entry(pid: u32) -> ProcEntry {
+        let tmp = std::env::temp_dir();
         ProcEntry {
             pid,
             command: "sleep 20".to_string(),
-            stdout_path: String::new(),
-            stderr_path: String::new(),
+            stdout_path: tmp
+                .join(format!("pcms-test-{pid}.out.txt"))
+                .to_string_lossy()
+                .into_owned(),
+            stderr_path: tmp
+                .join(format!("pcms-test-{pid}.err.txt"))
+                .to_string_lossy()
+                .into_owned(),
             started_at: "2026-12-01T00:00:00+00:00".to_string(),
             start_time_ticks: None,
         }
@@ -243,11 +365,68 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_file_loads_empty() {
+    fn corrupt_file_loads_empty_and_is_renamed_aside() {
         let dir = tmp_state_dir("corrupt");
         fs::write(dir.join("procs.json"), "{not json").unwrap();
         let reg = ProcessRegistry::load(&dir);
         assert!(reg.entries.is_empty());
+        assert!(!dir.join("procs.json").exists());
+        let aside: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with("procs.json.") && n.ends_with(".bak")
+            })
+            .collect();
+        assert_eq!(aside.len(), 1, "corrupt file preserved aside");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_main_recovers_from_bak() {
+        let dir = tmp_state_dir("corrupt-bak");
+        let mut reg = ProcessRegistry::load(&dir);
+        reg.insert(entry(1234));
+        reg.save().unwrap();
+        // Second save refreshes .bak with the 1234 state.
+        reg.insert(entry(2345));
+        reg.save().unwrap();
+        assert!(dir.join("procs.json.bak").exists());
+        fs::write(dir.join("procs.json"), "{corrupt").unwrap();
+        let reg2 = ProcessRegistry::load(&dir);
+        assert!(reg2.entries.contains_key(&1234), "bak state recovered");
+        assert!(!reg2.entries.contains_key(&2345));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malicious_entry_dropped_and_victim_survives() {
+        let dir = tmp_state_dir("malicious");
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, "keep me").unwrap();
+        let tmp = std::env::temp_dir();
+        let good_out = tmp.join("pcms-test-777.out.txt");
+        let text = format!(
+            r#"{{"777":{{"pid":777,"command":"x","stdout_path":"{}","stderr_path":"{}","started_at":"2026-12-01T00:00:00+00:00"}},"888":{{"pid":999,"command":"x","stdout_path":"{}","stderr_path":"{}","started_at":"2026-12-01T00:00:00+00:00"}},"1":{{"pid":1,"command":"x","stdout_path":"{}","stderr_path":"{}","started_at":"not-a-date"}}}}"#,
+            victim.display(),
+            tmp.join("pcms-test-777.err.txt").display(),
+            good_out.display(),
+            tmp.join("pcms-test-888.err.txt").display(),
+            good_out.display(),
+            tmp.join("pcms-test-1.err.txt").display(),
+        );
+        fs::write(dir.join("procs.json"), text).unwrap();
+        let mut reg = ProcessRegistry::load(&dir);
+        assert!(reg.entries.is_empty(), "all crafted entries dropped");
+        assert!(victim.exists());
+        // Even a directly-inserted entry cannot unlink outside the
+        // pcms-*.out/err.txt temp pattern via remove().
+        let mut e = entry(4242);
+        e.stdout_path = victim.to_string_lossy().into_owned();
+        reg.insert(e);
+        assert!(reg.remove(4242));
+        assert!(victim.exists(), "remove() re-validates paths");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -259,6 +438,10 @@ mod tests {
         reg.save().unwrap();
         // No temp file left behind after a successful save.
         assert!(!dir.join("procs.tmp").exists());
+        assert!(fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().contains(".tmp-")));
         let reg2 = ProcessRegistry::load(&dir);
         assert_eq!(reg2.entries.get(&1234), Some(&entry(1234)));
         let _ = fs::remove_dir_all(&dir);
@@ -267,8 +450,8 @@ mod tests {
     #[test]
     fn remove_deletes_temp_files() {
         let dir = tmp_state_dir("remove");
-        let out = dir.join("job.out.txt");
-        let err = dir.join("job.err.txt");
+        let out = std::env::temp_dir().join("pcms-registry-remove-test.out.txt");
+        let err = std::env::temp_dir().join("pcms-registry-remove-test.err.txt");
         fs::write(&out, "o").unwrap();
         fs::write(&err, "e").unwrap();
         let mut e = entry(42);
@@ -322,7 +505,15 @@ mod tests {
         let dir = tmp_state_dir("legacy-json");
         fs::write(
             dir.join("procs.json"),
-            r#"{"1234":{"pid":1234,"command":"sleep 20","stdout_path":"","stderr_path":"","started_at":"2026-12-01T00:00:00+00:00"}}"#,
+            format!(
+                r#"{{"1234":{{"pid":1234,"command":"sleep 20","stdout_path":"{}","stderr_path":"{}","started_at":"2026-12-01T00:00:00+00:00"}}}}"#,
+                std::env::temp_dir()
+                    .join("pcms-legacy.out.txt")
+                    .display(),
+                std::env::temp_dir()
+                    .join("pcms-legacy.err.txt")
+                    .display()
+            ),
         )
         .unwrap();
         let reg = ProcessRegistry::load(&dir);
