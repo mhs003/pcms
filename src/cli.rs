@@ -211,6 +211,11 @@ fn pid_comm(pid: u32) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
+#[cfg(not(unix))]
+fn pid_comm(_pid: u32) -> Option<String> {
+    None
+}
+
 /// A PID is "ours" only if ALL hold: alive, `comm` is `pcms`, the
 /// cmdline mentions this `pcms` binary path, and (on Unix) the
 /// process's working directory is the state dir. The `comm` check exists so a
@@ -760,8 +765,7 @@ async fn cmd_serve(cfg: Config) -> ExitCode {
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, PROCESS_PER_MONITOR_DPI_AWARE,
         };
         unsafe {
-            if !SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).as_bool()
-            {
+            if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_err() {
                 let _ = SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE);
             }
         }

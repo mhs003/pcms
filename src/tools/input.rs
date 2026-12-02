@@ -22,9 +22,11 @@
 //!   (The Windows path sleeps after the last character too, per §5.14;
 //!   the Linux path does not — that is pyautogui's behaviour.)
 
+use crate::keys::combo_events;
 #[cfg(windows)]
 use crate::keys::text_events;
-use crate::keys::{combo_events, KEYEVENTF_KEYUP};
+#[cfg(not(windows))]
+use crate::keys::KEYEVENTF_KEYUP;
 use crate::redact::Redactor;
 use crate::server::AppState;
 use crate::tools::{arg_f64, arg_str, err_dict, ok_dict, ToolResult};
@@ -80,6 +82,9 @@ fn enigo_key_for_vk(vk: u16) -> Option<enigo::Key> {
         0x5D => Key::LMenu,
         0x14 => Key::CapsLock,
         0x90 => Key::Numlock,
+        #[cfg(target_os = "windows")]
+        0x91 => Key::Scroll,
+        #[cfg(not(target_os = "windows"))]
         0x91 => Key::ScrollLock,
         0x2C => Key::PrintScr,
         0x13 => Key::Pause,

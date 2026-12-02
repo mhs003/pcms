@@ -199,7 +199,8 @@ pub fn combo_events(key: &str) -> Result<Vec<Event>, String> {
 #[cfg(windows)]
 pub fn send(events: &[Event]) -> Result<(), String> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, MAPVK_VK_TO_VSC,
+        MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+        MAPVK_VK_TO_VSC, VIRTUAL_KEY,
     };
 
     if events.is_empty() {
@@ -216,9 +217,9 @@ pub fn send(events: &[Event]) -> Result<(), String> {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
-                    wVk: ev.vk,
+                    wVk: VIRTUAL_KEY(ev.vk),
                     wScan: scan,
-                    dwFlags: ev.flags,
+                    dwFlags: KEYBD_EVENT_FLAGS(ev.flags),
                     time: 0,
                     dwExtraInfo: 0,
                 },

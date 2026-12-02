@@ -237,8 +237,13 @@ impl Server {
 
     fn terminate(&mut self) {
         if let Some(mut child) = self.child.take() {
+            #[cfg(unix)]
             unsafe {
                 libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = child.kill();
             }
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {

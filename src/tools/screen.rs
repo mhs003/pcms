@@ -263,7 +263,6 @@ fn image_error_string(redactor: &Redactor, e: &image::ImageError, path: &str) ->
 #[cfg(windows)]
 fn capture_windows(save_path: &str, redactor: &Redactor) -> Result<(), String> {
     use std::path::Path;
-    use windows::Win32::Foundation::{BOOL, HWND};
     use windows::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
         GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
@@ -272,38 +271,38 @@ fn capture_windows(save_path: &str, redactor: &Redactor) -> Result<(), String> {
     let desktop = desktop_geometry_with(redactor)?;
     let (w, h) = (desktop.width as i32, desktop.height as i32);
     unsafe {
-        let screen_dc = GetDC(HWND(0));
-        if screen_dc.0 == 0 {
+        let screen_dc = GetDC(None);
+        if screen_dc.0.is_null() {
             return Err(redactor.safe_error("OSError", "GetDC failed"));
         }
-        let mem_dc = CreateCompatibleDC(screen_dc);
-        if mem_dc.0 == 0 {
-            ReleaseDC(HWND(0), screen_dc);
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        if mem_dc.0.is_null() {
+            ReleaseDC(None, screen_dc);
             return Err(redactor.safe_error("OSError", "CreateCompatibleDC failed"));
         }
         let bmp: HBITMAP = CreateCompatibleBitmap(screen_dc, w, h);
-        if bmp.0 == 0 {
+        if bmp.0.is_null() {
             DeleteDC(mem_dc);
-            ReleaseDC(HWND(0), screen_dc);
+            ReleaseDC(None, screen_dc);
             return Err(redactor.safe_error("OSError", "CreateCompatibleBitmap failed"));
         }
         let old = SelectObject(mem_dc, bmp.into());
-        let ok: BOOL = BitBlt(
+        let ok = BitBlt(
             mem_dc,
             0,
             0,
             w,
             h,
-            screen_dc,
+            Some(screen_dc),
             desktop.left as i32,
             desktop.top as i32,
             SRCCOPY,
         );
-        if !ok.as_bool() {
+        if ok.is_err() {
             SelectObject(mem_dc, old);
             DeleteObject(bmp.into());
             DeleteDC(mem_dc);
-            ReleaseDC(HWND(0), screen_dc);
+            ReleaseDC(None, screen_dc);
             return Err(redactor.safe_error("OSError", "BitBlt failed"));
         }
         // Top-down 32-bit DIB so rows come back in display order.
@@ -314,7 +313,7 @@ fn capture_windows(save_path: &str, redactor: &Redactor) -> Result<(), String> {
                 biHeight: -h,
                 biPlanes: 1,
                 biBitCount: 32,
-                biCompression: BI_RGB,
+                biCompression: BI_RGB.0,
                 ..Default::default()
             },
             ..Default::default()
@@ -332,7 +331,7 @@ fn capture_windows(save_path: &str, redactor: &Redactor) -> Result<(), String> {
         SelectObject(mem_dc, old);
         DeleteObject(bmp.into());
         DeleteDC(mem_dc);
-        ReleaseDC(HWND(0), screen_dc);
+        ReleaseDC(None, screen_dc);
         if lines == 0 {
             return Err(redactor.safe_error("OSError", "GetDIBits failed"));
         }

@@ -20,7 +20,9 @@
 use serde::Deserialize;
 use std::env;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
+#[cfg(unix)]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Prefix of the legacy environment variables. They are no longer read;

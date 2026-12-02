@@ -479,6 +479,7 @@ fn kill_sequence(pid: u32, tracked: bool, redactor: &Redactor) -> Result<(usize,
     }
     #[cfg(not(unix))]
     {
+        let _ = redactor;
         // taskkill without /F asks the tree to exit; with /F forces it.
         let _ = Command::new("taskkill")
             .args(["/T", "/PID", &pid.to_string()])
