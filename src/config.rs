@@ -80,6 +80,7 @@ pub struct SafetyConfig {
     pub network: NetworkSafetyConfig,
     pub download: DownloadSafetyConfig,
     pub shell: ShellSafetyConfig,
+    pub kill: KillSafetyConfig,
 }
 
 /// `[safety.shell] mode`: how `shell_exec` / `start_process` commands run.
@@ -139,6 +140,18 @@ pub struct NetworkSafetyConfig {
     /// and only public addresses are reachable. This skips IP
     /// classification only; scheme/credential/host checks still apply.
     pub allow_private: bool,
+}
+
+/// `[safety.kill]`: `kill_process` target restrictions.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct KillSafetyConfig {
+    /// Allow `kill_process` on PIDs not started via `start_process`.
+    /// Default false: only tracked jobs (identity-verified by start
+    /// time) can be killed. Even when true, PID 1, the server itself,
+    /// and (on Unix) members of the server's process group are always
+    /// refused, and an untracked PID is killed alone, never its tree.
+    pub allow_untracked: bool,
 }
 
 /// `[safety.download]`: `download_file` target restrictions.
@@ -280,6 +293,13 @@ token = "{token}"
 # argv[0] must be in allowed_commands, exec'd directly.
 # "unrestricted" = full sh -c / cmd.exe /C (root-equivalent opt-in).
 # "deny" = shell tools always fail.
+# kill_process may only kill jobs started via start_process (verified
+# by process start time, so a reused PID is never killed). Uncomment
+# to also allow killing other PIDs (alone, never their tree; PID 1,
+# the server itself, and its process group stay refused):
+# [safety.kill]
+# allow_untracked = true
+
 # [safety.shell]
 # mode = "allowlist"
 # allowed_commands = ["ls", "cat", "head", "tail", "grep", "rg", "find", "echo", "pwd", "whoami", "date", "df", "du", "ps", "uname", "hostname", "wc", "sort", "uniq", "cut", "tr", "stat", "file", "which", "mkdir", "touch", "cp", "mv", "seq", "sleep", "true", "false", "test", "basename", "dirname", "realpath", "readlink", "id", "uptime", "free", "lsblk", "ip", "ping"]
@@ -713,6 +733,7 @@ mod tests {
         assert_eq!(cfg.screen_max_pixels, 1_150_000);
         assert!(!cfg.safety.network.allow_private);
         assert!(cfg.safety.download.allowed_hosts.is_empty());
+        assert!(!cfg.safety.kill.allow_untracked);
         assert_eq!(cfg.safety.shell.mode, ShellMode::Allowlist);
         assert!(cfg
             .safety
@@ -755,11 +776,12 @@ mod tests {
         let dir = tmp_dir("safety");
         let cfg = load_toml(
             &dir,
-            "token = \"t\"\n[safety.network]\nallow_private = true\n[safety.download]\nallowed_hosts = [\"example.com\"]\n",
+            "token = \"t\"\n[safety.network]\nallow_private = true\n[safety.download]\nallowed_hosts = [\"example.com\"]\n[safety.kill]\nallow_untracked = true\n",
         )
         .unwrap();
         assert!(cfg.safety.network.allow_private);
         assert_eq!(cfg.safety.download.allowed_hosts, vec!["example.com"]);
+        assert!(cfg.safety.kill.allow_untracked);
         let err = load_toml(
             &dir,
             "token = \"t\"\n[safety.network]\nallow_privte = true\n",

@@ -9,6 +9,18 @@ This file records releases of `pc-control-mcp` from 0.7.0 onward.
 
 ### Added
 
+- `kill_process` kill policy: only jobs started via `start_process`
+  can be killed by default, and only after verifying the live
+  process's start time against the one captured at spawn (registry
+  entries now record it), so a reused PID is never killed — the stale
+  entry is dropped and the job reports as not running. Legacy entries
+  without a start time fail closed with a restart-the-job message.
+  The new `[safety.kill] allow_untracked = true` opt-in allows killing
+  other PIDs alone (never their tree); PID 1, the server itself, and
+  members of the server's process group are always refused. Tracked
+  jobs now spawn in their own process group on Unix. **Breaking:**
+  killing arbitrary PIDs now fails unless `allow_untracked` is set.
+
 - `[safety.shell]` controls for `shell_exec` / `start_process`, default
   `mode = "allowlist"`: no shell, metacharacters rejected, argv[0]
   must be in `allowed_commands` (new read-mostly default list; no

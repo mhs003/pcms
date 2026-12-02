@@ -22,6 +22,18 @@ pub struct ProcEntry {
     pub stdout_path: String,
     pub stderr_path: String,
     pub started_at: String,
+    /// Process start time captured at `start_process` spawn, used to
+    /// detect PID reuse: a live PID whose current start time differs
+    /// is a different process and must never be killed or reported as
+    /// the tracked job. Unix: `/proc/<pid>/stat` field 22
+    /// (`starttime`, clock ticks since boot). Windows: sysinfo
+    /// `start_time()` (seconds since the Unix epoch) — the unit
+    /// differs by platform, but the value is only ever compared
+    /// against a fresh reading on the same platform. `None` for
+    /// entries written before this field existed (legacy registries
+    /// still load); kill fails closed for those.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time_ticks: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -83,14 +95,18 @@ impl ProcessRegistry {
         }
     }
 
-    /// Drop registry entries whose PIDs are dead; re-save only if any entry
-    /// was dropped. Returns the list of dropped PIDs.
+    /// Drop registry entries whose PIDs are dead — or whose PID was
+    /// reused by a different process (start-time mismatch); re-save
+    /// only if any entry was dropped. Legacy entries without a start
+    /// time are kept while their PID is alive (identity unverifiable,
+    /// but output may still be read; kill fails closed for them) and
+    /// dropped once dead. Returns the list of dropped PIDs.
     pub fn gc_dead(&mut self) -> Vec<u32> {
         let dead: Vec<u32> = self
             .entries
-            .keys()
-            .copied()
-            .filter(|pid| !pid_is_alive(*pid))
+            .values()
+            .filter(|e| entry_is_dead(e))
+            .map(|e| e.pid)
             .collect();
         for pid in &dead {
             self.remove(*pid);
@@ -101,6 +117,66 @@ impl ProcessRegistry {
         }
         dead
     }
+}
+
+/// Parse `starttime` (field 22) out of a `/proc/<pid>/stat` line.
+/// Fields after the comm field: comm is parenthesised and may itself
+/// contain spaces and parens, so split after the LAST `)`. The fields
+/// following comm start at field 3 (state), so field 22 is index 19
+/// of the whitespace-split remainder.
+pub fn parse_start_time_ticks(stat: &str) -> Option<u64> {
+    let close = stat.rfind(')')?;
+    stat[close + 1..]
+        .split_whitespace()
+        .nth(19)
+        .and_then(|f| f.parse::<u64>().ok())
+}
+
+/// Current start time of `pid` in the same unit [`ProcEntry`] stores
+/// (see its field docs), or `None` if it cannot be read (process
+/// gone, or — Windows — not in the process table).
+pub fn process_start_time_ticks(pid: u32) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        parse_start_time_ticks(&stat)
+    }
+    #[cfg(not(unix))]
+    {
+        use sysinfo::{Pid, System};
+        let mut sys = System::new();
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        sys.process(Pid::from_u32(pid)).map(|p| p.start_time())
+    }
+}
+
+/// True iff the entry's PID is alive AND its current start time
+/// matches the captured one — i.e. it is still the same process.
+/// Legacy entries (`None`) are never "the same process" by this
+/// check: identity is unverifiable, so kill must fail closed.
+pub fn entry_is_same_process(entry: &ProcEntry) -> bool {
+    pid_is_alive(entry.pid)
+        && entry.start_time_ticks.is_some()
+        && entry.start_time_ticks == process_start_time_ticks(entry.pid)
+}
+
+/// True iff the tracked job should be reported as running: PID alive
+/// and not provably reused. A legacy entry with a live PID counts as
+/// running (its output stays readable; only kill fails closed).
+pub fn entry_is_running(entry: &ProcEntry) -> bool {
+    if !pid_is_alive(entry.pid) {
+        return false;
+    }
+    match entry.start_time_ticks {
+        None => true,
+        Some(ticks) => process_start_time_ticks(entry.pid) == Some(ticks),
+    }
+}
+
+/// True iff GC should drop the entry: PID dead, or alive but reused
+/// (start-time mismatch). Legacy entries drop only when dead.
+fn entry_is_dead(entry: &ProcEntry) -> bool {
+    !entry_is_running(entry)
 }
 
 /// True iff a process with this PID exists, is running, and is not a zombie.
@@ -154,6 +230,7 @@ mod tests {
             stdout_path: String::new(),
             stderr_path: String::new(),
             started_at: "2026-12-01T00:00:00+00:00".to_string(),
+            start_time_ticks: None,
         }
     }
 
@@ -223,6 +300,66 @@ mod tests {
         assert!(pid_is_alive(std::process::id()));
         assert!(!pid_is_alive(999_999_999));
         let _ = std::io::stdout().write_all(b"");
+    }
+
+    #[test]
+    fn parse_start_time_ticks_with_parens_and_spaces_in_comm() {
+        // comm = "weird ) name (x" — contains spaces and both parens.
+        // Fields after comm: state(3) ppid(4) ... starttime is field
+        // 22, i.e. the 20th token after the closing paren.
+        let mut fields: Vec<String> = vec!["S".into(), "1".into()];
+        fields.extend((5..22).map(|n| n.to_string())); // fields 5..=21
+        fields.push("424242".into()); // field 22: starttime
+        fields.push("999".into());
+        let stat = format!("1234 (weird ) name (x) {}", fields.join(" "));
+        assert_eq!(parse_start_time_ticks(&stat), Some(424242));
+        assert_eq!(parse_start_time_ticks("1234 (sleep) S 1 2"), None);
+        assert_eq!(parse_start_time_ticks("no parens here"), None);
+    }
+
+    #[test]
+    fn old_registry_json_without_start_time_loads() {
+        let dir = tmp_state_dir("legacy-json");
+        fs::write(
+            dir.join("procs.json"),
+            r#"{"1234":{"pid":1234,"command":"sleep 20","stdout_path":"","stderr_path":"","started_at":"2026-12-01T00:00:00+00:00"}}"#,
+        )
+        .unwrap();
+        let reg = ProcessRegistry::load(&dir);
+        let e = reg.entries.get(&1234).expect("legacy entry loads");
+        assert_eq!(e.start_time_ticks, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_drops_reused_pid_keeps_matching_and_legacy_live() {
+        let dir = tmp_state_dir("gc-reused");
+        let me = std::process::id();
+        let my_ticks = process_start_time_ticks(me).expect("own start time readable");
+        let mut reg = ProcessRegistry::load(&dir);
+        // Wrong ticks for a live PID: reused -> dropped by GC, and
+        // never reported as the same/running process.
+        let mut wrong = entry(me);
+        wrong.start_time_ticks = Some(my_ticks.wrapping_add(1));
+        assert!(!entry_is_same_process(&wrong));
+        assert!(!entry_is_running(&wrong));
+        reg.insert(wrong);
+        assert_eq!(reg.gc_dead(), vec![me]);
+        assert!(reg.entries.is_empty());
+        // Matching ticks: same process, kept.
+        let mut right = entry(me);
+        right.start_time_ticks = Some(my_ticks);
+        assert!(entry_is_same_process(&right));
+        assert!(entry_is_running(&right));
+        reg.insert(right);
+        assert!(reg.gc_dead().is_empty());
+        // Legacy None with live PID: running for output, kept by GC,
+        // but not identity-verified.
+        reg.insert(entry(me));
+        assert!(entry_is_running(&entry(me)));
+        assert!(!entry_is_same_process(&entry(me)));
+        assert!(reg.gc_dead().is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

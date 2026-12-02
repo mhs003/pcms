@@ -433,6 +433,9 @@ screen_max_pixels = 1150000
 # [safety.download]
 # allowed_hosts = []
 
+# [safety.kill]
+# allow_untracked = false
+#
 # [safety.shell]
 # mode = "allowlist"
 # allowed_commands = ["ls", "cat", "echo"]
@@ -452,6 +455,7 @@ screen_max_pixels = 1150000
 | `screen_max_pixels` | `1150000` | Total pixels of the `take_screenshot` image. `0` disables this limit. |
 | `safety.network.allow_private` | `false` | Allow `download_file` to fetch non-public addresses (loopback, private, link-local, ...). Off = SSRF guard rejects them. |
 | `safety.download.allowed_hosts` | _(empty)_ | Hosts `download_file` may fetch from (exact or subdomain match). Empty allows any host that passes the SSRF guard. |
+| `safety.kill.allow_untracked` | `false` | Allow `kill_process` on PIDs not started via `start_process` (killed alone, never their tree). Off = only tracked, identity-verified jobs can be killed. PID 1, the server itself, and its process group are always refused. |
 | `safety.shell.mode` | `allowlist` | `allowlist`: no shell, metacharacters rejected, argv[0] must be in `allowed_commands`, exec'd directly. `unrestricted`: full `sh -c` / `cmd.exe /C` (root-equivalent). `deny`: shell tools always fail. |
 | `safety.shell.allowed_commands` | _(read-mostly list)_ | Commands allowed in allowlist mode (basename match; empty list denies all). Default: ls, cat, head, tail, grep, rg, find, echo, pwd, whoami, date, df, du, ps, uname, hostname, wc, sort, uniq, cut, tr, stat, file, which, mkdir, touch, cp, mv, seq, sleep, true, false, test, basename, dirname, realpath, readlink, id, uptime, free, lsblk, ip, ping. Network fetchers (curl/wget), interpreters/shells, and git are deliberately excluded. |
 
@@ -632,11 +636,19 @@ root-equivalent credential. Treat it like one either way.
   command returns `{"stdout": "", "stderr": "Timed out", "exit_code": -1,
   "timed_out": true}` (partial output is discarded) and all descendants are
   killed first, then the parent, so a shell's grandchildren do not survive.
-- **`kill_process`: tracked tree vs. untracked single.** A PID started via
-  `start_process` is killed as a whole job tree (all descendants,
-  deepest first, then the process itself). Any other PID is killed alone,
-  never its children. In both cases: SIGTERM, wait up to 5 s, then SIGKILL
-  any survivors (`force_killed: true` iff the SIGKILL path was needed).
+- **`kill_process`: tracked jobs only, identity-verified.** A PID started
+  via `start_process` is killed as a whole job tree (all descendants,
+  deepest first, then the process itself) — but only after verifying the
+  live process's start time matches the one captured at spawn, so a
+  reused PID is never killed (the stale registry entry is dropped
+  instead). Jobs tracked before identity verification existed cannot be
+  verified and are refused with a restart-the-job message. Any other PID
+  is refused unless `[safety.kill] allow_untracked = true`, and then
+  killed alone, never its children. PID 1, the server itself, and
+  members of the server's process group are always refused (tracked jobs
+  run in their own process group). In all kill cases: SIGTERM, wait up
+  to 5 s, then SIGKILL any survivors (`force_killed: true` iff the
+  SIGKILL path was needed).
 - **`download_file` SSRF guard.** Only http/https URLs without embedded
   credentials are fetched; the host must match
   `safety.download.allowed_hosts` when that list is non-empty; and every

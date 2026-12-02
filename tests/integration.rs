@@ -908,6 +908,95 @@ async fn kill_and_poll_unknown_pid_errors() {
     assert_eq!(sc(&r)["error"], "No process with PID 999999999");
 }
 
+/// Spawn a `sleep 30` this test owns. `own_group` puts it in its own
+/// process group (like a tracked job); otherwise it shares the test
+/// process's group — which the server under test also shares.
+#[cfg(unix)]
+fn spawn_sleep(own_group: bool) -> Child {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = Command::new("sleep");
+    cmd.arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if own_group {
+        cmd.process_group(0);
+    }
+    cmd.spawn().expect("spawn sleep")
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn kill_untracked_and_protected_pids_denied() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    // Untracked live PID (own group, so only the untracked rule bites):
+    // denied, and still alive afterwards.
+    let mut untracked = spawn_sleep(true);
+    let r = s.call("kill_process", json!({"pid": untracked.id()})).await;
+    assert!(
+        sc(&r)["error"]
+            .as_str()
+            .unwrap()
+            .contains("not started via"),
+        "untracked kill must be denied: {}",
+        sc(&r)
+    );
+    assert!(
+        untracked.try_wait().unwrap().is_none(),
+        "untracked sleep died"
+    );
+    // Protected PIDs: 1, 0, negative, and the server itself.
+    let server_pid = s.child.as_ref().unwrap().id();
+    for pid in [1i64, 0, -1, server_pid as i64] {
+        let r = s.call("kill_process", json!({"pid": pid})).await;
+        assert!(
+            sc(&r)["error"].as_str().unwrap().contains("Refusing"),
+            "pid {pid} must be refused: {}",
+            sc(&r)
+        );
+    }
+    // A member of the server's process group is refused too.
+    let mut sibling = spawn_sleep(false);
+    let r = s.call("kill_process", json!({"pid": sibling.id()})).await;
+    assert!(
+        sc(&r)["error"].as_str().unwrap().contains("process group"),
+        "server-group member must be refused: {}",
+        sc(&r)
+    );
+    assert!(sibling.try_wait().unwrap().is_none(), "sibling sleep died");
+    // Cleanup: only the sleeps this test spawned.
+    for child in [&mut untracked, &mut sibling] {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn kill_allow_untracked_opt_in_still_protects_server_group() {
+    let mut s = Server::spawn(&["[safety.kill]", "allow_untracked = true"]);
+    s.wait_health().await;
+    // Opt-in: an untracked PID outside the server's group can be killed.
+    let mut untracked = spawn_sleep(true);
+    let r = s.call("kill_process", json!({"pid": untracked.id()})).await;
+    assert_eq!(sc(&r)["killed"], true, "allow_untracked kill: {}", sc(&r));
+    assert!(untracked.wait().is_ok());
+    // But PID 1 and server-group members stay refused.
+    let r = s.call("kill_process", json!({"pid": 1})).await;
+    assert!(sc(&r)["error"].as_str().unwrap().contains("Refusing"));
+    let mut sibling = spawn_sleep(false);
+    let r = s.call("kill_process", json!({"pid": sibling.id()})).await;
+    assert!(
+        sc(&r)["error"].as_str().unwrap().contains("process group"),
+        "server-group member must stay refused: {}",
+        sc(&r)
+    );
+    assert!(sibling.try_wait().unwrap().is_none(), "sibling sleep died");
+    sibling.kill().unwrap();
+    sibling.wait().unwrap();
+}
+
 #[tokio::test]
 async fn download_small_missing_and_cap() {
     let files = FileServer::start();

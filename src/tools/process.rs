@@ -11,7 +11,9 @@
 //! That is a slicing quirk, not an intended semantic; this port clamps
 //! `tail_lines` to `>= 0` and treats 0 as "no lines". Recorded here.
 
-use crate::process_registry::{pid_is_alive, ProcEntry};
+use crate::process_registry::{
+    entry_is_running, pid_is_alive, process_start_time_ticks, ProcEntry,
+};
 use crate::redact::Redactor;
 use crate::server::AppState;
 use crate::tools::{arg_i64, arg_opt_str, arg_str, err_dict, io_error_string, ok_dict, ToolResult};
@@ -34,6 +36,30 @@ fn handles() -> &'static Mutex<HashMap<u32, Child>> {
 }
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// True iff `pid` is in this server's own process group (Unix).
+/// `start_process` jobs are spawned in their own process group, so a
+/// tracked job tree is never in the server's group; anything that is
+/// (the server's siblings, its launcher, a crafted registry entry)
+/// must never be signalled. Windows has no process groups in this
+/// sense: self + tracked-only is the protection there.
+#[cfg(unix)]
+fn pid_in_own_process_group(pid: u32) -> bool {
+    let pgid = unsafe { libc::getpgid(pid as libc::pid_t) };
+    pgid > 0 && pgid == unsafe { libc::getpgrp() }
+}
+
+#[cfg(not(unix))]
+fn pid_in_own_process_group(_pid: u32) -> bool {
+    false
+}
+
+/// A PID that must never be signalled as part of a tracked tree:
+/// PID 1 / below, the server itself, or a member of the server's
+/// process group.
+fn protected_target(pid: u32) -> bool {
+    pid <= 1 || pid == std::process::id() || pid_in_own_process_group(pid)
+}
 
 /// All descendant PIDs of `pid` (children, grandchildren, ...), deepest
 /// last. Unix reads `/proc/*/stat` (ppid is the field after the comm
@@ -128,7 +154,14 @@ pub(crate) fn signal_pid(pid: u32, sig: libc::c_int) -> Result<(), std::io::Erro
 pub(crate) fn kill_tree_sigkill(pid: u32) {
     #[cfg(unix)]
     {
-        let mut targets = descendant_pids(pid);
+        // Exclude the server itself / PID 1 defensively. Not the
+        // process-group filter: shell_exec children share the
+        // server's group, and this path only ever targets a tree
+        // this server spawned for one shell_exec call.
+        let mut targets: Vec<u32> = descendant_pids(pid)
+            .into_iter()
+            .filter(|p| *p > 1 && *p != std::process::id())
+            .collect();
         targets.reverse();
         targets.push(pid);
         for p in targets {
@@ -252,12 +285,25 @@ pub async fn start_process(args: &Value, state: &AppState) -> ToolResult {
             Err(e) => return Err(io_error_string(&redactor, &e, None)),
         };
         cmd.stdout(out_stdio).stderr(err_stdio);
+        // Own process group (Unix): the job tree is then never in the
+        // server's group, which is what lets kill_process refuse
+        // server-group members outright without refusing its own jobs.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         // Parent closes its copies right after spawn (child inherits the
         // descriptors); the File values drop at the end of this closure.
         drop(out_file);
         drop(err_file);
         match cmd.spawn() {
-            Ok(child) => Ok((child.id(), out_path, err_path, child)),
+            Ok(child) => {
+                // Capture identity immediately: start time + PID pins
+                // this exact process against later PID reuse.
+                let ticks = process_start_time_ticks(child.id());
+                Ok((child.id(), out_path, err_path, child, ticks))
+            }
             Err(e) => {
                 let _ = std::fs::remove_file(&out_path);
                 let _ = std::fs::remove_file(&err_path);
@@ -280,7 +326,7 @@ pub async fn start_process(args: &Value, state: &AppState) -> ToolResult {
     .await
     .map_err(|e| crate::tools::ToolError(format!("start_process failed: {e}")))?;
 
-    let (pid, out_path, err_path, child) = match spawned {
+    let (pid, out_path, err_path, child, start_time_ticks) = match spawned {
         Ok(v) => v,
         Err(msg) => return err_dict(msg),
     };
@@ -294,6 +340,7 @@ pub async fn start_process(args: &Value, state: &AppState) -> ToolResult {
         stdout_path: out_path.to_string_lossy().into_owned(),
         stderr_path: err_path.to_string_lossy().into_owned(),
         started_at: utc_now_iso(),
+        start_time_ticks,
     };
     {
         let mut reg = state.registry.lock().await;
@@ -382,7 +429,8 @@ pub async fn get_process_output(args: &Value, state: &AppState) -> ToolResult {
             }
         }
     };
-    let running = pid_is_alive(pid);
+    // Running = alive and not a reused PID (start-time mismatch).
+    let running = entry_is_running(&entry);
     // exit_code: only from the in-memory handle, and only once the process
     // is no longer running (spec §5.7). After a restart there is no handle,
     // so exit_code stays null forever.
@@ -430,32 +478,162 @@ pub async fn get_process_output(args: &Value, state: &AppState) -> ToolResult {
     ok_dict(result)
 }
 
+/// What `kill_process` may do with a target, decided purely from
+/// already-gathered facts so the policy is unit-testable without
+/// signalling anything.
+#[derive(Debug, PartialEq, Eq)]
+enum KillDecision {
+    /// Tracked, identity-verified job: kill its whole tree.
+    KillTree,
+    /// Untracked but explicitly allowed: kill this PID alone.
+    KillSingle,
+    /// Refuse; keep any registry entry.
+    Deny(String),
+    /// Refuse and drop the registry entry (PID reused / stale).
+    DropEntryDeny(String),
+    /// No such (live) process; drop any stale entry.
+    NoSuchProcess,
+}
+
+/// Kill policy (fail closed):
+/// - PID <= 1, the server itself, and (Unix) members of the server's
+///   process group are always refused, tracked or not, even with
+///   `allow_untracked`.
+/// - Tracked jobs are killed as a tree only when the live process's
+///   start time matches the captured one. A mismatch means the job
+///   exited and the PID was reused: refuse and drop the entry. A
+///   legacy entry without a start time cannot be verified: refuse
+///   (restart the job) and keep the entry so output stays readable.
+/// - Untracked PIDs are refused unless `[safety.kill]
+///   allow_untracked = true`, and then killed alone, never as a tree.
+fn kill_decision(
+    pid_arg: i64,
+    own_pid: u32,
+    entry: Option<&ProcEntry>,
+    alive: bool,
+    current_ticks: Option<u64>,
+    in_own_pgrp: bool,
+    allow_untracked: bool,
+) -> KillDecision {
+    if pid_arg <= 1 {
+        return KillDecision::Deny(format!(
+            "Refusing to kill PID {pid_arg}: PID 1 and below are never killable"
+        ));
+    }
+    let pid = pid_arg as u32;
+    if pid == own_pid {
+        return KillDecision::Deny(format!(
+            "Refusing to kill PID {pid}: that is the pcms server itself"
+        ));
+    }
+    if !alive {
+        return KillDecision::NoSuchProcess;
+    }
+    match entry {
+        Some(e) => {
+            match e.start_time_ticks {
+                None => {
+                    return KillDecision::Deny(format!(
+                        "Refusing to kill PID {pid}: this job was tracked before \
+                         process-identity verification existed, so it cannot be \
+                         verified that this PID is still the tracked job (it may \
+                         have been reused). Restart the job via start_process to \
+                         kill it safely."
+                    ));
+                }
+                Some(ticks) => match current_ticks {
+                    Some(now) if now == ticks => {}
+                    Some(_) => {
+                        return KillDecision::DropEntryDeny(format!(
+                            "Refusing to kill PID {pid}: the tracked job has \
+                             exited and its PID was reused by a different \
+                             process; dropping the stale registry entry."
+                        ));
+                    }
+                    None => {
+                        return KillDecision::Deny(format!(
+                            "Refusing to kill PID {pid}: its identity could \
+                             not be verified."
+                        ));
+                    }
+                },
+            }
+            if in_own_pgrp {
+                return KillDecision::Deny(format!(
+                    "Refusing to kill PID {pid}: it is in the pcms server's \
+                     process group"
+                ));
+            }
+            KillDecision::KillTree
+        }
+        None => {
+            if in_own_pgrp {
+                return KillDecision::Deny(format!(
+                    "Refusing to kill PID {pid}: it is in the pcms server's \
+                     process group"
+                ));
+            }
+            if !allow_untracked {
+                return KillDecision::Deny(format!(
+                    "Refusing to kill PID {pid}: it was not started via \
+                     start_process. Set [safety.kill] allow_untracked = true \
+                     in conf.toml to allow killing untracked PIDs."
+                ));
+            }
+            KillDecision::KillSingle
+        }
+    }
+}
+
 pub async fn kill_process(args: &Value, state: &AppState) -> ToolResult {
     let pid_arg = arg_i64(args, "pid", 0);
-    let pid: u32 = match u32::try_from(pid_arg) {
-        Ok(p) => p,
-        Err(_) => {
-            // A negative (or huge) PID names no process; Python's
-            // psutil.Process raises NoSuchProcess for it.
-            return err_dict(format!("No process with PID {pid_arg}"));
+    if pid_arg > u32::MAX as i64 {
+        return err_dict(format!("No process with PID {pid_arg}"));
+    }
+    let pid = pid_arg.max(0) as u32;
+    let entry = {
+        let reg = state.registry.lock().await;
+        reg.entries.get(&pid).cloned()
+    };
+    let alive = pid > 1 && pid_is_alive(pid);
+    let current_ticks = if alive {
+        process_start_time_ticks(pid)
+    } else {
+        None
+    };
+    let decision = kill_decision(
+        pid_arg,
+        std::process::id(),
+        entry.as_ref(),
+        alive,
+        current_ticks,
+        pid > 1 && pid_in_own_process_group(pid),
+        state.config.safety.kill.allow_untracked,
+    );
+    let tree = match decision {
+        KillDecision::KillTree => true,
+        KillDecision::KillSingle => false,
+        KillDecision::Deny(msg) => return err_dict(msg),
+        KillDecision::DropEntryDeny(msg) => {
+            let mut reg = state.registry.lock().await;
+            reg.remove(pid);
+            persist_failure(state, &reg);
+            return err_dict(msg);
+        }
+        KillDecision::NoSuchProcess => {
+            // Unknown/dead PID: drop any stale registry entry and
+            // re-save (spec §5.8, preserved).
+            let mut reg = state.registry.lock().await;
+            reg.remove(pid);
+            persist_failure(state, &reg);
+            return err_dict(format!("No process with PID {pid}"));
         }
     };
-    let tracked = {
-        let reg = state.registry.lock().await;
-        reg.entries.contains_key(&pid)
-    };
-    if !pid_is_alive(pid) {
-        // Unknown PID: drop any stale registry entry and re-save (spec §5.8).
-        let mut reg = state.registry.lock().await;
-        reg.remove(pid);
-        persist_failure(state, &reg);
-        return err_dict(format!("No process with PID {pid}"));
-    }
     let redactor: Arc<Redactor> = state.redactor.clone();
     let outcome = tokio::task::spawn_blocking(move || -> Result<(usize, bool), String> {
         // Terminate all targets, wait 5 s, SIGKILL the survivors, wait
         // 5 s more. force_killed = any alive after the first wait.
-        kill_sequence(pid, tracked, &redactor)
+        kill_sequence(pid, tree, &redactor)
     })
     .await
     .map_err(|e| crate::tools::ToolError(format!("kill_process failed: {e}")))?;
@@ -463,9 +641,9 @@ pub async fn kill_process(args: &Value, state: &AppState) -> ToolResult {
         Ok(v) => v,
         Err(msg) => return err_dict(msg),
     };
-    // Registry cleanup on success, whether or not the PID was tracked
-    // (dropping an untracked PID is a no-op). Also drop the in-memory
-    // handle, reaping the child so no zombie is left behind.
+    // Registry cleanup on success (dropping an untracked PID is a
+    // no-op). Also drop the in-memory handle, reaping the child so no
+    // zombie is left behind.
     {
         let mut reg = state.registry.lock().await;
         reg.remove(pid);
@@ -488,11 +666,18 @@ pub async fn kill_process(args: &Value, state: &AppState) -> ToolResult {
 
 /// The terminate → wait 5 s → kill survivors → wait 5 s sequence (spec
 /// §5.8). Returns `(processes, force_killed)` where `processes` is the
-/// size of the target-list snapshot. On Unix this uses SIGTERM/SIGKILL;
-/// on Windows `taskkill` without/with `/F`.
-fn kill_sequence(pid: u32, tracked: bool, redactor: &Redactor) -> Result<(usize, bool), String> {
-    let targets: Vec<u32> = if tracked {
-        let mut desc = descendant_pids(pid);
+/// size of the target-list snapshot. `tree` is true only for a
+/// tracked, identity-verified job: its descendants (deepest first,
+/// excluding PID 1, the server, and server-process-group members)
+/// plus itself. An allowed untracked PID is targeted alone. On Unix
+/// this uses SIGTERM/SIGKILL; on Windows `taskkill` without/with
+/// `/F`, and `/T` (tree) only for tracked jobs.
+fn kill_sequence(pid: u32, tree: bool, redactor: &Redactor) -> Result<(usize, bool), String> {
+    let targets: Vec<u32> = if tree {
+        let mut desc: Vec<u32> = descendant_pids(pid)
+            .into_iter()
+            .filter(|p| !protected_target(*p))
+            .collect();
         desc.reverse();
         desc.push(pid);
         desc
@@ -522,17 +707,27 @@ fn kill_sequence(pid: u32, tracked: bool, redactor: &Redactor) -> Result<(usize,
     #[cfg(not(unix))]
     {
         let _ = redactor;
-        // taskkill without /F asks the tree to exit; with /F forces it.
-        let _ = Command::new("taskkill")
-            .args(["/T", "/PID", &pid.to_string()])
+        // taskkill without /F asks the target to exit; with /F forces
+        // it. /T (whole tree) only for tracked jobs.
+        let mut cmd = Command::new("taskkill");
+        if tree {
+            cmd.arg("/T");
+        }
+        let _ = cmd
+            .args(["/PID", &pid.to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
         let alive = wait_for_death(&targets, Duration::from_secs(5));
         let force_killed = !alive.is_empty();
         if force_killed {
-            let _ = Command::new("taskkill")
-                .args(["/F", "/T", "/PID", &pid.to_string()])
+            let mut cmd = Command::new("taskkill");
+            cmd.arg("/F");
+            if tree {
+                cmd.arg("/T");
+            }
+            let _ = cmd
+                .args(["/PID", &pid.to_string()])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
@@ -548,6 +743,69 @@ mod tests {
 
     fn redactor() -> Redactor {
         Redactor::new("/home/test", "/srv", "")
+    }
+
+    fn entry_with_ticks(pid: u32, ticks: Option<u64>) -> ProcEntry {
+        ProcEntry {
+            pid,
+            command: "sleep 20".to_string(),
+            stdout_path: String::new(),
+            stderr_path: String::new(),
+            started_at: "2026-12-01T00:00:00+00:00".to_string(),
+            start_time_ticks: ticks,
+        }
+    }
+
+    #[test]
+    fn kill_decision_policy() {
+        let own = 4242;
+        // Protected PIDs always refused, even allow_untracked.
+        for pid in [-1i64, 0, 1] {
+            assert!(matches!(
+                kill_decision(pid, own, None, true, None, false, true),
+                KillDecision::Deny(_)
+            ));
+        }
+        assert!(matches!(
+            kill_decision(own as i64, own, None, true, None, false, true),
+            KillDecision::Deny(_)
+        ));
+        // Server process-group member refused even when allowed.
+        assert!(matches!(
+            kill_decision(777, own, None, true, None, true, true),
+            KillDecision::Deny(_)
+        ));
+        // Untracked: refused by default, single kill when allowed.
+        assert!(matches!(
+            kill_decision(777, own, None, true, None, false, false),
+            KillDecision::Deny(_)
+        ));
+        assert_eq!(
+            kill_decision(777, own, None, true, None, false, true),
+            KillDecision::KillSingle
+        );
+        // Dead: no such process (stale-entry cleanup path).
+        assert_eq!(
+            kill_decision(777, own, None, false, None, false, false),
+            KillDecision::NoSuchProcess
+        );
+        // Tracked + matching ticks: tree kill.
+        let e = entry_with_ticks(777, Some(100));
+        assert_eq!(
+            kill_decision(777, own, Some(&e), true, Some(100), false, false),
+            KillDecision::KillTree
+        );
+        // Tracked + wrong ticks: PID reused, refuse and drop entry.
+        assert!(matches!(
+            kill_decision(777, own, Some(&e), true, Some(101), false, false),
+            KillDecision::DropEntryDeny(_)
+        ));
+        // Legacy entry: fail closed with a restart message, keep entry.
+        let legacy = entry_with_ticks(777, None);
+        match kill_decision(777, own, Some(&legacy), true, Some(100), false, false) {
+            KillDecision::Deny(msg) => assert!(msg.contains("Restart the job"), "{msg}"),
+            other => panic!("legacy entry must be denied, got {other:?}"),
+        }
     }
 
     fn temp_output(tag: &str, content: &str) -> PathBuf {

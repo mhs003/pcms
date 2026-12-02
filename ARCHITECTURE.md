@@ -176,12 +176,22 @@ corrupt JSON loads as an empty registry.
   every tracked job), and writing `procs.json` in place (a crash
   mid-write would corrupt it).
 
-Kill semantics: `kill_process` on a tracked PID kills the whole tree
-(descendants deepest-first, then the root: SIGTERM, wait 5 s, SIGKILL
-survivors, wait 5 s); on an untracked PID it kills only that PID.
+Kill semantics: `kill_process` kills only tracked jobs by default.
+Each registry entry records the process start time captured at spawn
+(Unix: `/proc/<pid>/stat` field 22; Windows: sysinfo `start_time()`,
+different unit, only ever compared on the same platform; legacy
+entries without it load but fail closed for kill). A tracked PID
+whose live start time differs was reused: kill is refused, the entry
+dropped, and `get_process_output` / registry GC treat it as dead.
+Verified tracked jobs die as a whole tree (descendants deepest-first,
+excluding PID 1, the server, and server-process-group members — jobs
+spawn in their own process group — then the root: SIGTERM, wait 5 s,
+SIGKILL survivors, wait 5 s). Untracked PIDs are refused unless
+`[safety.kill] allow_untracked = true`, and then killed alone. PID 1,
+the server itself, and its process group are always refused.
 `shell_exec` on timeout kills the whole tree with SIGKILL and
 discards partial output. On Windows the tree kill is `taskkill /T`
-(`/F` for the force path).
+(`/F` for the force path), `/T` only for tracked jobs.
 
 ### 6. Platform backends (Linux / Windows, cfg-gated)
 
@@ -298,7 +308,8 @@ It holds every setting — `token` (required), `host`, `port`,
 `max_write_bytes`, `max_download_bytes`, `screen_max_edge`,
 `screen_max_pixels`, and the `[safety.*]` tables
 (`[safety.network] allow_private`, `[safety.download] allowed_hosts`,
-`[safety.shell] mode` / `allowed_commands`)
+`[safety.shell] mode` / `allowed_commands`,
+`[safety.kill] allow_untracked`)
 — with the same names and defaults as before, in
 TOML form (see the README for the full example). Missing keys take the
 built-in defaults; unknown keys are rejected so a typo fails loudly
