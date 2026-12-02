@@ -580,11 +580,11 @@ referenced the project directory's `.env` file and must be replaced.
   server-sent-event streams. Clients send
   `Accept: application/json, text/event-stream` and
   `Content-Type: application/json`.
-- **JSON-RPC methods:** `initialize` (handshake), `tools/list` (the 15
+- **JSON-RPC methods:** `initialize` (handshake), `tools/list` (the 23
   tools with their JSON schemas), `tools/call` (invoke one tool by name
   with `arguments`), `ping` (liveness), and `notifications/initialized`
   (accepted and ignored).
-- **Results:** the 14 dict-returning tools return structured content (the
+- **Results:** the 22 dict-returning tools return structured content (the
   dict as JSON). `take_screenshot` is the exception: it returns content
   blocks — one JPEG image block plus one JSON text block — and a plain
   `{"error": ...}` dict on error, so clients must handle both shapes.
