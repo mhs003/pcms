@@ -1,4 +1,4 @@
-//! `pc-control-mcp` — single-binary MCP server (`pcms`).
+//! `pcms` — single-binary MCP server.
 //!
 //! Single binary crate: library modules here, thin binary in `main.rs`.
 //! Transport is hand-rolled JSON-RPC 2.0 over axum (NOT the rmcp crate):
@@ -20,7 +20,7 @@ pub mod server;
 pub mod tools;
 
 /// MCP server name, also the `/health` `server` field.
-pub const SERVER_NAME: &str = "pc-control-mcp";
+pub const SERVER_NAME: &str = "pcms";
 /// Server version, reported by `/health` and `system_info`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

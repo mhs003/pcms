@@ -3,7 +3,7 @@
 All notable changes to this project will be documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-This file records releases of `pc-control-mcp` from 0.7.0 onward.
+This file records releases of `pcms` from 0.7.0 onward.
 
 ## [Unreleased]
 
@@ -276,14 +276,13 @@ Initial release.
   the unit file in place. `pcms` only hints at lingering, never changes
   it (see the README).
 - MCP server name and `/health` `server` field are
-  `pc-control-mcp`; version `0.7.0` (shown by `/health` and by
+  `pcms`; version `0.7.0` (shown by `/health` and by
   `system_info`'s `server_version` field; `pcms --version` prints
   `pcms 0.7.0`).
 
 ### Changed
 
-- The project is `pc-control-mcp`; the binary
-  is named `pcms` (not `pc-control-mcp`).
+- The project and binary are named `pcms`.
 - There is no shell-script launcher: the `pcms` CLI is the only launcher.
   The PID-ownership guard is keyed to the binary: a PID counts as this
   server only if it is alive, its process name is `pcms`, and its command

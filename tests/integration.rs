@@ -397,7 +397,7 @@ async fn health_ok_without_auth() {
     assert_eq!(resp.status(), 200);
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["status"], "ok");
-    assert_eq!(body["server"], "pc-control-mcp");
+    assert_eq!(body["server"], "pcms");
     assert_eq!(body["version"], pcms::VERSION);
 }
 
@@ -510,7 +510,7 @@ async fn tools_list_returns_all_twenty_three() {
         )
         .await;
     assert_eq!(status, 200);
-    assert_eq!(body["result"]["serverInfo"]["name"], "pc-control-mcp");
+    assert_eq!(body["result"]["serverInfo"]["name"], "pcms");
     let (status, body) = s
         .mcp_raw(
             json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),

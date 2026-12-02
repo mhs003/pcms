@@ -49,7 +49,7 @@ pub const PLACEHOLDER_TOKEN: &str = "change-me-to-a-long-random-string";
 
 /// `pcms` — expose a PC's capabilities as MCP tools over streamable HTTP.
 #[derive(Parser)]
-#[command(name = "pcms", version, about = "pc-control-mcp server CLI")]
+#[command(name = "pcms", version, about = "pcms server CLI")]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,
@@ -545,7 +545,7 @@ async fn cmd_start(cfg: &Config) -> ExitCode {
     let pids = find_server_pids(cfg);
     if let Some(first) = pids.first() {
         if health_ok(cfg).await {
-            println!("pc-control-mcp is already running (pid {first}) at {url}");
+            println!("pcms is already running (pid {first}) at {url}");
             println!("  logs:    pcms logs");
             println!("  stop:    pcms stop");
             return ExitCode::SUCCESS;
@@ -555,7 +555,7 @@ async fn cmd_start(cfg: &Config) -> ExitCode {
         ));
     }
     if health_ok(cfg).await {
-        println!("A pc-control-mcp server is already responding at {url}");
+        println!("A pcms server is already responding at {url}");
         println!("It was not started by this command (no pid file).");
         return ExitCode::SUCCESS;
     }
@@ -583,7 +583,7 @@ async fn cmd_start(cfg: &Config) -> ExitCode {
     if fs::metadata(&run).map(|m| m.len()).unwrap_or(0) > crate::logging::MAX_LOG_BYTES {
         crate::logging::rotate_file(&run);
     }
-    println!("Starting pc-control-mcp ...");
+    println!("Starting pcms ...");
 
     // Detached launch: own process group (setsid-equivalent for group-kill
     // purposes; DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP on Windows),
@@ -669,7 +669,7 @@ async fn cmd_start(cfg: &Config) -> ExitCode {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     if up {
-        println!("pc-control-mcp is running (pid {pid}) at {url}");
+        println!("pcms is running (pid {pid}) at {url}");
         println!("  logs:    pcms logs");
         println!("  status:  pcms status");
         println!("  stop:    pcms stop");
@@ -710,11 +710,11 @@ async fn cmd_status(cfg: &Config) -> ExitCode {
     if let Some(pid) = read_pid_file(cfg) {
         if is_our_pid(pid, &own_binary_path(), &cfg.state_dir) {
             if health_ok(cfg).await {
-                println!("pc-control-mcp is running (pid {pid}) at {url}");
+                println!("pcms is running (pid {pid}) at {url}");
                 println!("  {posture}");
                 return ExitCode::SUCCESS;
             }
-            println!("pc-control-mcp process {pid} exists but /health is not responding");
+            println!("pcms process {pid} exists but /health is not responding");
             println!("  log: {}", run_log(cfg).display());
             println!("  {posture}");
             return ExitCode::from(1);
@@ -722,14 +722,14 @@ async fn cmd_status(cfg: &Config) -> ExitCode {
     }
     remove_pid_file(cfg);
     if health_ok(cfg).await {
-        println!("pc-control-mcp is responding at {url} (not started by pcms)");
+        println!("A pcms server is responding at {url} (not started by this CLI)");
         println!("  {posture}");
         println!(
-            "  note: posture is from this config file; the responding server was not started by pcms and may use different settings"
+            "  note: posture is from this config file; the responding server was not started by this CLI and may use different settings"
         );
         return ExitCode::SUCCESS;
     }
-    println!("pc-control-mcp is stopped");
+    println!("pcms is stopped");
     println!("  {posture}");
     ExitCode::from(3)
 }
@@ -816,7 +816,7 @@ async fn cmd_stop(cfg: &Config) -> ExitCode {
     let pids = find_server_pids(cfg);
     if pids.is_empty() {
         remove_pid_file(cfg);
-        println!("pc-control-mcp is already stopped");
+        println!("pcms is already stopped");
         return ExitCode::SUCCESS;
     }
     let joined = pids
@@ -824,7 +824,7 @@ async fn cmd_stop(cfg: &Config) -> ExitCode {
         .map(|p| p.to_string())
         .collect::<Vec<_>>()
         .join(" ");
-    println!("Stopping pc-control-mcp (pid {joined}) ...");
+    println!("Stopping pcms (pid {joined}) ...");
     #[cfg(unix)]
     for pid in &pids {
         signal_pid(*pid, libc::SIGTERM);
@@ -865,7 +865,7 @@ async fn cmd_stop(cfg: &Config) -> ExitCode {
         }
     }
     remove_pid_file(cfg);
-    println!("pc-control-mcp stopped");
+    println!("pcms stopped");
     ExitCode::SUCCESS
 }
 
@@ -1082,7 +1082,7 @@ fn windows_task_xml(exe: &str, state_dir: &Path) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
          <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
-         <RegistrationInfo><Description>pc-control-mcp server</Description></RegistrationInfo>\n\
+         <RegistrationInfo><Description>pcms server</Description></RegistrationInfo>\n\
          <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>\n\
          <Principals><Principal id=\"Author\"><LogonType>InteractiveToken</LogonType>\
          <RunLevel>LeastPrivilege</RunLevel></Principal></Principals>\n\
@@ -1286,7 +1286,7 @@ fn cmd_enable_systemd(cfg: &Config, now: bool) -> ExitCode {
     // PID-ownership guard checks — without it, `pcms status`/`stop`
     // would not recognise the service-started server as ours.
     let content = format!(
-        "[Unit]\nDescription=pc-control-mcp server\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nWorkingDirectory={}\nExecStart={} serve\nRestart=on-failure\nRestartSec=5s\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=pcms server\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nWorkingDirectory={}\nExecStart={} serve\nRestart=on-failure\nRestartSec=5s\n\n[Install]\nWantedBy=default.target\n",
         cfg.state_dir.display(),
         binary
     );

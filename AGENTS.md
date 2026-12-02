@@ -1,4 +1,4 @@
-# AGENTS.md — pc-control-mcp (`pcms`)
+# AGENTS.md
 
 Rules for anyone (human or agent) working in this repo. Follow them exactly;
 do not improvise around the safety invariants.

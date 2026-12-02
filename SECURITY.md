@@ -37,7 +37,7 @@ it anywhere.
   returned verbatim, so never put a secret in a command string or
   a file a client can read. Rotate with `pcms rotate-token`.
 - **`/health` is unauthenticated by design** and reveals only
-  `{"status": "ok", "server": "pc-control-mcp", "version": ...}`.
+  `{"status": "ok", "server": "pcms", "version": ...}`.
   Every other route requires `Authorization: Bearer <token>`
   (constant-time comparison). Failed auth is rate-limited per
   client IP (`auth_failure_limit`, default 20 per 60 s; behind a

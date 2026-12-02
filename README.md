@@ -32,8 +32,8 @@ restarts it — you re-run `pcms start`. Start-on-login is opt-in via
 
 - Single binary: the server is one Rust binary, `pcms`, built with
   `cargo build --release`.
-- Names: the product is `pcms`; the binary is `pcms`; the MCP server name and the `/health` `server`
-  field are `pc-control-mcp`; version is `0.9.0`.
+- Names: the product, binary, MCP server name, and `/health` `server`
+  field are all `pcms`; version is `0.9.0`.
 - Launcher: there is no daemon, no `install.sh`, and no shipped
   autostart file. The **only** launcher is the `pcms`
   CLI built into the binary itself: `pcms start` runs a temporary
@@ -50,7 +50,7 @@ restarts it — you re-run `pcms start`. Start-on-login is opt-in via
 - All `conf.toml` keys and defaults (see [Configuration](#configuration)).
 - Auth: `Authorization: Bearer <token>` on every route except `/health`,
   constant-time comparison, HTTP 401 `{"error": "Unauthorized"}` otherwise.
-- `/health` response shape: `{"status": "ok", "server": "pc-control-mcp",
+- `/health` response shape: `{"status": "ok", "server": "pcms",
   "version": "0.9.0"}`.
 - Error sanitisation (token / home directory / server directory redaction,
   500-character cap) and every resource cap and default.
@@ -133,7 +133,7 @@ current image are rejected with an error like
 
 ```bash
 git clone <this-repo>
-cd pc-control-mcp
+cd pcms
 cargo build --release
 ./target/release/pcms init
 ```
@@ -382,7 +382,7 @@ runtime paths have not yet been exercised on a real Windows machine.
 
 ```bash
 curl http://localhost:18765/health
-# {"status":"ok","server":"pc-control-mcp","version":"0.9.0"}
+# {"status":"ok","server":"pcms","version":"0.9.0"}
 ```
 
 (The example uses port `18765`; the default port is `8765`. Substitute your
@@ -598,7 +598,7 @@ referenced the project directory's `.env` file and must be replaced.
   `Authorization: Bearer <token>` (see [Security](#security)).
 - **`/health`:** `GET /health`, no authentication, HTTP 200,
   `Content-Type: application/json`, body exactly
-  `{"status": "ok", "server": "pc-control-mcp", "version": "0.9.0"}`.
+  `{"status": "ok", "server": "pcms", "version": "0.9.0"}`.
   It is the sole readiness signal used by `pcms start`.
 - **No TLS** in the server itself; TLS is expected from a reverse proxy if
   ever needed. The server binds one listener.
