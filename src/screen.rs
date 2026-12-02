@@ -84,6 +84,25 @@ pub fn to_desktop(x: i64, y: i64, desktop: Desktop, scale: f64) -> Result<(i64, 
     Ok((desktop.left + dx, desktop.top + dy))
 }
 
+/// Reject image points that cannot be inside any screenshot, without
+/// touching a display: negative coordinates are always outside, and when
+/// `max_edge > 0` neither image dimension can exceed `max_edge`, so a
+/// coordinate `>= max_edge` is always outside too. A non-positive
+/// `max_edge` means "no limit" (matching [`scale_for`]), so only the
+/// negative check applies then. Points that pass here are still checked
+/// exactly against the live image size by [`to_desktop`]; this only lets
+/// callers fail fast, headless, with the same outside-screenshot message.
+pub fn check_point_possibly_inside(x: i64, y: i64, max_edge: i64) -> Result<(), String> {
+    if x < 0 || y < 0 || (max_edge > 0 && (x >= max_edge || y >= max_edge)) {
+        return Err(if max_edge > 0 {
+            format!("({x}, {y}) is outside the {max_edge}x{max_edge} screenshot")
+        } else {
+            format!("({x}, {y}) is outside the screenshot")
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,6 +183,33 @@ mod tests {
             assert_eq!(
                 to_desktop(x, y, desktop, scale),
                 Err(format!("({x}, {y}) is outside the 1568x630 screenshot"))
+            );
+        }
+    }
+
+    #[test]
+    fn precheck_rejects_points_outside_any_screenshot() {
+        for (x, y) in [(-1, 0), (0, -1), (1568, 0), (0, 1568), (100000, 0)] {
+            assert_eq!(
+                check_point_possibly_inside(x, y, MAX_EDGE),
+                Err(format!("({x}, {y}) is outside the 1568x1568 screenshot"))
+            );
+        }
+        // Boundary and interior points pass; the exact live check decides.
+        assert_eq!(check_point_possibly_inside(0, 0, MAX_EDGE), Ok(()));
+        assert_eq!(check_point_possibly_inside(1567, 1567, MAX_EDGE), Ok(()));
+    }
+
+    #[test]
+    fn precheck_without_max_edge_only_rejects_negatives() {
+        for max_edge in [0, -1] {
+            assert_eq!(
+                check_point_possibly_inside(100000, 100000, max_edge),
+                Ok(())
+            );
+            assert_eq!(
+                check_point_possibly_inside(-1, 0, max_edge),
+                Err("(-1, 0) is outside the screenshot".to_string())
             );
         }
     }

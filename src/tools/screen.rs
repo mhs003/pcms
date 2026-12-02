@@ -21,7 +21,7 @@
 //! Windows passes it as-is (no extra ×120 — enigo does that internally).
 
 use crate::redact::Redactor;
-use crate::screen::{image_size, scale_for, to_desktop, Desktop};
+use crate::screen::{check_point_possibly_inside, image_size, scale_for, to_desktop, Desktop};
 use crate::server::AppState;
 use crate::tools::{
     arg_f64, arg_i64, arg_opt_str, arg_str, err_dict, io_error_string, ok_dict, ToolOutcome,
@@ -85,6 +85,10 @@ fn desktop_geometry_with(redactor: &Redactor) -> Result<Desktop, String> {
 /// the configured limits. The bounds-check error is exactly Python's
 /// `ValueError: (<x>, <y>) is outside the <W>x<H> screenshot`.
 fn to_desktop_live(state: &AppState, x: i64, y: i64) -> Result<(i64, i64), String> {
+    // Fail fast on points outside any possible screenshot, before
+    // connecting to a display (so validation also works headless).
+    check_point_possibly_inside(x, y, state.config.screen_max_edge)
+        .map_err(|m| state.redactor.safe_error("ValueError", &m))?;
     let desktop = desktop_geometry(state)?;
     let scale = scale_for(
         desktop,
