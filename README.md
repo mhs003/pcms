@@ -17,8 +17,11 @@ server — a reboot or logout ends it, and if the server crashes nothing
 restarts it — you re-run `pcms start`. Start-on-login is opt-in via
 `pcms enable` (see [Running the server](#running-the-server)).
 
-> ⚠️ **`shell_exec` runs arbitrary commands on the host as the user that
-> started the server.** The bearer token is a root-equivalent credential.
+> ⚠️ **The bearer token is a powerful credential.** By default
+> `shell_exec` runs only allowlisted commands with no shell, but the
+> file and UI tools are still broad, and
+> `[safety.shell] mode = "unrestricted"` makes the token
+> root-equivalent on the host.
 > See [Security](#security) before exposing the server. Intended for
 > tailnet/LAN use behind a strong token — never expose it directly to the
 > public internet.
@@ -716,9 +719,10 @@ root-equivalent credential. Treat it like one either way.
   configured token in constant time. The header must start with exactly
   `Bearer ` (capital B, one trailing space); anything else — missing
   header, `Basic ...`, lowercase `bearer ...`, `Bearer` with no token — is
-  rejected. There is no other auth mechanism, no per-tool authorisation, no
-  rate limiting, and no token rotation. Any client with the token can call
-  any tool.
+  rejected. There is no other auth mechanism; per-tool authorisation is
+  the `[safety.tools]` gate above, failed auth is rate-limited per
+  client IP (see below), and `pcms rotate-token` rotates the token
+  without a restart.
 - **`/health` is the only unauthenticated route.** Only the exact path
   `/health` is exempt (`/health?x=1` is exempt; `/health/` is not).
   Everything else — `/mcp`, unknown paths, any method — requires auth.
@@ -814,9 +818,9 @@ root-equivalent credential. Treat it like one either way.
   reading; `write_file` checks the encoded byte length before creating
   parent directories or writing. `read_file` falls back to base64 for
   binary content that fails UTF-8 decoding.
-- **Screenshot limits.** `take_screenshot`'s `delay` is capped at 10 s
-  (a larger value waits 10 s, it is not rejected), and the image is resized
-  to the screen caps above (JPEG quality 80).
+- **Screenshot limits.** `take_screenshot`'s `delay` must be within
+  0–10 s (out-of-range values are rejected, never clamped), and the
+  image is resized to the screen caps above (JPEG quality 80).
 - **`type_text` pacing.** Characters are typed 10 ms apart by default
   (`interval` defaults to `0.01`), because a fast burst loses characters
   in some Windows apps; `interval=0` sends one burst. On Windows every
@@ -864,36 +868,37 @@ root-equivalent credential. Treat it like one either way.
 
 ## Windows notes
 
-### TODO / UNVERIFIED — Windows build not yet verified on this Linux host
+### Windows status — compile-proven, runtime unverified
 
-> **Status: the Windows behaviour described below is the intended
-> behaviour; it has NOT been verified for this build. Windows build not
-> yet verified on this Linux host — see [CHANGELOG.md](CHANGELOG.md). Do
-> not treat this section as a claim that the Windows build works.**
+> **Status: CI builds and clippy-checks the Windows x86_64 target
+> (`x86_64-pc-windows-msvc` on `windows-latest`) on every change,
+> and the pure builders behind the Windows paths (Task Scheduler
+> XML, `schtasks`/`taskkill` argv, PID identity, keyboard event
+> builders) are unit-tested. The Windows runtime paths have not
+> yet been exercised on a real Windows machine — treat the
+> behaviour below as intended, not verified, until a Windows
+> smoke run passes.**
 
-What is expected to work, once verified:
+Expected to work, once verified on Windows:
 
 - Keyboard input via Win32 `SendInput`, sent as one batch per
-  `press_key` combo and per `type_text` character (or one batch for the
-  whole string when `interval <= 0`), with Unicode events for text so
-  accents, dashes, and emoji type as themselves.
-- Per-monitor DPI awareness (v2, falling back to v1): screenshots and
-  cursor movement use true physical pixels on every monitor, including
-  monitors scaled differently from the system DPI.
-- Virtual-desktop geometry from `GetSystemMetrics`, including monitors
-  left of / above the primary one (negative `left` / `top`).
-- Shell commands via `cmd.exe` (`shell_exec`, `start_process`).
-- Screenshot capture of the whole virtual desktop; the wheel amount for
-  `scroll` is scaled by 120 (`WHEEL_DELTA`) per notch on Windows.
-
-What is NOT verified:
-
-- The Windows target has not been cross-checked on this Linux host
-  (`cargo check --target x86_64-pc-windows-gnu` result is pending from
-  the implementation work). Until that check and a Windows smoke run pass,
-  treat all Windows behaviour above as unverified.
-- Per-monitor DPI awareness as described above is an intended behaviour,
-  not a verified result for this build.
+  `press_key` combo and per `type_text` character (or one batch
+  for the whole string when `interval <= 0`), with Unicode events
+  for text so accents, dashes, and emoji type as themselves.
+- Per-monitor DPI awareness (v2, falling back to v1): screenshots
+  and cursor movement use true physical pixels on every monitor,
+  including monitors scaled differently from the system DPI.
+- Virtual-desktop geometry from `GetSystemMetrics`, including
+  monitors left of / above the primary one (negative `left` /
+  `top`).
+- Shell commands: allowlist mode execs argv directly (no
+  `cmd.exe`); `unrestricted` mode uses `cmd.exe /C`.
+- Screenshot capture of the whole virtual desktop; the wheel
+  amount for `scroll` is scaled by 120 (`WHEEL_DELTA`) per notch
+  on Windows.
+- Config/state paths (`%APPDATA%\pcms`, `%LOCALAPPDATA%\pcms`),
+  detached `pcms start`, identity-verified `pcms stop`, and
+  Task Scheduler start-on-login via `pcms enable`.
 
 ## Logs and troubleshooting
 
@@ -963,6 +968,36 @@ A few edge cases the implementation pins down explicitly:
   `method` -32600, unknown method -32601, unknown tool or invalid
   arguments -32602.
 
+## Releases
+
+Tagged releases (`vX.Y.Z`, matching the version in `Cargo.toml`)
+publish prebuilt binaries on the project's GitHub Releases page,
+each with a SHA256 checksum file. Download the binary for your
+platform plus its `.sha256` file, verify it, and run it:
+
+```bash
+sha256sum -c pcms-linux-x86_64.sha256
+chmod +x pcms-linux-x86_64
+./pcms-linux-x86_64 init
+```
+
+(On Windows, verify with `Get-FileHash pcms-windows-x86_64.exe`
+and compare against `pcms-windows-x86_64.exe.sha256`.)
+
+- **Required platforms:** Linux x86_64 (`pcms-linux-x86_64`) and
+  Windows x86_64 (`pcms-windows-x86_64.exe`). A release is only
+  created when both build and the full test suite passes.
+- **Best-effort platforms:** macOS aarch64 (`pcms-macos-aarch64`)
+  and Linux aarch64 (`pcms-linux-aarch64`). These builds are
+  attempted on every release but do not block it; if one fails,
+  that artifact is simply missing from the release. They are
+  unproven until the first tagged release exercises them.
+- **Unsigned binaries:** release binaries are not code-signed or
+  notarized. Windows SmartScreen and macOS Gatekeeper may warn
+  on first run; the SHA256 checksum verifies the download matches
+  what CI built, not who built it. Building from source
+  (`cargo build --release`) is always an option.
+
 ## Development
 
 Project layout (single binary crate; see [Architecture](#architecture) for
@@ -970,14 +1005,17 @@ the module map):
 
 ```bash
 cargo build --release   # build target/release/pcms
-cargo test              # unit + integration tests
+cargo test --release    # unit + property + garbage + integration + stress
 cargo run -- serve      # run the server in the foreground for development
 ```
 
 For contributors and agents: [AGENTS.md](AGENTS.md) has the working rules
-(commands, safety invariants, how to add a tool or a subcommand), and
+(commands, safety invariants, how to add a tool or a subcommand),
 [ARCHITECTURE.md](ARCHITECTURE.md) records the module map, design
-decisions, safety model, and what is verified vs unverified.
+decisions, safety model, and what is verified vs unverified,
+[TESTING.md](TESTING.md) describes the test kinds and their bounds,
+and [SECURITY.md](SECURITY.md) is the security policy and threat
+model.
 
 ## License
 

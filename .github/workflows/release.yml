@@ -37,8 +37,10 @@ on:
     tags:
       - 'v*.*.*'
 
+# Least privilege: read-only everywhere except the release job,
+# which alone gets contents: write for `gh release create/upload`.
 permissions:
-  contents: write # needed for `gh release create` with GITHUB_TOKEN
+  contents: read
 
 jobs:
   validate:
@@ -83,6 +85,14 @@ jobs:
           fi
           echo "Release notes for $VERSION:"
           cat release-notes.md
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal
+
+      # A tag must not ship a red tree: the full suite gates the
+      # release exactly as it gates master in CI.
+      - name: Run full test suite (release)
+        run: cargo test --release
 
       - name: Upload release notes
         uses: actions/upload-artifact@v4
@@ -229,6 +239,8 @@ jobs:
     # Runs even if a best-effort build failed, but only when validation
     # and both required builds (Linux x86_64, Windows x86_64) succeeded.
     if: always() && needs.validate.result == 'success' && needs.build-linux.result == 'success' && needs.build-windows.result == 'success'
+    permissions:
+      contents: write # only this job may create/upload the release
     steps:
       - name: Download built artifacts
         uses: actions/download-artifact@v4
@@ -260,11 +272,19 @@ jobs:
             fi
           done
 
-      - name: Create GitHub release
+      # Idempotent: re-running the workflow for an existing release
+      # re-uploads the artifacts (--clobber) instead of failing;
+      # --verify-tag refuses to create a release for a missing tag.
+      - name: Create or update GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            --title "${GITHUB_REF_NAME}" \
-            --notes-file release-notes.md \
-            pcms-*
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" pcms-* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              --verify-tag \
+              --title "${GITHUB_REF_NAME}" \
+              --notes-file release-notes.md \
+              pcms-*
+          fi
