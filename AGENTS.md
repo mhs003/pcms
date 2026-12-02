@@ -160,7 +160,7 @@ cargo run -- serve
 
 ## Repo layout
 
-- `Cargo.toml` — crate `pcms` 0.10.0, single binary + library.
+- `Cargo.toml` — crate `pcms` 0.10.1, single binary + library.
 - `src/main.rs` — thin binary; all behaviour lives in the library.
 - `src/lib.rs` — module list, `SERVER_NAME` / `VERSION` constants.
 - `src/config.rs` — `conf.toml` (TOML) loading, defaults, XDG config/state-dir resolution, token generation, the `init` template, in-place token replacement (`rotate_token_in_file`).

@@ -7,6 +7,22 @@ This file records releases of `pcms` from 0.7.0 onward.
 
 ## [Unreleased]
 
+## [0.10.1] — 2026-12-02
+
+### Changed
+
+- README title is now `Power Control MCP Server`, completing the
+  final `pcms` naming consistency pass.
+
+### Fixed
+
+- Garbage TOML mutation test accepts invalid mutated config values
+  (for example a tab inside `host`) as a load error instead of
+  panicking; the failing proptest seed is recorded.
+- Release workflow uses the supported `macos-15` Apple-silicon
+  runner and sets `GH_REPO` for `gh release` commands run outside a
+  checkout.
+
 ## [0.10.0] — 2026-12-02
 
 ### Added

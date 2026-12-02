@@ -1,4 +1,4 @@
-# pcms - Power Control MCP Server
+# Power Control MCP Server
 
 Expose one PC's capabilities — shell, filesystem, background processes,
 system stats, screenshots, UI control, and file transfer — to **any MCP
@@ -33,7 +33,7 @@ restarts it — you re-run `pcms start`. Start-on-login is opt-in via
 - Single binary: the server is one Rust binary, `pcms`, built with
   `cargo build --release`.
 - Names: the product, binary, MCP server name, and `/health` `server`
-  field are all `pcms`; version is `0.10.0`.
+  field are all `pcms`; version is `0.10.1`.
 - Launcher: there is no daemon, no `install.sh`, and no shipped
   autostart file. The **only** launcher is the `pcms`
   CLI built into the binary itself: `pcms start` runs a temporary
@@ -51,7 +51,7 @@ restarts it — you re-run `pcms start`. Start-on-login is opt-in via
 - Auth: `Authorization: Bearer <token>` on every route except `/health`,
   constant-time comparison, HTTP 401 `{"error": "Unauthorized"}` otherwise.
 - `/health` response shape: `{"status": "ok", "server": "pcms",
-  "version": "0.10.0"}`.
+  "version": "0.10.1"}`.
 - Error sanitisation (token / home directory / server directory redaction,
   500-character cap) and every resource cap and default.
 - The process registry (`<state dir>/procs.json`), its atomic persistence,
@@ -187,7 +187,7 @@ cargo build --release   # produces ./target/release/pcms
 `pcms` takes no arguments of its own: with no subcommand it prints help
 and exits 0. `pcms --help` lists every subcommand; `pcms <subcommand>
 --help` shows that subcommand's help. An unknown subcommand is a clap
-error, exit 2. `pcms --version` prints `pcms 0.10.0`.
+error, exit 2. `pcms --version` prints `pcms 0.10.1`.
 
 ### Temporary server only
 
@@ -382,7 +382,7 @@ runtime paths have not yet been exercised on a real Windows machine.
 
 ```bash
 curl http://localhost:18765/health
-# {"status":"ok","server":"pcms","version":"0.10.0"}
+# {"status":"ok","server":"pcms","version":"0.10.1"}
 ```
 
 (The example uses port `18765`; the default port is `8765`. Substitute your
@@ -598,11 +598,11 @@ referenced the project directory's `.env` file and must be replaced.
   `Authorization: Bearer <token>` (see [Security](#security)).
 - **`/health`:** `GET /health`, no authentication, HTTP 200,
   `Content-Type: application/json`, body exactly
-  `{"status": "ok", "server": "pcms", "version": "0.10.0"}`.
+  `{"status": "ok", "server": "pcms", "version": "0.10.1"}`.
   It is the sole readiness signal used by `pcms start`.
 - **No TLS** in the server itself; TLS is expected from a reverse proxy if
   ever needed. The server binds one listener.
-- **`system_info`** reports `"server_version": "0.10.0"`.
+- **`system_info`** reports `"server_version": "0.10.1"`.
 
 ## Architecture
 

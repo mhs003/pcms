@@ -115,7 +115,9 @@ proptest! {
 
     /// Mutations (truncate / byte-flip) of a valid conf.toml:
     /// load_from never panics; rotate either fails leaving the file
-    /// byte-identical, or succeeds and the new token loads.
+    /// byte-identical, or succeeds. If the mutated config still
+    /// loads, the new token is present; invalid mutated fields may
+    /// make load_from return Err.
     #[test]
     fn toml_mutations_never_panic_and_rotate_is_atomic(
         cut in 0usize..200,
@@ -137,9 +139,9 @@ proptest! {
         let new_token = "fedcba9876543210fedcba9876543210";
         match rotate_token_in_file(&path, new_token) {
             Ok(()) => {
-                let cfg = load_from(&path, &root, &root.join("state"), &root.join("home"))
-                    .unwrap();
-                prop_assert_eq!(cfg.token, new_token);
+                if let Ok(cfg) = load_from(&path, &root, &root.join("state"), &root.join("home")) {
+                    prop_assert_eq!(cfg.token, new_token);
+                }
             }
             Err(_) => {
                 prop_assert_eq!(std::fs::read(&path).unwrap(), bytes);

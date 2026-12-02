@@ -166,7 +166,7 @@ jobs:
 
   build-macos-arm:
     name: build macOS aarch64 (best-effort)
-    runs-on: macos-14 # Apple Silicon runner: aarch64 target builds natively
+    runs-on: macos-15 # Apple Silicon runner: aarch64 target builds natively
     needs: validate
     continue-on-error: true
     steps:
@@ -278,6 +278,7 @@ jobs:
       - name: Create or update GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
             gh release upload "${GITHUB_REF_NAME}" pcms-* --clobber
