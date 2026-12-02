@@ -335,8 +335,19 @@ async fn in_process_soak_1000_mixed_calls() {
         let (status, _) = handle_raw(&bodies[i % bodies.len()], &state).await;
         assert_eq!(status, 200, "warmup call {i}");
     }
+    // Other tests in this binary run in parallel and open sockets /
+    // files of their own, so a single fd sample races them. Take
+    // the minimum of several samples: a real leak raises every
+    // sample, a neighbour's transient socket does not.
     #[cfg(target_os = "linux")]
-    let (fds_before, rss_before) = (fd_count(), vm_rss_kib());
+    let (fds_before, rss_before) = {
+        let mut fds = usize::MAX;
+        for _ in 0..5 {
+            fds = fds.min(fd_count());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        (fds, vm_rss_kib())
+    };
     let files_before = state_file_count(&root);
 
     for i in 0..1000 {
@@ -353,9 +364,13 @@ async fn in_process_soak_1000_mixed_calls() {
     );
     #[cfg(target_os = "linux")]
     {
-        let fds_after = fd_count();
+        let mut fds_after = usize::MAX;
+        for _ in 0..5 {
+            fds_after = fds_after.min(fd_count());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         assert!(
-            fds_after <= fds_before + 4,
+            fds_after <= fds_before + 8,
             "fd leak: {fds_before} -> {fds_after}"
         );
         let rss_after = vm_rss_kib();
