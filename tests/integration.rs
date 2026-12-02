@@ -69,14 +69,29 @@ struct Server {
     state_home: PathBuf,
     /// `$XDG_STATE_HOME/pcms` (holds run state).
     state_dir: PathBuf,
+    /// `$XDG_CONFIG_HOME/pcms` (holds conf.toml).
+    config_dir: PathBuf,
     stderr_path: PathBuf,
 }
 
 impl Server {
+    /// Spawn with `[safety.shell] mode = "unrestricted"` appended: most
+    /// existing tests exercise full shell syntax (pipes, `sleep`, ...).
+    /// Safety-specific tests use `spawn_raw` for the default allowlist.
+    /// Note `extra_toml` table ordering: the shell table is appended
+    /// last, so `extra_toml` may contain scalars and other tables but
+    /// must not itself define `[safety.shell]`.
+    fn spawn(extra_toml: &[&str]) -> Self {
+        let mut lines: Vec<&str> = extra_toml.to_vec();
+        lines.push("[safety.shell]");
+        lines.push("mode = \"unrestricted\"");
+        Self::spawn_raw(&lines)
+    }
+
     /// Spawn a server on a free loopback port with a generated `conf.toml`
     /// in a fresh temp XDG config/state home. `extra_toml` adds raw TOML
     /// lines (e.g. `allowed_hosts = ["..."]`) after the base settings.
-    fn spawn(extra_toml: &[&str]) -> Self {
+    fn spawn_raw(extra_toml: &[&str]) -> Self {
         let port = free_port();
         let token = random_token();
         let config_home = unique_dir("xdg-config");
@@ -102,6 +117,7 @@ impl Server {
             config_home,
             state_home,
             state_dir,
+            config_dir,
             stderr_path: PathBuf::new(),
         };
         s.start_child();
@@ -1003,6 +1019,100 @@ async fn download_ssrf_blocked_by_default() {
         .await;
     assert!(sc(&r)["error"].as_str().is_some(), "allowed_hosts: {r}");
     assert!(!dest.exists());
+}
+
+#[tokio::test]
+async fn shell_allowlist_default_gates_commands() {
+    // Default config: allowlist mode.
+    let mut s = Server::spawn_raw(&[]);
+    s.wait_health().await;
+    // Allowed command works.
+    let r = s.call("shell_exec", json!({"command": "echo hello"})).await;
+    assert_eq!(sc(&r)["stdout"], "hello\n", "echo: {r}");
+    assert_eq!(sc(&r)["exit_code"], 0);
+    // Pipe / metacharacters rejected.
+    for cmd in ["echo hi | cat", "echo hi; echo bye", "echo $(id)"] {
+        let r = s.call("shell_exec", json!({"command": cmd})).await;
+        assert!(sc(&r)["error"].as_str().is_some(), "{cmd}: {r}");
+    }
+    // Non-listed command rejected.
+    let r = s
+        .call("shell_exec", json!({"command": "curl http://127.0.0.1/"}))
+        .await;
+    assert!(sc(&r)["error"].as_str().is_some(), "curl: {r}");
+    // start_process is gated the same way.
+    let r = s
+        .call("start_process", json!({"command": "echo hi | cat"}))
+        .await;
+    assert!(
+        sc(&r)["error"].as_str().is_some(),
+        "start_process pipe: {r}"
+    );
+    let r = s.call("start_process", json!({"command": "sleep 1"})).await;
+    assert!(sc(&r)["pid"].as_u64().is_some(), "start_process sleep: {r}");
+}
+
+#[tokio::test]
+async fn shell_deny_mode_and_unrestricted_regression() {
+    let mut denied = Server::spawn_raw(&["[safety.shell]", "mode = \"deny\""]);
+    denied.wait_health().await;
+    let r = denied
+        .call("shell_exec", json!({"command": "echo hello"}))
+        .await;
+    assert!(sc(&r)["error"].as_str().is_some(), "deny: {r}");
+    let r = denied
+        .call("start_process", json!({"command": "echo hello"}))
+        .await;
+    assert!(sc(&r)["error"].as_str().is_some(), "deny start: {r}");
+    // Unrestricted (harness default) keeps full shell syntax.
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let r = s
+        .call("shell_exec", json!({"command": "echo hi | tr a-z A-Z"}))
+        .await;
+    assert_eq!(sc(&r)["stdout"], "HI\n", "unrestricted pipe: {r}");
+}
+
+#[tokio::test]
+async fn self_protection_blocks_config_state_and_binary_writes() {
+    let mut s = Server::spawn_raw(&[]);
+    s.wait_health().await;
+    // write_file into config/state dirs is refused; conf.toml intact.
+    let conf = s.config_dir.join("conf.toml");
+    let before = std::fs::read_to_string(&conf).unwrap();
+    for target in [
+        conf.clone(),
+        s.state_dir.join("procs.json"),
+        s.state_dir.join("..").join("pcms").join("evil.txt"),
+    ] {
+        let r = s
+            .call(
+                "write_file",
+                json!({"path": target.to_string_lossy(), "content": "pwned"}),
+            )
+            .await;
+        assert!(
+            sc(&r)["error"].as_str().is_some(),
+            "write {}: {r}",
+            target.display()
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&conf).unwrap(), before);
+    // The running binary itself (this test's server binary path).
+    let r = s
+        .call("write_file", json!({"path": bin(), "content": "pwned"}))
+        .await;
+    assert!(sc(&r)["error"].as_str().is_some(), "binary write: {r}");
+    // Sibling-prefix path is allowed.
+    let dir = unique_dir("self-protect-ok");
+    let ok = dir.join("state-evil.txt");
+    let r = s
+        .call(
+            "write_file",
+            json!({"path": ok.to_string_lossy(), "content": "fine"}),
+        )
+        .await;
+    assert_eq!(sc(&r)["success"], true, "sibling write: {r}");
 }
 
 #[tokio::test]

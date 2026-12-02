@@ -1,6 +1,12 @@
-//! `shell_exec` (spec §5.1).
+//! `shell_exec` (spec §5.1), gated by `[safety.shell]`.
 //!
-//! Runs via `sh -c` on Linux (`cmd.exe /C` on Windows), waits, returns
+//! Default allowlist mode: no shell at all — the command is tokenized,
+//! shell metacharacters outside quotes are rejected, argv[0]'s basename
+//! must be in `allowed_commands`, and argv is exec'd directly.
+//! `unrestricted` mode runs via `sh -c` on Linux (`cmd.exe /C` on
+//! Windows); `deny` mode always fails. Internal commands (screenshot
+//! capture) bypass the user gate via the direct-exec helper. Waits and
+//! returns
 //! stdout/stderr/exit code. Timeout is clamped to `[1, MAX_SHELL_TIMEOUT]`.
 //! On timeout the **whole process tree** is killed (descendants first,
 //! SIGKILL) and partial output is **discarded** (`stdout ""`, `stderr
@@ -23,14 +29,154 @@
 //! overwhelmingly common case (valid UTF-8 output) and avoids losing a
 //! command's output over one stray byte.
 
+use crate::config::{ShellMode, ShellSafetyConfig};
 use crate::redact::Redactor;
 use crate::server::AppState;
-use crate::tools::{ok_dict, ToolError, ToolResult};
+use crate::tools::{err_dict, ok_dict, ToolError, ToolResult};
 use serde_json::Value;
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// What a user command was gated into: a raw shell string
+/// (`unrestricted` mode only) or a direct argv exec (`allowlist` mode).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GatedCommand {
+    Shell(String),
+    Argv(Vec<String>),
+}
+
+/// Apply `[safety.shell]` to a user-supplied command (`shell_exec` /
+/// `start_process`). Internal commands never pass through here.
+pub(crate) fn gate_command(command: &str, cfg: &ShellSafetyConfig) -> Result<GatedCommand, String> {
+    match cfg.mode {
+        ShellMode::Deny => {
+            Err("shell execution is disabled by [safety.shell] mode = \"deny\"".to_string())
+        }
+        ShellMode::Unrestricted => Ok(GatedCommand::Shell(command.to_string())),
+        ShellMode::Allowlist => {
+            let argv = tokenize(command)?;
+            let Some(argv0) = argv.first() else {
+                return Err("empty command".to_string());
+            };
+            let base = command_basename(argv0);
+            let allowed = cfg
+                .allowed_commands
+                .iter()
+                .any(|entry| command_names_equal(&command_basename(entry), &base));
+            if !allowed {
+                return Err(format!(
+                    "command '{base}' is not in [safety.shell] allowed_commands"
+                ));
+            }
+            Ok(GatedCommand::Argv(argv))
+        }
+    }
+}
+
+/// Basename of a command path (`/bin/echo` → `echo`); on Windows a
+/// trailing `.exe` is stripped for matching.
+fn command_basename(command: &str) -> String {
+    let base = command
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(command)
+        .to_string();
+    #[cfg(windows)]
+    {
+        if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
+            return base[..base.len() - 4].to_string();
+        }
+    }
+    base
+}
+
+fn command_names_equal(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        a.eq_ignore_ascii_case(b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Tokenize a command line for allowlist mode. Single/double quotes and
+/// backslash escapes are honoured; shell metacharacters outside quotes
+/// (`; & | > < \` $ ( ) { } [ ] * ? ~ #` and newlines/control chars)
+/// are rejected — when in doubt, reject. The result is exec'd directly
+/// as argv, never through a shell, so quoted metacharacters are inert.
+pub(crate) fn tokenize(command: &str) -> Result<Vec<String>, String> {
+    let mut argv: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut started = false;
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' => {
+                if started {
+                    argv.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            '\'' => {
+                started = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(ch) => current.push(ch),
+                        None => return Err("unterminated single quote in command".to_string()),
+                    }
+                }
+            }
+            '"' => {
+                started = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => match chars.next() {
+                            Some(escaped @ ('"' | '\\' | '$' | '`')) => current.push(escaped),
+                            Some(other) => {
+                                current.push('\\');
+                                current.push(other);
+                            }
+                            None => return Err("unterminated double quote in command".to_string()),
+                        },
+                        Some(ch) => current.push(ch),
+                        None => return Err("unterminated double quote in command".to_string()),
+                    }
+                }
+            }
+            '\\' => {
+                started = true;
+                match chars.next() {
+                    Some(escaped) => current.push(escaped),
+                    None => return Err("trailing backslash in command".to_string()),
+                }
+            }
+            ';' | '&' | '|' | '>' | '<' | '`' | '$' | '(' | ')' | '{' | '}' | '[' | ']' | '*'
+            | '?' | '~' | '#' => {
+                return Err(format!(
+                    "shell metacharacter '{c}' is not allowed in allowlist mode; \
+                     set [safety.shell] mode = \"unrestricted\" for full shell syntax"
+                ));
+            }
+            c if c.is_control() => {
+                return Err("control character in command is not allowed".to_string());
+            }
+            c => {
+                started = true;
+                current.push(c);
+            }
+        }
+    }
+    if started {
+        argv.push(current);
+    }
+    Ok(argv)
+}
 
 /// Drain `reader` to EOF in 64 KiB chunks, keeping only the first `cap`
 /// bytes. Draining continues (discarding) past the cap so the child
@@ -90,17 +236,42 @@ pub(crate) fn run_shell_blocking(
     redactor: &Redactor,
 ) -> ShellRun {
     #[cfg(windows)]
-    let mut cmd = {
+    let cmd = {
         let mut c = Command::new("cmd.exe");
         c.arg("/C").arg(command);
         c
     };
     #[cfg(not(windows))]
-    let mut cmd = {
+    let cmd = {
         let mut c = Command::new("sh");
         c.arg("-c").arg(command);
         c
     };
+    run_command_blocking(cmd, timeout, working_dir, max_output_bytes, redactor)
+}
+
+/// Direct argv exec (no shell), same timeout/output-cap/tree-kill
+/// machinery. Used by allowlist mode and by internal commands
+/// (screenshot capture), which bypass the user gate.
+pub(crate) fn run_argv_blocking(
+    argv: &[String],
+    timeout: Duration,
+    working_dir: Option<&str>,
+    max_output_bytes: u64,
+    redactor: &Redactor,
+) -> ShellRun {
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
+    run_command_blocking(cmd, timeout, working_dir, max_output_bytes, redactor)
+}
+
+fn run_command_blocking(
+    mut cmd: Command,
+    timeout: Duration,
+    working_dir: Option<&str>,
+    max_output_bytes: u64,
+    redactor: &Redactor,
+) -> ShellRun {
     if let Some(dir) = working_dir {
         cmd.current_dir(dir);
     }
@@ -237,16 +408,27 @@ pub async fn run(args: &Value, state: &AppState) -> ToolResult {
         "shell_exec timeout={capped} cwd={} cmd='{audit}'",
         working_dir.as_deref().unwrap_or("None")
     );
+    let gated = match gate_command(&command, &state.config.safety.shell) {
+        Ok(g) => g,
+        Err(msg) => return err_dict(state.redactor.sanitize(&msg)),
+    };
     let redactor: Arc<Redactor> = state.redactor.clone();
     let max_output_bytes = state.config.max_shell_output_bytes;
-    let outcome = tokio::task::spawn_blocking(move || {
-        run_shell_blocking(
-            &command,
+    let outcome = tokio::task::spawn_blocking(move || match &gated {
+        GatedCommand::Shell(command) => run_shell_blocking(
+            command,
             Duration::from_secs(capped),
             working_dir.as_deref(),
             max_output_bytes,
             &redactor,
-        )
+        ),
+        GatedCommand::Argv(argv) => run_argv_blocking(
+            argv,
+            Duration::from_secs(capped),
+            working_dir.as_deref(),
+            max_output_bytes,
+            &redactor,
+        ),
     })
     .await
     .map_err(|e| ToolError(format!("shell_exec failed: {e}")))?;
@@ -270,6 +452,85 @@ mod tests {
         assert_eq!(
             drain_capped(std::io::Cursor::new(vec![b'x'; 100]), 100),
             vec![b'x'; 100]
+        );
+    }
+
+    fn allowlist_cfg() -> ShellSafetyConfig {
+        ShellSafetyConfig::default()
+    }
+
+    #[test]
+    fn tokenize_quotes_and_escapes() {
+        assert_eq!(
+            tokenize("echo hello world").unwrap(),
+            vec!["echo", "hello", "world"]
+        );
+        assert_eq!(
+            tokenize("grep -r 'a;b|c' \"x $y\"").unwrap(),
+            vec!["grep", "-r", "a;b|c", "x $y"]
+        );
+        assert_eq!(tokenize("echo a\\ b").unwrap(), vec!["echo", "a b"]);
+        assert_eq!(tokenize("echo '' \"\"").unwrap(), vec!["echo", "", ""]);
+        assert_eq!(tokenize("  ls   -la  ").unwrap(), vec!["ls", "-la"]);
+        assert!(tokenize("echo 'unterminated").is_err());
+        assert!(tokenize("echo \"unterminated").is_err());
+        assert!(tokenize("echo trailing\\").is_err());
+    }
+
+    #[test]
+    fn tokenize_rejects_metacharacters() {
+        for cmd in [
+            "echo hi; rm x",
+            "echo hi && echo bye",
+            "echo hi | cat",
+            "echo hi > file",
+            "cat < file",
+            "echo `id`",
+            "echo $(id)",
+            "echo $HOME",
+            "ls *.txt",
+            "ls ~/",
+            "echo hi\necho bye",
+            "(echo hi)",
+            "echo {a,b}",
+        ] {
+            assert!(tokenize(cmd).is_err(), "{cmd:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn gate_allowlist_basename_and_empty_list() {
+        let cfg = allowlist_cfg();
+        assert_eq!(
+            gate_command("echo hi", &cfg).unwrap(),
+            GatedCommand::Argv(vec!["echo".to_string(), "hi".to_string()])
+        );
+        assert!(gate_command("/bin/echo hi", &cfg).is_ok());
+        assert!(gate_command("curl http://example.com", &cfg).is_err());
+        assert!(gate_command("sh -c id", &cfg).is_err());
+        assert!(gate_command("git status", &cfg).is_err());
+        assert!(gate_command("", &cfg).is_err());
+        let empty = ShellSafetyConfig {
+            mode: ShellMode::Allowlist,
+            allowed_commands: vec![],
+        };
+        assert!(gate_command("echo hi", &empty).is_err());
+    }
+
+    #[test]
+    fn gate_deny_and_unrestricted() {
+        let deny = ShellSafetyConfig {
+            mode: ShellMode::Deny,
+            allowed_commands: vec!["echo".to_string()],
+        };
+        assert!(gate_command("echo hi", &deny).is_err());
+        let unrestricted = ShellSafetyConfig {
+            mode: ShellMode::Unrestricted,
+            allowed_commands: vec![],
+        };
+        assert_eq!(
+            gate_command("echo hi | cat; id", &unrestricted).unwrap(),
+            GatedCommand::Shell("echo hi | cat; id".to_string())
         );
     }
 

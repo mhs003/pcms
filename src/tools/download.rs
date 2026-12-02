@@ -182,6 +182,10 @@ pub async fn run(args: &Value, state: &AppState) -> ToolResult {
     };
 
     let dest = PathBuf::from(&destination);
+    // Self-protection: never overwrite pcms config/state/binary.
+    if let Err(msg) = crate::safety::assert_not_protected(state, &dest) {
+        return err_dict(redactor.sanitize(&msg));
+    }
     // 2. Parent directories, after validation, before the request.
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {

@@ -179,11 +179,15 @@ pub async fn start_process(args: &Value, state: &AppState) -> ToolResult {
     let command = arg_str(args, "command", "").to_string();
     let working_dir = arg_opt_str(args, "working_dir").map(|s| s.to_string());
     let redactor: Arc<Redactor> = state.redactor.clone();
+    // [safety.shell] gate, before any temp file is created.
+    let gated = match crate::tools::shell::gate_command(&command, &state.config.safety.shell) {
+        Ok(g) => g,
+        Err(msg) => return err_dict(state.redactor.sanitize(&msg)),
+    };
 
     // Spawn on a blocking thread: create the two temp files first, then
     // spawn with the child's stdout/stderr wired to them (Python:
     // NamedTemporaryFile(delete=False, suffix=".out.txt"/".err.txt")).
-    let command_for_spawn = command.clone();
     let spawned = tokio::task::spawn_blocking(move || {
         let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let stamp = std::time::SystemTime::now()
@@ -214,17 +218,27 @@ pub async fn start_process(args: &Value, state: &AppState) -> ToolResult {
                 ));
             }
         };
-        #[cfg(windows)]
-        let mut cmd = {
-            let mut c = Command::new("cmd.exe");
-            c.arg("/C").arg(&command_for_spawn);
-            c
-        };
-        #[cfg(not(windows))]
-        let mut cmd = {
-            let mut c = Command::new("sh");
-            c.arg("-c").arg(&command_for_spawn);
-            c
+        let mut cmd = match &gated {
+            crate::tools::shell::GatedCommand::Shell(command) => {
+                #[cfg(windows)]
+                let c = {
+                    let mut c = Command::new("cmd.exe");
+                    c.arg("/C").arg(command);
+                    c
+                };
+                #[cfg(not(windows))]
+                let c = {
+                    let mut c = Command::new("sh");
+                    c.arg("-c").arg(command);
+                    c
+                };
+                c
+            }
+            crate::tools::shell::GatedCommand::Argv(argv) => {
+                let mut c = Command::new(&argv[0]);
+                c.args(&argv[1..]);
+                c
+            }
         };
         if let Some(dir) = &working_dir {
             cmd.current_dir(dir);

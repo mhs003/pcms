@@ -285,6 +285,7 @@ pub async fn write_file(args: &Value, state: &AppState) -> ToolResult {
     let base64_encoded = arg_bool(args, "base64_encoded", false);
     let max = state.config.max_write_bytes;
     let redactor: Arc<Redactor> = state.redactor.clone();
+    let config = state.config.clone();
     let out = tokio::task::spawn_blocking(move || {
         // Size check happens on the encoded bytes, BEFORE any write.
         let data: Vec<u8> = if base64_encoded {
@@ -309,6 +310,10 @@ pub async fn write_file(args: &Value, state: &AppState) -> ToolResult {
             ));
         }
         let p = PathBuf::from(&path);
+        // Self-protection: never overwrite pcms config/state/binary.
+        if let Err(msg) = crate::safety::assert_not_protected_config(&config, &p) {
+            return err_dict(redactor.sanitize(&msg));
+        }
         // Parent directories are created AFTER the size check.
         if let Some(parent) = p.parent() {
             if !parent.as_os_str().is_empty() {

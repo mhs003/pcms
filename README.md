@@ -432,6 +432,10 @@ screen_max_pixels = 1150000
 #
 # [safety.download]
 # allowed_hosts = []
+
+# [safety.shell]
+# mode = "allowlist"
+# allowed_commands = ["ls", "cat", "echo"]
 ```
 
 | Key | Default | Description |
@@ -448,6 +452,8 @@ screen_max_pixels = 1150000
 | `screen_max_pixels` | `1150000` | Total pixels of the `take_screenshot` image. `0` disables this limit. |
 | `safety.network.allow_private` | `false` | Allow `download_file` to fetch non-public addresses (loopback, private, link-local, ...). Off = SSRF guard rejects them. |
 | `safety.download.allowed_hosts` | _(empty)_ | Hosts `download_file` may fetch from (exact or subdomain match). Empty allows any host that passes the SSRF guard. |
+| `safety.shell.mode` | `allowlist` | `allowlist`: no shell, metacharacters rejected, argv[0] must be in `allowed_commands`, exec'd directly. `unrestricted`: full `sh -c` / `cmd.exe /C` (root-equivalent). `deny`: shell tools always fail. |
+| `safety.shell.allowed_commands` | _(read-mostly list)_ | Commands allowed in allowlist mode (basename match; empty list denies all). Default: ls, cat, head, tail, grep, rg, find, echo, pwd, whoami, date, df, du, ps, uname, hostname, wc, sort, uniq, cut, tr, stat, file, which, mkdir, touch, cp, mv, seq, sleep, true, false, test, basename, dirname, realpath, readlink, id, uptime, free, lsblk, ip, ping. Network fetchers (curl/wget), interpreters/shells, and git are deliberately excluded. |
 
 ### Migrating from 0.7.0
 
@@ -548,10 +554,31 @@ Rules that matter:
 
 ## Security
 
-Read this before exposing the server. `shell_exec` runs **any command**
-on the host as the user that started the server, so the bearer token is a
-root-equivalent credential.
+Read this before exposing the server. By default `shell_exec` /
+`start_process` run in allowlist mode (below), but the other tools are
+still powerful and `unrestricted` shell mode makes the bearer token a
+root-equivalent credential. Treat it like one either way.
 
+- **Shell allowlist by default.** `[safety.shell] mode` defaults to
+  `allowlist`: `shell_exec` and `start_process` do not use a shell at
+  all — the command is tokenized (quotes/escapes honoured), shell
+  metacharacters outside quotes (pipes, redirects, `;`, `&&`, `$()`,
+  globs, ...) are rejected, argv[0]'s basename must be in
+  `allowed_commands`, and argv is exec'd directly. The default list is
+  read-mostly (ls, cat, head, tail, grep, rg, find, echo, pwd, whoami, date, df, du, ps, uname, hostname, wc, sort, uniq, cut, tr, stat, file, which, mkdir, touch, cp, mv, seq, sleep, true, false, test, basename, dirname, realpath, readlink, id, uptime, free, lsblk, ip, ping); curl/wget (SSRF bypass),
+  interpreters/shells (sh, bash, python, perl, ruby, node) and git
+  (hook/config code execution) are excluded. Set
+  `mode = "unrestricted"` only if you want full `sh -c` / `cmd.exe /C`
+  — that is an explicit root-equivalent opt-in — or `mode = "deny"` to
+  disable the shell tools. Internal commands (screenshot capture) are
+  not user commands and bypass this gate via direct exec.
+- **Self-protection.** `write_file`, `download_file` destinations and
+  explicit `take_screenshot` save paths refuse targets that resolve
+  (symlinks and `..` included) into the pcms config dir or state dir,
+  or onto the running binary — a caller cannot rewrite `conf.toml`,
+  the registry/logs, or the executable through the file tools. Note
+  this is bypassable under `unrestricted` shell mode; it is meaningful
+  with the allowlist (or deny) mode.
 - **Token required at startup.** If `token` is unset or
   empty in `conf.toml`, the server exits with an error and never opens a listener.
   Generate a 32-byte hex token (`openssl rand -hex 32` — or run

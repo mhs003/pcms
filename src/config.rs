@@ -79,6 +79,55 @@ pub struct Config {
 pub struct SafetyConfig {
     pub network: NetworkSafetyConfig,
     pub download: DownloadSafetyConfig,
+    pub shell: ShellSafetyConfig,
+}
+
+/// `[safety.shell] mode`: how `shell_exec` / `start_process` commands run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShellMode {
+    /// Default: no shell; the command is tokenized, shell
+    /// metacharacters are rejected, argv[0]'s basename must be in
+    /// `allowed_commands`, and argv is exec'd directly.
+    #[default]
+    Allowlist,
+    /// Full shell (`sh -c` / `cmd.exe /C`): root-equivalent opt-in.
+    Unrestricted,
+    /// `shell_exec` / `start_process` always fail.
+    Deny,
+}
+
+/// Default `[safety.shell] allowed_commands`: a generous read-mostly
+/// set. Deliberately excludes network fetchers (curl/wget — SSRF
+/// bypass), interpreters and shells (sh/bash/python/perl/ruby/node),
+/// and git (hooks/config can execute code).
+pub const DEFAULT_ALLOWED_COMMANDS: &[&str] = &[
+    "ls", "cat", "head", "tail", "grep", "rg", "find", "echo", "pwd", "whoami", "date", "df", "du",
+    "ps", "uname", "hostname", "wc", "sort", "uniq", "cut", "tr", "stat", "file", "which", "mkdir",
+    "touch", "cp", "mv", "seq", "sleep", "true", "false", "test", "basename", "dirname",
+    "realpath", "readlink", "id", "uptime", "free", "lsblk", "ip", "ping",
+];
+
+/// `[safety.shell]`: shell execution controls.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ShellSafetyConfig {
+    pub mode: ShellMode,
+    /// Commands allowed in allowlist mode (basename match). An empty
+    /// list denies every command.
+    pub allowed_commands: Vec<String>,
+}
+
+impl Default for ShellSafetyConfig {
+    fn default() -> Self {
+        Self {
+            mode: ShellMode::Allowlist,
+            allowed_commands: DEFAULT_ALLOWED_COMMANDS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        }
+    }
 }
 
 /// `[safety.network]`: network reach of server-initiated requests.
@@ -225,6 +274,15 @@ token = "{token}"
 # Empty allows any host that passes the SSRF guard.
 # [safety.download]
 # allowed_hosts = []
+
+# Shell execution for shell_exec / start_process. Default "allowlist":
+# no shell, metacharacters (pipes, redirects, ;, $(), ...) rejected,
+# argv[0] must be in allowed_commands, exec'd directly.
+# "unrestricted" = full sh -c / cmd.exe /C (root-equivalent opt-in).
+# "deny" = shell tools always fail.
+# [safety.shell]
+# mode = "allowlist"
+# allowed_commands = ["ls", "cat", "head", "tail", "grep", "rg", "find", "echo", "pwd", "whoami", "date", "df", "du", "ps", "uname", "hostname", "wc", "sort", "uniq", "cut", "tr", "stat", "file", "which", "mkdir", "touch", "cp", "mv", "seq", "sleep", "true", "false", "test", "basename", "dirname", "realpath", "readlink", "id", "uptime", "free", "lsblk", "ip", "ping"]
 "#
     )
 }
@@ -655,6 +713,20 @@ mod tests {
         assert_eq!(cfg.screen_max_pixels, 1_150_000);
         assert!(!cfg.safety.network.allow_private);
         assert!(cfg.safety.download.allowed_hosts.is_empty());
+        assert_eq!(cfg.safety.shell.mode, ShellMode::Allowlist);
+        assert!(cfg
+            .safety
+            .shell
+            .allowed_commands
+            .iter()
+            .any(|c| c == "echo"));
+        assert!(!cfg
+            .safety
+            .shell
+            .allowed_commands
+            .iter()
+            .any(|c| c == "curl"));
+        assert!(!cfg.safety.shell.allowed_commands.iter().any(|c| c == "sh"));
         assert_eq!(cfg.procs_file(), dir.join("state").join("procs.json"));
         assert_eq!(cfg.log_file(), dir.join("state").join("server.log"));
         let _ = stdfs::remove_dir_all(&dir);
@@ -696,6 +768,29 @@ mod tests {
         assert!(err.contains("unknown field"), "error: {err}");
         let err = load_toml(&dir, "token = \"t\"\n[safety.bogus]\nx = 1\n").unwrap_err();
         assert!(err.contains("unknown field"), "error: {err}");
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_safety_modes_parse() {
+        let dir = tmp_dir("shell-safety");
+        let cfg = load_toml(
+            &dir,
+            "token = \"t\"\n[safety.shell]\nmode = \"unrestricted\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.safety.shell.mode, ShellMode::Unrestricted);
+        // allowed_commands keeps its default when only mode is set.
+        assert!(!cfg.safety.shell.allowed_commands.is_empty());
+        let cfg = load_toml(
+            &dir,
+            "token = \"t\"\n[safety.shell]\nallowed_commands = []\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.safety.shell.mode, ShellMode::Allowlist);
+        assert!(cfg.safety.shell.allowed_commands.is_empty());
+        let err = load_toml(&dir, "token = \"t\"\n[safety.shell]\nmode = \"bogus\"\n").unwrap_err();
+        assert!(err.contains("cannot parse"), "error: {err}");
         let _ = stdfs::remove_dir_all(&dir);
     }
 

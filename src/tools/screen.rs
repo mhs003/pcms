@@ -109,6 +109,13 @@ fn new_enigo_for(redactor: &Redactor) -> Result<enigo::Enigo, String> {
 pub async fn take_screenshot(args: &Value, state: &AppState) -> ToolResult {
     let delay = arg_f64(args, "delay", 0.0);
     let save_path = arg_opt_str(args, "save_path").map(|s| s.to_string());
+    // Self-protection for an explicit save path (the default temp path
+    // is exempt).
+    if let Some(path) = &save_path {
+        if let Err(msg) = crate::safety::assert_not_protected(state, std::path::Path::new(path)) {
+            return err_dict(state.redactor.sanitize(&msg));
+        }
+    }
     // Delay first, capped at 10 s (a negative delay sleeps nothing).
     if delay > 0.0 {
         tokio::time::sleep(Duration::from_secs_f64(delay.min(10.0))).await;
@@ -147,23 +154,30 @@ fn capture_and_resize(
     }
     #[cfg(not(windows))]
     {
-        // Linux fallback chain, in order, first success wins. Each command
-        // runs via the shell with a 10 s timeout; the save path is
-        // single-quoted into the command exactly as Python does it (so a
-        // path containing a quote breaks the quoting — unhandled upstream,
-        // reproduced here; spec §13 item 13). A command that times out is
-        // treated as a failed attempt and the chain moves on (Python would
-        // raise TimeoutExpired out of the tool; treating it as "tool not
-        // usable" is the safer equivalent and is unobservable when the
-        // tools are simply absent).
+        // Linux fallback chain, in order, first success wins. Each
+        // command is exec'd directly as argv (internal commands bypass
+        // the [safety.shell] user gate) with a 10 s timeout. A command
+        // that times out is treated as a failed attempt and the chain
+        // moves on (Python would raise TimeoutExpired out of the tool;
+        // treating it as "tool not usable" is the safer equivalent and
+        // is unobservable when the tools are simply absent).
         let mut taken = false;
-        for cmd in [
-            format!("scrot '{save_path}'"),
-            format!("gnome-screenshot -f '{save_path}'"),
-            format!("import -window root '{save_path}'"),
+        for argv in [
+            vec!["scrot".to_string(), save_path.to_string()],
+            vec![
+                "gnome-screenshot".to_string(),
+                "-f".to_string(),
+                save_path.to_string(),
+            ],
+            vec![
+                "import".to_string(),
+                "-window".to_string(),
+                "root".to_string(),
+                save_path.to_string(),
+            ],
         ] {
-            match crate::tools::shell::run_shell_blocking(
-                &cmd,
+            match crate::tools::shell::run_argv_blocking(
+                &argv,
                 Duration::from_secs(10),
                 None,
                 crate::config::DEFAULT_MAX_SHELL_OUTPUT_BYTES,

@@ -297,7 +297,8 @@ It holds every setting — `token` (required), `host`, `port`,
 `allowed_hosts`, `max_shell_timeout`, `max_read_bytes`,
 `max_write_bytes`, `max_download_bytes`, `screen_max_edge`,
 `screen_max_pixels`, and the `[safety.*]` tables
-(`[safety.network] allow_private`, `[safety.download] allowed_hosts`)
+(`[safety.network] allow_private`, `[safety.download] allowed_hosts`,
+`[safety.shell] mode` / `allowed_commands`)
 — with the same names and defaults as before, in
 TOML form (see the README for the full example). Missing keys take the
 built-in defaults; unknown keys are rejected so a typo fails loudly
@@ -359,16 +360,39 @@ this binary.
 
 ## Safety model
 
-**Threat model: the bearer token is root-equivalent on the host.**
-`shell_exec` runs arbitrary commands as the user that started the
-server; `read_file` / `write_file` can read and write anything that
-user can; the UI tools can click and type into any window. Anyone
-holding the token has that power by design — there is no sandboxing,
-no path allowlist, and no per-tool permission model. The server
-deliberately does not protect against a token holder: it protects the
-token itself.
+**Threat model: the bearer token is powerful; how powerful is
+configurable.** By default (`[safety.shell] mode = "allowlist"`)
+`shell_exec` / `start_process` exec an allowlisted argv directly with
+no shell and no metacharacters, `download_file` is SSRF-guarded, and
+file-tool writes cannot overwrite pcms's own config/state/binary.
+`read_file` / `write_file` can still read and write (outside the
+protected dirs) anything the server user can, and the UI tools can
+click and type into any window, so the token remains a sensitive
+credential. Setting `[safety.shell] mode = "unrestricted"` restores
+arbitrary `sh -c` / `cmd.exe /C` execution and makes the token
+root-equivalent on the host — an explicit opt-in. There is still no
+general sandbox or per-tool permission model beyond these controls.
 
 What the server does protect:
+
+- **Shell allowlist (default):** `[safety.shell] mode = "allowlist"`
+  tokenizes `shell_exec` / `start_process` commands (quotes/escapes
+  honoured), rejects shell metacharacters outside quotes, requires
+  argv[0]'s basename in `allowed_commands` (default read-mostly list;
+  no curl/wget, interpreters/shells, or git), and execs argv directly
+  with the same timeout/output-cap/tree-kill machinery. `deny` fails
+  both tools; `unrestricted` is the old full-shell behaviour.
+  Internal screenshot capture bypasses the user gate via direct argv
+  exec. On Windows allowlist mode also execs argv directly (no
+  `cmd.exe`), matching basenames case-insensitively with `.exe`
+  stripped.
+- **Self-protection (`safety` module):** `write_file`, download
+  destinations and explicit screenshot save paths are refused when
+  they resolve — component-wise, following symlinks (including broken
+  final links) and `..` against the real parent — into the config or
+  state dir or onto the running binary. Sibling prefixes
+  (`state-evil`) are allowed; Windows comparison is case-insensitive.
+  Bypassable under unrestricted shell, by design.
 
 - **Authentication:** bearer token on every route except `GET
   /health`, constant-time comparison, `Bearer ` prefix case-sensitive.
@@ -422,8 +446,11 @@ What the server does protect:
 
 What the server deliberately does NOT protect against:
 
-- A token holder running arbitrary commands, reading/writing any file
-  the server user can reach, or driving the UI — that is the tool set.
+- A token holder under `unrestricted` shell mode running arbitrary
+  commands; under any mode, reading/writing files outside the
+  protected dirs that the server user can reach, or driving the UI —
+  that is the tool set. Allowlisted commands are not a sandbox:
+  e.g. `cp`/`mv`/`find` can still touch user files.
 - A caller that already has the token exfiltrating it further; token
   custody is the operator's job (`conf.toml` only, 0600, never committed,
   never shared).

@@ -13,6 +13,7 @@ pub mod logging;
 pub mod mcp;
 pub mod process_registry;
 pub mod redact;
+pub mod safety;
 pub mod screen;
 pub mod server;
 pub mod tools;

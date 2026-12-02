@@ -9,6 +9,16 @@ This file records releases of `pc-control-mcp` from 0.7.0 onward.
 
 ### Added
 
+- `[safety.shell]` controls for `shell_exec` / `start_process`, default
+  `mode = "allowlist"`: no shell, metacharacters rejected, argv[0]
+  must be in `allowed_commands` (new read-mostly default list; no
+  curl/wget, interpreters/shells, or git), exec'd directly.
+  `mode = "unrestricted"` restores full `sh -c` / `cmd.exe /C`;
+  `mode = "deny"` disables the shell tools. **Breaking:** commands
+  using pipes/redirects/`;` now fail unless unrestricted is set.
+- Self-protection: `write_file`, `download_file` destinations and
+  explicit `take_screenshot` save paths refuse targets resolving into
+  the pcms config/state dirs or onto the running binary.
 - `download_file` SSRF guard: only http/https URLs without embedded
   credentials; targets resolving to non-public addresses (loopback,
   private, link-local, CGNAT, documentation, reserved — including
