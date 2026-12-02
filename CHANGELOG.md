@@ -27,6 +27,22 @@ This file records releases of `pc-control-mcp` from 0.7.0 onward.
   `[output truncated]` when the cap cut into the file.
   `tail_lines <= 0` returns empty output without reading.
 
+- Request bodies are capped (413 past the limit) at
+  `max(64 MiB, max_write_bytes * 4/3 + 1 MiB)`, so a base64
+  `write_file` at the write cap still fits while unbounded bodies no
+  longer buffer in memory. Auth runs first: an unauthenticated
+  oversize body still gets 401.
+- Failed authentication is rate-limited per client IP
+  (`auth_failure_limit`, default 20 failures per 60 s): further
+  attempts get 429 with `Retry-After` until the window passes, and a
+  successful auth clears the bucket. Concurrent requests are bounded
+  (`max_concurrent_requests`, default 32; excess gets 503 with
+  `Retry-After`). `/health` is exempt from both.
+- Tokens shorter than 32 characters are refused: `serve`/`start`
+  fail naming the config file (never echoing the token), a reload to
+  a short token keeps the old token serving, and a short configured
+  token never authorises anything.
+
 ## [0.8.0] — 2026-12-02
 
 Breaking change: configuration moves from environment variables and a

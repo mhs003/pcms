@@ -94,17 +94,20 @@ fn die(msg: &str) -> ExitCode {
 /// Token check for the CLI (stricter than the server core): missing AND
 /// placeholder are both refused, with hints pointing at the config file.
 fn check_token(cfg: &Config) -> Result<(), ExitCode> {
-    if cfg.token.is_empty() {
-        eprintln!(
-            "ERROR: token is not set in {}. Edit it and set token to a long random string:\n   openssl rand -hex 32",
-            cfg.config_path().display()
-        );
-        return Err(ExitCode::from(1));
-    }
+    // Placeholder first: it is long enough to pass the length check,
+    // so it needs its own message.
     if cfg.token == PLACEHOLDER_TOKEN {
         eprintln!(
             "ERROR: token in {} is still the placeholder. Generate a real one:\n   openssl rand -hex 32",
             cfg.config_path().display()
+        );
+        return Err(ExitCode::from(1));
+    }
+    if !config::token_acceptable(&cfg.token) {
+        eprintln!(
+            "ERROR: token in {} is missing or too short (minimum {} characters). Generate a real one:\n   openssl rand -hex 32",
+            cfg.config_path().display(),
+            config::MIN_TOKEN_LEN
         );
         return Err(ExitCode::from(1));
     }
@@ -795,8 +798,13 @@ async fn cmd_serve(cfg: Config) -> ExitCode {
     if !dropped.is_empty() {
         tracing::info!("GC dropped {} dead process entries", dropped.len());
     }
-    serve_server(state).await;
-    ExitCode::SUCCESS
+    match serve_server(state).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("{msg}");
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn systemctl(args: &[&str]) -> std::io::Result<std::process::Output> {

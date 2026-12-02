@@ -371,6 +371,18 @@ What the server does protect:
 - **Authentication:** bearer token on every route except `GET
   /health`, constant-time comparison, `Bearer ` prefix case-sensitive.
   Auth is checked before the Host allowlist (both failing → 401).
+- **Failed-auth rate limit + concurrency bound:** after
+  `auth_failure_limit` (default 20) failed attempts from one client
+  IP inside 60 s, further attempts get 429 until the window passes
+  (a success clears the bucket); at most `max_concurrent_requests`
+  (default 32) requests run at once, excess gets 503. `/health`
+  bypasses both. Tradeoff: behind a tunnel that presents one shared
+  source IP, all clients share a single failed-auth bucket, so one
+  client's failures can briefly rate-limit the others. Request
+  bodies are capped at `max(64 MiB, max_write_bytes * 4/3 + 1 MiB)`
+  (413 past it; auth first, so unauthenticated oversize gets 401),
+  and tokens under 32 characters are refused at startup and on
+  reload.
 - **Host allowlist (optional, off by default):**
   `allowed_hosts` in `conf.toml` non-empty rejects Host headers not on
   the list (400 `{"error": "Invalid Host header"}`). Off by default

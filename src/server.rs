@@ -39,13 +39,14 @@ use crate::process_registry::ProcessRegistry;
 use crate::redact::Redactor;
 use crate::{SERVER_NAME, VERSION};
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
 use axum::http::{Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::Value;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -65,16 +66,31 @@ pub struct AppState {
     pub redactor: Arc<Redactor>,
     pub ui_lock: Arc<tokio::sync::Mutex<()>>,
     pub registry: Arc<tokio::sync::Mutex<ProcessRegistry>>,
+    /// Per-IP failed-auth limiter (see [`auth::FailedAuthLimiter`]).
+    pub auth_limiter: Arc<auth::FailedAuthLimiter>,
+    /// Bounds concurrently handled requests (`max_concurrent_requests`);
+    /// `/health` never takes a permit.
+    pub request_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
     pub fn new(config: Arc<Config>, redactor: Arc<Redactor>) -> Self {
         let registry = ProcessRegistry::load(&config.state_dir);
+        let auth_limiter = Arc::new(auth::FailedAuthLimiter::new(
+            config.auth_failure_limit,
+            auth::AUTH_FAILURE_WINDOW,
+        ));
+        // A limit of 0 would refuse every request; clamp to 1.
+        let request_semaphore = Arc::new(tokio::sync::Semaphore::new(
+            config.max_concurrent_requests.max(1),
+        ));
         Self {
             config,
             redactor,
             ui_lock: Arc::new(tokio::sync::Mutex::new(())),
             registry: Arc::new(tokio::sync::Mutex::new(registry)),
+            auth_limiter,
+            request_semaphore,
         }
     }
 }
@@ -107,26 +123,80 @@ async fn auth_middleware(
     next: Next,
 ) -> Response {
     let path = req.uri().path().to_string();
+    // /health bypasses the limiter and the concurrency semaphore
+    // entirely, so liveness probes answer even under load or attack.
+    if path == "/health" {
+        return next.run(req).await;
+    }
+    // Client IP for the failed-auth bucket. Without connect info
+    // (not expected from the real listener) all clients share the
+    // unspecified-address bucket.
+    let ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    // Pre-check: an IP at the failure limit is refused with 429
+    // without an auth check (so even the correct token waits out the
+    // window).
+    if state.auth_limiter.check(ip, Instant::now()) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(
+                "retry-after",
+                auth::AUTH_FAILURE_WINDOW.as_secs().to_string(),
+            )],
+            Json(serde_json::json!({
+                "error": "Too many failed authentication attempts"
+            })),
+        )
+            .into_response();
+    }
     // The LIVE token, not the startup snapshot in `state.config.token`:
     // `pcms rotate-token` swaps it here via SIGHUP, so the next request
     // after a rotation is authorised against the new token.
     let token = state.redactor.token();
     match auth::authorize(&path, req.headers(), &token, &state.config.allowed_hosts) {
-        Ok(()) => next.run(req).await,
-        Err(f) => (f.status(), Json(f.body())).into_response(),
+        Ok(()) => {
+            state.auth_limiter.record_success(ip);
+            // Concurrency bound, taken only after auth so unauthenticated
+            // floods cannot starve legitimate requests of permits.
+            match state.request_semaphore.clone().try_acquire_owned() {
+                Ok(_permit) => next.run(req).await,
+                Err(_) => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [("retry-after", "1".to_string())],
+                    Json(serde_json::json!({"error": "Server busy"})),
+                )
+                    .into_response(),
+            }
+        }
+        Err(f) => {
+            // Only credential failures count toward the limit; an
+            // InvalidHost rejection means the token was correct.
+            if f == auth::AuthFailure::Unauthorized {
+                state.auth_limiter.record_failure(ip, Instant::now());
+            }
+            (f.status(), Json(f.body())).into_response()
+        }
     }
 }
 
 pub fn build_app(state: AppState) -> Router {
+    // Request-body cap, derived from the write cap so a base64
+    // write_file payload at max_write_bytes still fits (base64 inflates
+    // by 4/3, plus 1 MiB of JSON slack), with a 64 MiB floor. Axum's
+    // Bytes extractor answers 413 past this; auth middleware is the
+    // outer layer, so an unauthenticated oversize body still gets 401.
+    let body_limit = (state.config.max_write_bytes.saturating_mul(4) / 3)
+        .saturating_add(1024 * 1024)
+        .max(64 * 1024 * 1024);
+    let body_limit = usize::try_from(body_limit).unwrap_or(usize::MAX);
     Router::new()
         .route("/health", get(health))
         .route("/mcp", post(mcp_handler))
         .with_state(state.clone())
-        // Axum's 2 MB default body limit would reject legitimate tool
-        // payloads (write_file accepts up to 50 MB) with 413 before the
-        // handler ever sees them; the per-tool caps enforce the limits
-        // instead (wave-2 fix — the Python server has no body limit).
-        .layer(DefaultBodyLimit::disable())
+        .layer(DefaultBodyLimit::max(body_limit))
         .layer(middleware::from_fn_with_state(state, auth_middleware))
 }
 
@@ -153,8 +223,17 @@ const REBIND_BACKOFF: &[u64] = &[2, 5, 10, 30, 60];
 const REBIND_LONG_RUN_SECS: u64 = 300;
 
 /// Serve forever (until a clean shutdown signal), rebinding on transient
-/// `io::Error`s with backoff. Returns on clean shutdown.
-pub async fn run(state: AppState) {
+/// `io::Error`s with backoff. Returns `Ok` on clean shutdown, or `Err`
+/// (without ever echoing the token) when the configured token is below
+/// the minimum length — defence in depth behind the CLI's check.
+pub async fn run(state: AppState) -> Result<(), String> {
+    if !crate::config::token_acceptable(&state.redactor.token()) {
+        return Err(format!(
+            "ERROR: token in {} is missing or too short (minimum {} characters). Generate a real one:\n   openssl rand -hex 32",
+            state.config.config_path().display(),
+            crate::config::MIN_TOKEN_LEN
+        ));
+    }
     let host = state.config.host.clone();
     let port = state.config.port;
     tracing::info!("{SERVER_NAME} v{VERSION} starting on {host}:{port}");
@@ -180,12 +259,16 @@ pub async fn run(state: AppState) {
             }
         };
         let app = build_app(state.clone());
-        let serve = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal());
+        let serve = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_signal());
         match serve.await {
             Ok(()) => {
                 // Clean shutdown (SIGTERM/SIGINT): exit 0, no rebind.
                 tracing::info!("{SERVER_NAME} shutting down cleanly");
-                return;
+                return Ok(());
             }
             Err(e) => {
                 bind_failed(&state, e, &mut backoff_idx, started).await;
@@ -224,13 +307,13 @@ fn reload_token(state: &AppState, source: &str) {
         &state.config.state_dir,
         &state.config.home_dir,
     ) {
-        Ok(cfg) if !cfg.token.is_empty() => {
+        Ok(cfg) if crate::config::token_acceptable(&cfg.token) => {
             state.redactor.set_token(&cfg.token);
             tracing::info!("token reloaded ({source}); new token in effect");
         }
         Ok(_) => {
             tracing::error!(
-                "{source} reload ignored: token is empty in the config file; keeping the current token"
+                "{source} reload ignored: token is empty or too short in the config file; keeping the current token"
             );
         }
         Err(e) => {

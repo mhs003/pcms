@@ -32,6 +32,15 @@ pub const LEGACY_ENV_PREFIX: &str = "REMOTE_PC_MCP_";
 /// File name of the configuration file inside the config dir.
 pub const CONFIG_FILE_NAME: &str = "conf.toml";
 
+/// Minimum acceptable bearer-token length. Shorter tokens are refused
+/// at startup, rejected on reload, and never authorised against.
+pub const MIN_TOKEN_LEN: usize = 32;
+
+/// True iff `token` is long enough to serve with.
+pub fn token_acceptable(token: &str) -> bool {
+    token.len() >= MIN_TOKEN_LEN
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub token: String,
@@ -44,6 +53,8 @@ pub struct Config {
     pub max_download_bytes: u64,
     pub max_shell_output_bytes: u64,
     pub max_process_output_bytes: u64,
+    pub auth_failure_limit: usize,
+    pub max_concurrent_requests: usize,
     pub screen_max_edge: i64,
     pub screen_max_pixels: i64,
     /// Directory holding `conf.toml` (`$XDG_CONFIG_HOME/pcms` or
@@ -157,6 +168,15 @@ token = "{token}"
 # max_shell_output_bytes = 1048576
 # max_process_output_bytes = 1048576
 
+# Failed-auth attempts allowed per client IP per 60 s window before
+# further attempts get 429. Behind a tunnel that presents one shared
+# source IP, all clients share one bucket.
+# auth_failure_limit = 20
+
+# Maximum requests handled concurrently; excess requests get 503.
+# /health is exempt from both limits.
+# max_concurrent_requests = 32
+
 # Screenshot size limits (pixels). 0 disables that limit.
 # screen_max_edge = 1568
 # screen_max_pixels = 1150000
@@ -226,6 +246,14 @@ fn default_max_process_output_bytes() -> u64 {
     1024 * 1024
 }
 
+fn default_auth_failure_limit() -> usize {
+    20
+}
+
+fn default_max_concurrent_requests() -> usize {
+    32
+}
+
 fn default_screen_max_edge() -> i64 {
     1568
 }
@@ -282,6 +310,10 @@ struct FileConfig {
     max_shell_output_bytes: u64,
     #[serde(default = "default_max_process_output_bytes")]
     max_process_output_bytes: u64,
+    #[serde(default = "default_auth_failure_limit")]
+    auth_failure_limit: usize,
+    #[serde(default = "default_max_concurrent_requests")]
+    max_concurrent_requests: usize,
     #[serde(default = "default_screen_max_edge")]
     screen_max_edge: i64,
     #[serde(default = "default_screen_max_pixels")]
@@ -350,6 +382,8 @@ pub fn load_from(
         max_download_bytes: file.max_download_bytes,
         max_shell_output_bytes: file.max_shell_output_bytes,
         max_process_output_bytes: file.max_process_output_bytes,
+        auth_failure_limit: file.auth_failure_limit,
+        max_concurrent_requests: file.max_concurrent_requests,
         screen_max_edge: file.screen_max_edge,
         screen_max_pixels: file.screen_max_pixels,
         config_dir: cfg_dir.to_path_buf(),
@@ -559,6 +593,11 @@ mod tests {
         assert_eq!(cfg.max_download_bytes, 2 * 1024 * 1024 * 1024);
         assert_eq!(cfg.max_shell_output_bytes, 1024 * 1024);
         assert_eq!(cfg.max_process_output_bytes, 1024 * 1024);
+        assert_eq!(cfg.auth_failure_limit, 20);
+        assert_eq!(cfg.max_concurrent_requests, 32);
+        assert!(!token_acceptable(""));
+        assert!(!token_acceptable(&"x".repeat(MIN_TOKEN_LEN - 1)));
+        assert!(token_acceptable(&"x".repeat(MIN_TOKEN_LEN)));
         assert_eq!(cfg.screen_max_edge, 1568);
         assert_eq!(cfg.screen_max_pixels, 1_150_000);
         assert_eq!(cfg.procs_file(), dir.join("state").join("procs.json"));

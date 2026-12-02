@@ -248,7 +248,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         AppState {
             config: Arc::new(Config {
-                token: "tok".to_string(),
+                token: "0123456789abcdef0123456789abcdef".to_string(),
                 host: "127.0.0.1".to_string(),
                 port: 18765,
                 allowed_hosts: vec![],
@@ -258,17 +258,28 @@ mod tests {
                 max_download_bytes: 2 * 1024 * 1024 * 1024,
                 max_shell_output_bytes: 1024 * 1024,
                 max_process_output_bytes: 1024 * 1024,
+                auth_failure_limit: 20,
+                max_concurrent_requests: 32,
                 screen_max_edge: 1568,
                 screen_max_pixels: 1_150_000,
                 config_dir: dir.clone(),
                 state_dir: dir.join("state"),
                 home_dir: "/home/test".into(),
             }),
-            redactor: Arc::new(Redactor::new("/home/test", dir.to_str().unwrap(), "tok")),
+            redactor: Arc::new(Redactor::new(
+                "/home/test",
+                dir.to_str().unwrap(),
+                "0123456789abcdef0123456789abcdef",
+            )),
             ui_lock: Arc::new(tokio::sync::Mutex::new(())),
             registry: Arc::new(tokio::sync::Mutex::new(ProcessRegistry::load(
                 &dir.join("state"),
             ))),
+            auth_limiter: Arc::new(crate::auth::FailedAuthLimiter::new(
+                20,
+                crate::auth::AUTH_FAILURE_WINDOW,
+            )),
+            request_semaphore: Arc::new(tokio::sync::Semaphore::new(32)),
         }
     }
 

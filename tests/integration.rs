@@ -1610,3 +1610,178 @@ async fn process_output_bounded_by_cap() {
         &stdout[stdout.len().saturating_sub(80)..]
     );
 }
+
+#[tokio::test]
+async fn oversize_body_is_413_and_no_auth_is_401() {
+    // Test config max_write_bytes = 1 MiB, so the derived body limit
+    // is the 64 MiB floor.
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let big = vec![b'x'; 64 * 1024 * 1024 + 1];
+    let resp = s
+        .client()
+        .post(s.url("/mcp"))
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {}", s.token))
+        .body(big.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+    // Auth is the outer layer: no token, oversize body -> 401, not
+    // 413. Raw socket, headers only: the middleware answers before
+    // the body is sent (a full upload would race the early response
+    // and can broken-pipe on the client side).
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", s.port))
+        .await
+        .unwrap();
+    let headers = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        big.len()
+    );
+    stream.write_all(headers.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => {
+                response.extend_from_slice(&buf[..n]);
+                if response.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Ok(Err(e)) => panic!("reading 401 response: {e}"),
+        }
+    }
+    let response = String::from_utf8_lossy(&response);
+    assert!(
+        response.starts_with("HTTP/1.1 401"),
+        "no-auth oversize must be 401, got: {response}"
+    );
+}
+
+#[tokio::test]
+async fn failed_auth_rate_limited_after_limit() {
+    let mut s = Server::spawn(&["auth_failure_limit = 3"]);
+    s.wait_health().await;
+    let init = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}},
+    });
+    for attempt in 1..=3 {
+        let (status, _) = s.mcp_raw(init.clone(), Some("wrong-token")).await;
+        assert_eq!(status, 401, "attempt {attempt}");
+    }
+    // Fourth attempt: 429 with Retry-After, even with the right token
+    // (the pre-check refuses without authorising).
+    let resp = s
+        .client()
+        .post(s.url("/mcp"))
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {}", s.token))
+        .json(&init)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    assert!(resp.headers().contains_key("retry-after"));
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"], "Too many failed authentication attempts");
+    // /health bypasses the limiter.
+    let resp = s.client().get(s.url("/health")).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
+async fn concurrency_bound_503_and_health_exempt() {
+    let mut s = Server::spawn(&["max_concurrent_requests = 1"]);
+    s.wait_health().await;
+    // Occupy the single permit with a 3 s shell_exec in the background.
+    let url = s.url("/mcp");
+    let token = s.token.clone();
+    let client = s.client();
+    let background = tokio::spawn(async move {
+        client
+            .post(url)
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "shell_exec", "arguments": {"command": "sleep 3"}},
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    });
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let (status, body) = s
+        .mcp_raw(
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            Some(&s.token.clone()),
+        )
+        .await;
+    assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"], "Server busy");
+    // /health bypasses the semaphore.
+    let resp = s.client().get(s.url("/health")).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(background.await.unwrap(), 200);
+}
+
+#[tokio::test]
+async fn short_token_serve_and_start_refuse() {
+    let config_home = unique_dir("short-token-config");
+    let state_home = unique_dir("short-token-state");
+    let config_dir = config_home.join("pcms");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let conf_path = config_dir.join("conf.toml");
+    std::fs::write(
+        &conf_path,
+        format!(
+            "token = \"abc123\"\nhost = \"127.0.0.1\"\nport = {}\n",
+            free_port()
+        ),
+    )
+    .unwrap();
+    let env = cli_env(&config_home, &state_home);
+    for cmd in ["serve", "start"] {
+        let (ok, stdout, stderr) = run_cli_with_env(&[cmd], &env);
+        assert!(!ok, "pcms {cmd} with a short token must fail");
+        assert!(
+            stderr.contains(&conf_path.display().to_string()),
+            "{cmd} error must name the config path: {stderr}"
+        );
+        assert!(
+            stderr.contains("openssl rand -hex 32"),
+            "{cmd} error must hint at generation: {stderr}"
+        );
+        assert!(
+            !stderr.contains("abc123") && !stdout.contains("abc123"),
+            "{cmd} must never echo the token: {stdout} {stderr}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&config_home);
+    let _ = std::fs::remove_dir_all(&state_home);
+}
+
+#[tokio::test]
+async fn rotate_to_short_token_in_file_keeps_old_token() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let conf_path = s.config_home.join("pcms").join("conf.toml");
+    let conf = std::fs::read_to_string(&conf_path).unwrap();
+    let new_conf = conf.replacen(&s.token.clone(), "abc123", 1);
+    assert_ne!(new_conf, conf, "test setup: token line must be replaced");
+    std::fs::write(&conf_path, new_conf).unwrap();
+    // The config watch polls every ~2 s; give it time to see (and
+    // refuse) the short token.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}});
+    let (status, _) = s.mcp_raw(list.clone(), Some(&s.token.clone())).await;
+    assert_eq!(status, 200, "old token must keep working");
+    let (status, _) = s.mcp_raw(list, Some("abc123")).await;
+    assert_eq!(status, 401, "short token must not authorise");
+}
