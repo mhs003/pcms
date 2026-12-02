@@ -7,3 +7,7 @@ target/
 
 # Temporary files
 *.tmp
+
+# proptest regression seeds are NOT ignored: a failing case writes
+# tests/proptest-regressions/*.txt, which is committed with the fix
+# so the exact case replays forever (see TESTING.md).

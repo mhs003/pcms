@@ -130,8 +130,12 @@ pub fn check_path_config(config: &Config, path: &Path, access: PathAccess) -> Re
     )
 }
 
+/// [`check_path_config`] with every directory injected: the pure
+/// decision function behind the path guard (property-tested in
+/// `tests/property.rs`). `exe` is the running binary to protect
+/// (`None` skips that one check); `cwd` resolves relative targets.
 #[allow(clippy::too_many_arguments)]
-fn check_path_dirs(
+pub fn check_path_dirs(
     paths: &PathsSafetyConfig,
     config_dir: &Path,
     state_dir: &Path,

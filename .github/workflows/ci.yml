@@ -18,11 +18,8 @@ name: CI
 # Coverage has NO pass threshold: the numbers are reported honestly as
 # an artifact and in the job summary. Do not add a fake 100% threshold.
 #
-# The test job's steps are named one per test kind so they are easy to
-# split or retarget. A separate testing agent owns the exact test
-# commands: when new test targets land (property-based, fuzz-style,
-# concurrency/stress), split the single suite step below into one step
-# per kind — do not drop a kind silently.
+# The test job runs one step per test kind (unit, property+garbage,
+# integration, stress — see TESTING.md). Do not drop a kind silently.
 #
 # Windows note: the Windows job runs build + clippy + fmt, NOT the full
 # test suite. The integration tests exercise Unix-only paths (systemd
@@ -48,11 +45,19 @@ jobs:
       - name: Install Rust toolchain (stable)
         run: rustup toolchain install stable --profile minimal
 
-      # Kinds covered by this one command today: unit, integration,
-      # property-based, fuzz-style, concurrency/stress. Split into one
-      # step per kind when the testing agent defines per-kind commands.
-      - name: Run full test suite (all kinds)
-        run: cargo test --release
+      # One step per test kind (see TESTING.md). The full local gate
+      # is still `cargo test --release`, which runs all of these.
+      - name: Unit tests
+        run: cargo test --release --lib
+
+      - name: Property + garbage tests
+        run: cargo test --release --test property --test garbage
+
+      - name: Integration tests (real binary)
+        run: cargo test --release --test integration
+
+      - name: Stress / concurrency / soak tests
+        run: cargo test --release --test stress
 
   lint:
     name: clippy + fmt (Linux)
