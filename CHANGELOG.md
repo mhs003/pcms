@@ -7,6 +7,23 @@ This file records releases of `pc-control-mcp` from 0.7.0 onward.
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-12-02
+
+### Added
+
+- Hardcore testing: property tests (proptest) for redaction,
+  screen math, keyboard builders, config load/rotation, and the
+  path guard; garbage/fuzz-style tests (arbitrary bytes/JSON/TOML,
+  mutations, garbage arguments for all 23 tools under a
+  side-effect whitelist); bounded stress tests (16 clients × 25
+  mixed calls, registry races, token rotation under load) and
+  soak tests. CI runs one step per test kind. New docs:
+  SECURITY.md (threat model, audit findings F1–F24) and
+  TESTING.md (test kinds, bounds, coverage honesty). Release
+  workflow hardened: least-privilege permissions
+  (`contents: write` only on the release job), full test suite
+  in the validate job, idempotent release create/upload.
+
 ### Added
 
 - Eight new tools (23 total): `search_files` (recursive name-substring

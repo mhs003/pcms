@@ -9,7 +9,7 @@ Run everything from the repo root.
 
 ```bash
 cargo build --release                                  # build target/release/pcms
-cargo test --release                                   # all tests (unit + integration)
+cargo test --release                                   # all tests (unit/property/garbage/integration/stress)
 cargo clippy --release --all-targets -- -D warnings    # must be zero warnings
 cargo fmt                                              # format
 cargo fmt --check                                      # verify formatting, no changes
@@ -178,6 +178,11 @@ cargo run -- serve
   schemas, dispatch).
 - `tests/integration.rs` — black-box tests against the real release
   binary; unit tests live in the modules they cover.
+- `tests/property.rs` / `tests/garbage.rs` / `tests/stress.rs` —
+  property, garbage/fuzz-style, and stress/soak suites (shared
+  harness in `tests/common/mod.rs`); see TESTING.md.
+- `SECURITY.md` — security policy, threat model, audit findings
+  F1–F24. `TESTING.md` — test kinds, bounds, coverage honesty.
 
 ## Adding a new tool
 
@@ -222,11 +227,53 @@ cargo run -- serve
   configs, no commented-out code, no unrelated drive-by edits. Check
   `git status` and `git diff --stat` before every commit.
 
+## Testing
+
+- Kinds: unit (`--lib`), property + garbage
+  (`--test property --test garbage`), integration
+  (`--test integration`), stress/soak (`--test stress`). CI runs
+  one step per kind; the local gate is the full
+  `cargo test --release`. Details and bounds: TESTING.md.
+- Property tests use constrained generators so the invariant is
+  the real contract. A failing property writes
+  `tests/proptest-regressions/*.txt` — commit that file with the
+  fix, never gitignore it.
+- Garbage tests obey a side-effect whitelist: mutating tools only
+  ever get invalid arguments; valid executions are read-class
+  tools against scratch paths only. Never add a valid
+  screenshot/shell/download/write/kill call to a garbage test.
+- Stress/soak tests stay bounded (fixed client/call counts, 60 s
+  timeouts, finite producers). The real-binary soak is
+  `#[ignore]`d with its manual command in TESTING.md.
+- Coverage is reported (cargo llvm-cov artifact + job summary)
+  with no threshold gate. Quote a coverage number only with the
+  commit and date it was measured at; never inflate it.
+
+## Release gate checklist
+
+- No tag without the user's explicit go-ahead. Tagging is the
+  user's call; agents never create or push a tag.
+- Before any release: full gate green locally (build, test,
+  clippy, fmt), CI green on master, `Cargo.toml` version is the
+  release version, CHANGELOG.md has a `## [X.Y.Z]` section for it
+  (the release workflow extracts it as the notes and fails
+  without it), README/ARCHITECTURE/SECURITY/TESTING consistent
+  with the code.
+- The release workflow (`.github/workflows/release.yml`) runs on
+  `vX.Y.Z` tags only: validate (tag == Cargo version, changelog
+  section, full test suite), build Linux + Windows x86_64
+  (required) and macOS aarch64 + Linux aarch64 (best-effort),
+  then create-or-update the GitHub release with SHA256 files.
+  Only the release job has `contents: write`.
+- macOS/aarch64 release builds are unproven until the first tag
+  exercises them; say so, do not claim them.
+
 ## Docs
 
 - ARCHITECTURE.md is the design record. Update both files whenever a
   design decision changes; never let the code and the docs disagree
   silently. If they do disagree, the code wins — fix the doc, and say
   so in the change.
-- README.md is the user-facing doc; CHANGELOG.md records releases.
-  Keep all three consistent with the code.
+- README.md is the user-facing doc; CHANGELOG.md records releases;
+  SECURITY.md is the security policy/threat model; TESTING.md is
+  the test record. Keep all of them consistent with the code.

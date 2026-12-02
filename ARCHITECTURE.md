@@ -443,7 +443,8 @@ What the server does protect:
   stripped.
 - **Tool gating (`safety` module):** `[safety.tools]` deny > allow >
   `[safety] read_only` (read tools: `read_file`, `list_directory`,
-  `system_info`, `get_process_output`). Hidden tools are filtered
+  `system_info`, `get_process_output`, `search_files`, `file_stat`,
+  `list_processes`, `disk_usage`). Hidden tools are filtered
   from `tools/list` and the dispatch choke point refuses them
   exactly like unknown tools. Names are validated at config load
   against `TOOL_NAMES` in `lib` (pinned to `tool_defs()` by test, so
@@ -551,6 +552,44 @@ What the server deliberately does NOT protect against:
   publicly. The Host allowlist is not a substitute for network
   isolation.
 
+### Decisions recorded
+
+- **Shell allowlist is the default, with a read-mostly list.**
+  `mode = "allowlist"` tokenizes and execs directly; the default
+  `allowed_commands` excludes network fetchers (SSRF bypass),
+  interpreters/shells, and git (hook/config code execution).
+  `unrestricted` (full shell, root-equivalent token) and `deny`
+  are explicit opt-ins.
+- **Safety config structure:** one `[safety]` umbrella in
+  `conf.toml` (`read_only` plus `network`, `download`, `shell`,
+  `kill`, `process`, `tools`, `paths`, `audit` sub-tables),
+  unknown keys rejected at every level, every default the safe
+  one.
+- **Audit fails closed for mutating tools:** the intent entry is
+  written before dispatch and the tool does not run if that write
+  fails; reads fail open; denied attempts are recorded.
+- **Read-deny scope:** reads of `~/.ssh`, `~/.gnupg`, `conf.toml`
+  itself, and the state dir are always refused; other config-dir
+  files stay readable. Writes additionally refuse the whole
+  config dir and the running binary.
+- **Windows start-on-login is a Task Scheduler logon task**
+  (generated XML, least privilege, restart-on-failure), not a
+  Windows service — the server needs the interactive desktop
+  session, which a Session 0 service cannot reach.
+- **`chrono` deny exception:** `cargo deny` ignores the chrono
+  unmaintained advisory (RUSTSEC-2026-0543) because chrono only
+  formats locally generated timestamps and never parses untrusted
+  input; migration is deferred and the exception is recorded in
+  `deny.toml`.
+- **Body-limit derivation:** request bodies are capped at
+  `max(64 MiB, max_write_bytes * 4/3 + 1 MiB)` so a base64
+  `write_file` payload at the write cap still fits (4/3 inflation
+  plus JSON slack) while unbounded bodies never buffer.
+- **Shared-IP auth limiter:** failed-auth limiting is per client
+  IP, so behind a tunnel presenting one shared source IP all
+  clients share one bucket and one client's failures can briefly
+  rate-limit the others. Accepted tradeoff; `/health` is exempt.
+
 ## Runtime files (config + state dirs; nothing in the checkout)
 
 Config dir: Linux `$XDG_CONFIG_HOME/pcms` (else `~/.config/pcms`),
@@ -573,9 +612,13 @@ used).
 
 Verified (implementation work, counts confirmed from the source):
 
-- **100 tests pass: 70 unit + 30 integration** (counted from the
-  test attributes in `src/` and `tests/integration.rs`). Clippy
-  reports zero warnings (`-D warnings`); `cargo fmt --check` is clean.
+- **222 tests pass: 135 unit + 18 property + 7 garbage + 58
+  integration + 4 stress** (plus 1 ignored manual real-binary
+  soak; see TESTING.md). Clippy reports zero warnings
+  (`-D warnings`); `cargo fmt --check` is clean. CI runs the same
+  suite split per kind, plus Windows build/clippy/fmt,
+  `cargo audit` + `cargo deny`, and a coverage report with no
+  threshold gate.
 - **Live verification with a real MCP client on port 18765** (the
   production port 8765 was never used for testing).
 - **All 23 tools** are implemented and listed by `tools/list`;
