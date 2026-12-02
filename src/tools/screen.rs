@@ -116,7 +116,11 @@ pub async fn take_screenshot(args: &Value, state: &AppState) -> ToolResult {
     // Self-protection for an explicit save path (the default temp path
     // is exempt).
     if let Some(path) = &save_path {
-        if let Err(msg) = crate::safety::assert_not_protected(state, std::path::Path::new(path)) {
+        if let Err(msg) = crate::safety::check_path(
+            state,
+            std::path::Path::new(path),
+            crate::safety::PathAccess::Write,
+        ) {
             return err_dict(state.redactor.sanitize(&msg));
         }
     }

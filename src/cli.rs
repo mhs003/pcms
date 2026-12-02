@@ -566,23 +566,32 @@ async fn cmd_start(cfg: &Config) -> ExitCode {
 
 async fn cmd_status(cfg: &Config) -> ExitCode {
     let url = base_url(cfg);
+    // Safety posture from the loaded config, on every branch.
+    let posture = crate::safety::posture_summary(cfg);
     if let Some(pid) = read_pid_file(cfg) {
         if is_our_pid(pid, &own_binary_path(), &cfg.state_dir) {
             if health_ok(cfg).await {
                 println!("pc-control-mcp is running (pid {pid}) at {url}");
+                println!("  {posture}");
                 return ExitCode::SUCCESS;
             }
             println!("pc-control-mcp process {pid} exists but /health is not responding");
             println!("  log: {}", run_log(cfg).display());
+            println!("  {posture}");
             return ExitCode::from(1);
         }
     }
     remove_pid_file(cfg);
     if health_ok(cfg).await {
         println!("pc-control-mcp is responding at {url} (not started by pcms)");
+        println!("  {posture}");
+        println!(
+            "  note: posture is from this config file; the responding server was not started by pcms and may use different settings"
+        );
         return ExitCode::SUCCESS;
     }
     println!("pc-control-mcp is stopped");
+    println!("  {posture}");
     ExitCode::from(3)
 }
 

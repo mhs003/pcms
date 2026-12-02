@@ -204,6 +204,11 @@ fn read_capped<R: Read>(reader: R, max: u64) -> std::io::Result<Option<Vec<u8>>>
 
 pub async fn read_file(args: &Value, state: &AppState) -> ToolResult {
     let path = arg_str(args, "path", "").to_string();
+    if let Err(msg) =
+        crate::safety::check_path(state, Path::new(&path), crate::safety::PathAccess::Read)
+    {
+        return err_dict(state.redactor.sanitize(&msg));
+    }
     let encoding = arg_str(args, "encoding", "utf-8").to_string();
     let max = state.config.max_read_bytes;
     let redactor: Arc<Redactor> = state.redactor.clone();
@@ -310,8 +315,11 @@ pub async fn write_file(args: &Value, state: &AppState) -> ToolResult {
             ));
         }
         let p = PathBuf::from(&path);
-        // Self-protection: never overwrite pcms config/state/binary.
-        if let Err(msg) = crate::safety::assert_not_protected_config(&config, &p) {
+        // Path policy + self-protection: never overwrite pcms
+        // config/state/binary or denied/outside-allow roots.
+        if let Err(msg) =
+            crate::safety::check_path_config(&config, &p, crate::safety::PathAccess::Write)
+        {
             return err_dict(redactor.sanitize(&msg));
         }
         // Parent directories are created AFTER the size check.
@@ -408,6 +416,11 @@ fn collect_entries(
 
 pub async fn list_directory(args: &Value, state: &AppState) -> ToolResult {
     let path = arg_str(args, "path", "").to_string();
+    if let Err(msg) =
+        crate::safety::check_path(state, Path::new(&path), crate::safety::PathAccess::Read)
+    {
+        return err_dict(state.redactor.sanitize(&msg));
+    }
     let recursive = arg_bool(args, "recursive", false);
     let max_entries = state.config.max_list_entries;
     let max_depth = state.config.max_list_depth;

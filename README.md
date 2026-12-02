@@ -448,6 +448,20 @@ max_list_depth = 32
 # output_disk_cap_bytes = 10485760
 # ttl_secs = 86400
 #
+# [safety]
+# read_only = false
+#
+# [safety.tools]
+# allow = []
+# deny = []
+#
+# [safety.paths]
+# allow = []
+# deny = []
+#
+# [safety.audit]
+# enabled = true
+#
 # [safety.shell]
 # mode = "allowlist"
 # allowed_commands = ["ls", "cat", "echo"]
@@ -475,6 +489,12 @@ max_list_depth = 32
 | `safety.process.ttl_secs` | `86400` (24 h) | Maximum job lifetime; the watcher kills a running job older than this. |
 | `safety.shell.mode` | `allowlist` | `allowlist`: no shell, metacharacters rejected, argv[0] must be in `allowed_commands`, exec'd directly. `unrestricted`: full `sh -c` / `cmd.exe /C` (root-equivalent). `deny`: shell tools always fail. |
 | `safety.shell.allowed_commands` | _(read-mostly list)_ | Commands allowed in allowlist mode (basename match; empty list denies all). Default: ls, cat, head, tail, grep, rg, find, echo, pwd, whoami, date, df, du, ps, uname, hostname, wc, sort, uniq, cut, tr, stat, file, which, mkdir, touch, cp, mv, seq, sleep, true, false, test, basename, dirname, realpath, readlink, id, uptime, free, lsblk, ip, ping. Network fetchers (curl/wget), interpreters/shells, and git are deliberately excluded. |
+| `safety.read_only` | `false` | Only `read_file`, `list_directory`, `system_info`, `get_process_output` are visible/callable (unless `[safety.tools] allow` lists more; deny still wins). |
+| `safety.tools.allow` | _(empty)_ | When non-empty, only these tools are visible/callable. Names validated at startup. |
+| `safety.tools.deny` | _(empty)_ | These tools are hidden from `tools/list`; calls fail exactly like an unknown tool (-32602). Deny beats allow and read-only. |
+| `safety.paths.allow` | _(empty)_ | When non-empty, file/download/screenshot/working-dir targets must be under an allow root (`~/` expands). |
+| `safety.paths.deny` | _(empty)_ | Targets under a deny root are refused. Deny beats allow. |
+| `safety.audit.enabled` | `true` | JSONL audit log at `<state dir>/audit.log`; mutating tools fail closed when an audit write fails. |
 
 ### Migrating from 0.7.0
 
@@ -516,7 +536,7 @@ referenced the project directory's `.env` file and must be replaced.
   `Authorization: Bearer <token>` (see [Security](#security)).
 - **`/health`:** `GET /health`, no authentication, HTTP 200,
   `Content-Type: application/json`, body exactly
-  `{"status": "ok", "server": "pc-control-mcp", "version": "0.7.0"}`.
+  `{"status": "ok", "server": "pc-control-mcp", "version": "0.9.0"}`.
   It is the sole readiness signal used by `pcms start`.
 - **No TLS** in the server itself; TLS is expected from a reverse proxy if
   ever needed. The server binds one listener.
@@ -593,13 +613,39 @@ root-equivalent credential. Treat it like one either way.
   — that is an explicit root-equivalent opt-in — or `mode = "deny"` to
   disable the shell tools. Internal commands (screenshot capture) are
   not user commands and bypass this gate via direct exec.
-- **Self-protection.** `write_file`, `download_file` destinations and
-  explicit `take_screenshot` save paths refuse targets that resolve
-  (symlinks and `..` included) into the pcms config dir or state dir,
-  or onto the running binary — a caller cannot rewrite `conf.toml`,
-  the registry/logs, or the executable through the file tools. Note
-  this is bypassable under `unrestricted` shell mode; it is meaningful
-  with the allowlist (or deny) mode.
+- **Tool gating.** `[safety] read_only = true` leaves only
+  `read_file`, `list_directory`, `system_info` and
+  `get_process_output` visible/callable. `[safety.tools] allow/deny`
+  refine that (precedence: deny > allow > read-only; a non-empty
+  allow list means only those tools). Hidden tools disappear from
+  `tools/list` and calls fail exactly like an unknown tool, so their
+  existence is not leaked. Tool names are validated at startup — a
+  typo is a startup error.
+- **Path policy + self-protection.** `[safety.paths] allow/deny`
+  roots apply to `read_file`/`write_file`/`list_directory`,
+  `download_file` destinations, explicit `take_screenshot` save
+  paths, and explicit shell/`start_process` working directories
+  (deny wins; a non-empty allow list confines targets to its roots;
+  symlinks and `..` are resolved before comparing). Always on top:
+  writes into the pcms config/state dirs, `~/.ssh`, `~/.gnupg`, or
+  onto the running binary are refused, and reads of `~/.ssh`,
+  `~/.gnupg`, `conf.toml` itself (it holds the token), and the state
+  dir (audit/registry/logs) are refused. Honest limitation: shell
+  allowlist argv paths are not path-checked (only `working_dir`
+  is), so an allowlisted `cp`/`cat` can still touch files the file
+  tools refuse, and `unrestricted` shell bypasses path policy
+  entirely — combine it with read-only mode, tool deny lists, or
+  shell deny for a hard boundary.
+- **Audit log.** Every `tools/call` is appended as JSONL to
+  `<state dir>/audit.log` (rotated 10 MiB × 5):
+  `{ts, tool, args, decision, ok, duration_ms}` with arguments
+  redacted (current and retired tokens) and truncated; file
+  contents / typed text are never logged, only their length.
+  Denied attempts are recorded. When `[safety.audit] enabled`
+  (default), a mutating tool's intent entry is written before
+  dispatch and the tool does not execute if that write fails
+  (fail closed); read-only tools fail open. `pcms status` and the
+  startup log print a one-line safety posture summary.
 - **Token required at startup.** If `token` is unset or
   empty in `conf.toml`, the server exits with an error and never opens a listener.
   Generate a 32-byte hex token (`openssl rand -hex 32` — or run

@@ -105,6 +105,7 @@ pub async fn dispatch(body: &Value, state: &AppState) -> RpcResponse {
         "tools/list" => {
             let list: Vec<Value> = tools::tool_defs()
                 .iter()
+                .filter(|d| crate::safety::tool_allowed(&state.config.safety, d.name))
                 .map(|d| {
                     serde_json::json!({
                         "name": d.name,
@@ -125,47 +126,138 @@ pub async fn dispatch(body: &Value, state: &AppState) -> RpcResponse {
                 .get("arguments")
                 .cloned()
                 .unwrap_or(serde_json::json!({}));
-            if name.is_empty() {
-                return error(&id, -32602, "Invalid params: missing tool name".to_string());
-            }
-            match tools::dispatch(&name, &args, state).await {
-                Err(msg) => error(&id, -32602, msg),
-                Ok(None) => error(&id, -32602, format!("Unknown tool: {name}")),
-                Ok(Some(Ok(crate::tools::ToolOutcome::Dict(dict)))) => result(
-                    &id,
+            tool_call(&id, &name, &args, state).await
+        }
+        _ => error(&id, -32601, format!("Method not found: {method}")),
+    }
+}
+
+/// One `tools/call`, wrapped in the audit log (see `crate::audit`):
+/// denied attempts (missing/unknown/hidden tool, invalid params) get
+/// a `deny` entry; mutating tools get an intent entry before dispatch
+/// and fail closed when it cannot be written; every executed call
+/// gets a completion entry with `ok` and `duration_ms`.
+async fn tool_call(id: &Value, name: &str, args: &Value, state: &AppState) -> RpcResponse {
+    let started = std::time::Instant::now();
+    let audit_deny = |state: &AppState| {
+        if let Err(e) = state
+            .audit
+            .append(name, args, "deny", Some(false), 0, &state.redactor)
+        {
+            tracing::warn!(
+                "audit log append failed for denied tool call: {}",
+                state.redactor.sanitize_log(&e)
+            );
+        }
+    };
+    if name.is_empty() {
+        audit_deny(state);
+        return error(id, -32602, "Invalid params: missing tool name".to_string());
+    }
+    let known = tools::tool_defs().iter().any(|d| d.name == name);
+    if !known || !crate::safety::tool_allowed(&state.config.safety, name) {
+        // Hidden tools are indistinguishable from unknown ones.
+        audit_deny(state);
+        return error(id, -32602, format!("Unknown tool: {name}"));
+    }
+    if !args.is_object() {
+        audit_deny(state);
+        return error(
+            id,
+            -32602,
+            "Invalid params: arguments must be an object".to_string(),
+        );
+    }
+    if let Some(msg) = validate_args(name, args) {
+        audit_deny(state);
+        return error(id, -32602, msg);
+    }
+    let mutating = !crate::safety::READ_ONLY_TOOLS.contains(&name);
+    if mutating {
+        if let Err(e) = state
+            .audit
+            .append(name, args, "allow", None, 0, &state.redactor)
+        {
+            // Fail closed: no audit trail, no mutation.
+            let msg = format!(
+                "audit log unavailable; refusing mutating tool '{name}': {}",
+                state.redactor.sanitize_log(&e)
+            );
+            tracing::error!("{msg}");
+            let err_dict = serde_json::json!({"error": msg});
+            return result(
+                id,
+                serde_json::json!({
+                    "content": [{"type": "text", "text": serde_json::to_string(&err_dict).unwrap_or_default()}],
+                    "structuredContent": err_dict,
+                    "isError": true,
+                }),
+            );
+        }
+    }
+    let (ok, response) = match tools::dispatch(name, args, state).await {
+        Err(msg) => (false, error(id, -32602, msg)),
+        Ok(None) => (false, error(id, -32602, format!("Unknown tool: {name}"))),
+        Ok(Some(Ok(crate::tools::ToolOutcome::Dict(dict)))) => {
+            let ok = dict.get("error").is_none();
+            (
+                ok,
+                result(
+                    id,
                     serde_json::json!({
                         "content": [{"type": "text", "text": serde_json::to_string(&dict).unwrap_or_default()}],
                         "structuredContent": dict,
                         "isError": false,
                     }),
                 ),
-                // take_screenshot (spec §5.10): one JPEG image block + one
-                // JSON text block, no structuredContent (structured_output=False).
-                Ok(Some(Ok(crate::tools::ToolOutcome::Screenshot { jpeg_b64, info }))) => result(
-                    &id,
+            )
+        }
+        // take_screenshot (spec §5.10): one JPEG image block + one
+        // JSON text block, no structuredContent (structured_output=False).
+        Ok(Some(Ok(crate::tools::ToolOutcome::Screenshot { jpeg_b64, info }))) => (
+            true,
+            result(
+                id,
+                serde_json::json!({
+                    "content": [
+                        {"type": "image", "data": jpeg_b64, "mimeType": "image/jpeg"},
+                        {"type": "text", "text": serde_json::to_string(&info).unwrap_or_default()},
+                    ],
+                    "isError": false,
+                }),
+            ),
+        ),
+        Ok(Some(Err(e))) => {
+            let err_dict = serde_json::json!({"error": e.0});
+            (
+                false,
+                result(
+                    id,
                     serde_json::json!({
-                        "content": [
-                            {"type": "image", "data": jpeg_b64, "mimeType": "image/jpeg"},
-                            {"type": "text", "text": serde_json::to_string(&info).unwrap_or_default()},
-                        ],
-                        "isError": false,
+                        "content": [{"type": "text", "text": serde_json::to_string(&err_dict).unwrap_or_default()}],
+                        "structuredContent": err_dict,
+                        "isError": true,
                     }),
                 ),
-                Ok(Some(Err(e))) => {
-                    let err_dict = serde_json::json!({"error": e.0});
-                    result(
-                        &id,
-                        serde_json::json!({
-                            "content": [{"type": "text", "text": serde_json::to_string(&err_dict).unwrap_or_default()}],
-                            "structuredContent": err_dict,
-                            "isError": true,
-                        }),
-                    )
-                }
-            }
+            )
         }
-        _ => error(&id, -32601, format!("Method not found: {method}")),
+    };
+    if let Err(e) = state.audit.append(
+        name,
+        args,
+        "allow",
+        Some(ok),
+        started.elapsed().as_millis() as u64,
+        &state.redactor,
+    ) {
+        // The call already ran (mutating) or is a read (fail open):
+        // surface the audit failure in the server log either way.
+        tracing::warn!(
+            "audit log append failed after tool call: {}",
+            state.redactor.sanitize_log(&e)
+        );
     }
+    response
 }
 
 /// Validate required arguments for a tool before dispatch. Returns an
@@ -211,32 +303,6 @@ pub async fn handle_raw(body_bytes: &[u8], state: &AppState) -> (u16, Option<Val
                 "error": {"code": -32600, "message": "Invalid Request"},
             })),
         );
-    }
-    // Pre-dispatch argument validation for tools/call (JSON-RPC error,
-    // matching the SDK's argument-validation behaviour at the protocol layer).
-    if parsed.get("method").and_then(|m| m.as_str()) == Some("tools/call") {
-        if let Some(params) = parsed.get("params") {
-            if let Some(name) = params.get("name").and_then(|n| n.as_str()) {
-                let args = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or(serde_json::json!({}));
-                if !args.is_object() {
-                    let id = parsed.get("id").cloned().unwrap_or(Value::Null);
-                    let r = error(
-                        &id,
-                        -32602,
-                        "Invalid params: arguments must be an object".to_string(),
-                    );
-                    return (r.status, r.body);
-                }
-                if let Some(msg) = validate_args(name, &args) {
-                    let id = parsed.get("id").cloned().unwrap_or(Value::Null);
-                    let r = error(&id, -32602, msg);
-                    return (r.status, r.body);
-                }
-            }
-        }
     }
     let resp = dispatch(&parsed, state).await;
     (resp.status, resp.body)
@@ -290,6 +356,10 @@ mod tests {
                 crate::auth::AUTH_FAILURE_WINDOW,
             )),
             request_semaphore: Arc::new(tokio::sync::Semaphore::new(32)),
+            audit: Arc::new(crate::audit::AuditLog::new(
+                &dir.join("state").join("audit.log"),
+                true,
+            )),
         }
     }
 

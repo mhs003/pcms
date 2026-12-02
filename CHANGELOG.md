@@ -7,6 +7,24 @@ This file records releases of `pc-control-mcp` from 0.7.0 onward.
 
 ## [Unreleased]
 
+### Added
+
+- Safety controls: `[safety] read_only`, `[safety.tools] allow/deny`
+  (deny > allow > read-only; hidden tools are filtered from
+  `tools/list` and fail like unknown tools; names validated at
+  startup), `[safety.paths] allow/deny` roots for file tools,
+  download destinations, screenshot save paths and explicit working
+  directories, always-on read protection for `~/.ssh`, `~/.gnupg`,
+  `conf.toml` and the state dir (writes there were already refused),
+  and a JSONL audit log at `<state dir>/audit.log`
+  (`[safety.audit] enabled`, default on; arguments redacted and
+  truncated, file contents never logged, denied attempts recorded,
+  mutating tools fail closed when an audit write fails). `pcms
+  status` and the startup log print a safety posture summary.
+  Note: `read_file`/`list_directory` on the state dir or
+  `conf.toml` now fail, and every tool call writes an audit entry
+  unless `[safety.audit] enabled = false`.
+
 ### Fixed
 
 - Hardening lows: screenshot capture stays direct-argv (a save path

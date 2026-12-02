@@ -1,11 +1,25 @@
-//! Self-protection: tool writes must not overwrite pcms itself.
+//! Safety controls: tool gating, path policy, and self-protection.
 //!
-//! `write_file`, `download_file` destinations and explicit
-//! `take_screenshot` save paths are refused when the resolved target is
-//! the running binary, or is inside (or equal to) the config dir or the
-//! state dir — so a caller cannot rewrite `conf.toml` (token, safety
-//! settings), the process registry/logs, or the executable through the
-//! file tools.
+//! Tool gating ([`tool_allowed`]): `[safety.tools]` deny > allow >
+//! `[safety] read_only`. Hidden tools are filtered from `tools/list`
+//! and dispatch refuses them exactly like an unknown tool.
+//!
+//! Path policy ([`check_path`]): `[safety.paths]` deny roots win, a
+//! non-empty allow list confines targets to its roots, and always-on
+//! protection applies on top: writes (file writes, download
+//! destinations, screenshot save paths, explicit working dirs) are
+//! refused into the config dir, state dir, `~/.ssh`, `~/.gnupg`, or
+//! onto the running binary; reads (`read_file`, `list_directory`)
+//! are refused from `~/.ssh`, `~/.gnupg`, `conf.toml` itself (it
+//! holds the token), and the state dir (audit/registry/logs are
+//! sensitive). So a caller cannot rewrite or read `conf.toml`, the
+//! process registry/logs, or the executable through the file tools.
+//!
+//! Honest limitation: shell allowlist argv paths are NOT path-checked
+//! (only an explicit `working_dir` is); an allowlisted `cp`/`cat` can
+//! still touch files the file tools would refuse, and unrestricted
+//! shell bypasses path policy entirely. Path policy is meaningful
+//! combined with read-only mode / tool deny lists / shell deny.
 //!
 //! Resolution canonicalises the longest existing ancestor (following
 //! symlinks) and lexically normalises the remainder (`.`/`..`), so
@@ -19,59 +33,168 @@
 //! anywhere the user can). It is meaningful combined with the default
 //! shell allowlist / read-only style configurations.
 
-use crate::config::Config;
+use crate::config::{Config, PathsSafetyConfig, SafetyConfig, ShellMode};
 use crate::server::AppState;
 use std::path::{Component, Path, PathBuf};
 
-/// Refuse `path` if it resolves into a protected location.
-pub fn assert_not_protected(state: &AppState, path: &Path) -> Result<(), String> {
-    let exe = std::env::current_exe().ok();
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    assert_not_protected_dirs(
-        &state.config.config_dir,
-        &state.config.state_dir,
-        exe.as_deref(),
-        &cwd,
-        path,
+/// Tools allowed in `[safety] read_only` mode.
+pub const READ_ONLY_TOOLS: &[&str] = &[
+    "read_file",
+    "list_directory",
+    "system_info",
+    "get_process_output",
+];
+
+/// True iff `name` is visible/callable under the tool gate.
+/// Precedence: deny > allow (non-empty = only listed) > read_only.
+pub fn tool_allowed(safety: &SafetyConfig, name: &str) -> bool {
+    if safety.tools.deny.iter().any(|t| t == name) {
+        return false;
+    }
+    if !safety.tools.allow.is_empty() {
+        return safety.tools.allow.iter().any(|t| t == name);
+    }
+    if safety.read_only {
+        return READ_ONLY_TOOLS.contains(&name);
+    }
+    true
+}
+
+/// One-line safety posture summary (no token, no paths): startup log
+/// and `pcms status`.
+pub fn posture_summary(config: &Config) -> String {
+    let safety = &config.safety;
+    let shell = match safety.shell.mode {
+        ShellMode::Allowlist => "allowlist",
+        ShellMode::Unrestricted => "unrestricted",
+        ShellMode::Deny => "deny",
+    };
+    let defs = crate::tools::tool_defs();
+    let visible = defs.iter().filter(|d| tool_allowed(safety, d.name)).count();
+    format!(
+        "safety posture: read_only={} shell={shell} tools_visible={visible}/{} \
+         paths_allow_roots={} paths_deny_roots={} network_allow_private={} audit={}",
+        safety.read_only,
+        defs.len(),
+        safety.paths.allow.len(),
+        safety.paths.deny.len(),
+        safety.network.allow_private,
+        if safety.audit.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        },
     )
 }
 
-/// Same check from a bare `Config` (for blocking closures that hold
-/// the config rather than the whole state).
-pub fn assert_not_protected_config(config: &Config, path: &Path) -> Result<(), String> {
+/// Whether a path target is being read or written; the always-on
+/// protected set differs (see module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathAccess {
+    Read,
+    Write,
+}
+
+fn expand_home(home: &Path, root: &str) -> PathBuf {
+    if root == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = root.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(root)
+    }
+}
+
+/// Apply `[safety.paths]` plus always-on protection to `path`.
+pub fn check_path(state: &AppState, path: &Path, access: PathAccess) -> Result<(), String> {
+    check_path_config(&state.config, path, access)
+}
+
+/// Same check from a bare `Config` (blocking closures).
+pub fn check_path_config(config: &Config, path: &Path, access: PathAccess) -> Result<(), String> {
     let exe = std::env::current_exe().ok();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    assert_not_protected_dirs(
+    check_path_dirs(
+        &config.safety.paths,
         &config.config_dir,
         &config.state_dir,
+        &config.home_dir,
         exe.as_deref(),
         &cwd,
         path,
+        access,
     )
 }
 
-fn assert_not_protected_dirs(
+#[allow(clippy::too_many_arguments)]
+fn check_path_dirs(
+    paths: &PathsSafetyConfig,
     config_dir: &Path,
     state_dir: &Path,
+    home: &Path,
     exe: Option<&Path>,
     cwd: &Path,
     path: &Path,
+    access: PathAccess,
 ) -> Result<(), String> {
     let target = resolve_target(cwd, path);
-    for dir in [config_dir, state_dir] {
-        let protected = resolve_target(cwd, dir);
-        if path_eq_or_under(&target, &protected) {
+    let verb = match access {
+        PathAccess::Read => "read",
+        PathAccess::Write => "write to",
+    };
+    // Always-on protection.
+    let ssh = resolve_target(cwd, &home.join(".ssh"));
+    let gnupg = resolve_target(cwd, &home.join(".gnupg"));
+    let state = resolve_target(cwd, state_dir);
+    let mut protected_dirs: Vec<PathBuf> = vec![ssh, gnupg, state];
+    if access == PathAccess::Write {
+        protected_dirs.push(resolve_target(cwd, config_dir));
+    }
+    for dir in &protected_dirs {
+        if path_eq_or_under(&target, dir) {
             return Err(format!(
-                "Refusing to write to protected pcms path: {}",
+                "Refusing to {verb} protected pcms path: {}",
                 path.display()
             ));
         }
     }
-    if let Some(exe) = exe {
-        let protected = resolve_target(cwd, exe);
-        if paths_equal(&target, &protected) {
+    if access == PathAccess::Read {
+        let conf = resolve_target(cwd, &config_dir.join(crate::config::CONFIG_FILE_NAME));
+        if paths_equal(&target, &conf) {
             return Err(format!(
-                "Refusing to write to protected pcms path: {}",
+                "Refusing to {verb} protected pcms path: {}",
+                path.display()
+            ));
+        }
+    }
+    if access == PathAccess::Write {
+        if let Some(exe) = exe {
+            if paths_equal(&target, &resolve_target(cwd, exe)) {
+                return Err(format!(
+                    "Refusing to {verb} protected pcms path: {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    // User deny roots win over allow roots.
+    for root in &paths.deny {
+        let root = resolve_target(cwd, &expand_home(home, root));
+        if path_eq_or_under(&target, &root) {
+            return Err(format!(
+                "Refusing to {verb} path denied by [safety.paths]: {}",
+                path.display()
+            ));
+        }
+    }
+    if !paths.allow.is_empty() {
+        let allowed = paths.allow.iter().any(|root| {
+            let root = resolve_target(cwd, &expand_home(home, root));
+            path_eq_or_under(&target, &root)
+        });
+        if !allowed {
+            return Err(format!(
+                "Refusing to {verb} path outside [safety.paths] allow roots: {}",
                 path.display()
             ));
         }
@@ -235,7 +358,16 @@ mod tests {
 
     impl Fixture {
         fn check(&self, path: &Path) -> Result<(), String> {
-            assert_not_protected_dirs(&self.config, &self.state, Some(&self.exe), &self.root, path)
+            check_path_dirs(
+                &PathsSafetyConfig::default(),
+                &self.config,
+                &self.state,
+                &self.root,
+                Some(&self.exe),
+                &self.root,
+                path,
+                PathAccess::Write,
+            )
         }
     }
 
@@ -288,6 +420,105 @@ mod tests {
         assert!(f.check(&f.root.join("config-backup").join("x")).is_ok());
         assert!(f.check(&f.root.join("elsewhere.txt")).is_ok());
         let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    fn check_access(
+        f: &Fixture,
+        paths: &PathsSafetyConfig,
+        path: &Path,
+        access: PathAccess,
+    ) -> Result<(), String> {
+        // Fixture root doubles as home, so ~/.ssh is <root>/.ssh.
+        check_path_dirs(
+            paths,
+            &f.config,
+            &f.state,
+            &f.root,
+            Some(&f.exe),
+            &f.root,
+            path,
+            access,
+        )
+    }
+
+    #[test]
+    fn read_protection_covers_ssh_gnupg_conf_and_state() {
+        let f = fixture("read-protect");
+        let none = PathsSafetyConfig::default();
+        for target in [
+            f.root.join(".ssh").join("id_ed25519"),
+            f.root.join(".gnupg").join("secring.gpg"),
+            f.config.join("conf.toml"),
+            f.state.join("audit.log"),
+            f.state.join("procs.json"),
+        ] {
+            assert!(
+                check_access(&f, &none, &target, PathAccess::Read).is_err(),
+                "read {} must be refused",
+                target.display()
+            );
+            assert!(
+                check_access(&f, &none, &target, PathAccess::Write).is_err(),
+                "write {} must be refused",
+                target.display()
+            );
+        }
+        // Other config-dir files are readable; ordinary files fine.
+        assert!(check_access(&f, &none, &f.config.join("notes.txt"), PathAccess::Read).is_ok());
+        assert!(check_access(&f, &none, &f.root.join("ok.txt"), PathAccess::Read).is_ok());
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    #[test]
+    fn path_allow_and_deny_roots() {
+        let f = fixture("path-roots");
+        let allowed_dir = f.root.join("work");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        let paths = PathsSafetyConfig {
+            allow: vec![allowed_dir.to_string_lossy().into_owned()],
+            deny: vec![allowed_dir.join("secret").to_string_lossy().into_owned()],
+        };
+        assert!(check_access(&f, &paths, &allowed_dir.join("a.txt"), PathAccess::Write).is_ok());
+        // Deny wins inside the allow root.
+        assert!(check_access(
+            &f,
+            &paths,
+            &allowed_dir.join("secret").join("a.txt"),
+            PathAccess::Read
+        )
+        .is_err());
+        // Outside every allow root.
+        assert!(check_access(&f, &paths, &f.root.join("elsewhere.txt"), PathAccess::Read).is_err());
+        // ~/ expansion in roots.
+        let home_paths = PathsSafetyConfig {
+            allow: vec!["~/work".to_string()],
+            deny: vec![],
+        };
+        assert!(check_access(
+            &f,
+            &home_paths,
+            &allowed_dir.join("a.txt"),
+            PathAccess::Read
+        )
+        .is_ok());
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    #[test]
+    fn tool_gate_precedence() {
+        let mut safety = SafetyConfig::default();
+        assert!(tool_allowed(&safety, "shell_exec"));
+        safety.read_only = true;
+        assert!(tool_allowed(&safety, "read_file"));
+        assert!(!tool_allowed(&safety, "shell_exec"));
+        assert!(!tool_allowed(&safety, "write_file"));
+        // Allow beats read_only.
+        safety.tools.allow = vec!["write_file".to_string()];
+        assert!(tool_allowed(&safety, "write_file"));
+        assert!(!tool_allowed(&safety, "read_file"));
+        // Deny beats allow.
+        safety.tools.deny = vec!["write_file".to_string()];
+        assert!(!tool_allowed(&safety, "write_file"));
     }
 
     #[test]

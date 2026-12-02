@@ -213,6 +213,15 @@ pub async fn start_process(args: &Value, state: &AppState) -> ToolResult {
     let command = arg_str(args, "command", "").to_string();
     let working_dir = arg_opt_str(args, "working_dir").map(|s| s.to_string());
     let redactor: Arc<Redactor> = state.redactor.clone();
+    if let Some(dir) = &working_dir {
+        if let Err(msg) = crate::safety::check_path(
+            state,
+            std::path::Path::new(dir),
+            crate::safety::PathAccess::Write,
+        ) {
+            return err_dict(state.redactor.sanitize(&msg));
+        }
+    }
     // [safety.shell] gate, before any temp file is created.
     let gated = match crate::tools::shell::gate_command(&command, &state.config.safety.shell) {
         Ok(g) => g,

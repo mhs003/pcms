@@ -413,6 +413,17 @@ pub async fn run(args: &Value, state: &AppState) -> ToolResult {
             .sanitize_log(working_dir.as_deref().unwrap_or("None")),
         state.redactor.sanitize_log(&audit)
     );
+    // Explicit working_dir is path-checked (argv paths are not; see
+    // crate::safety module docs for the honest limitation).
+    if let Some(dir) = &working_dir {
+        if let Err(msg) = crate::safety::check_path(
+            state,
+            std::path::Path::new(dir),
+            crate::safety::PathAccess::Write,
+        ) {
+            return err_dict(state.redactor.sanitize(&msg));
+        }
+    }
     let gated = match gate_command(&command, &state.config.safety.shell) {
         Ok(g) => g,
         Err(msg) => return err_dict(state.redactor.sanitize(&msg)),

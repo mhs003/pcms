@@ -33,6 +33,8 @@ Dependency direction: `main` → `cli` → `server` → `mcp` → `tools` →
 | `config` | `conf.toml` (TOML) loading, defaults, XDG config/state-dir resolution, token generation, the `init` template, in-place token replacement (`rotate_token_in_file`); `config_path()` / `procs_file()` / `log_file()` paths | `server`, `cli`, `tools` |
 | `auth` | Pure auth decision: bearer-token check, Host allowlist, `/health` exemption | Everything (pure function over path + headers + token + allowlist) |
 | `redact` | Sanitiser: home → `~`, server dir (state dir) → `<server-dir>`, token → `<token>`, 500-char cap; also the live token store (`token()` / `set_token()`, swapped on SIGHUP) | Everything |
+| `safety` | Tool gate, path policy, posture summary | `cli`, `mcp` |
+| `audit` | JSONL audit log writer + argument redaction | `cli`, `mcp`, `tools` |
 | `logging` | `tracing` setup: `server.log` (size-rotating writer, 10 MiB × 5) + stderr, `<ts> <LEVEL> <target> <msg>` local-time format | `server`, `tools` |
 | `screen` | Pure screen-space math: `scale_for`, `image_size`, `to_desktop`, round-half-to-even | Any display access |
 | `keys` | Pure keyboard event builders (`text_events`, `combo_events`, named-key table, extended-key set); Windows-only `send` (one SendInput batch) behind a cfg gate | Any display access (builders); `send` is Windows-only |
@@ -309,7 +311,9 @@ It holds every setting — `token` (required), `host`, `port`,
 `screen_max_pixels`, and the `[safety.*]` tables
 (`[safety.network] allow_private`, `[safety.download] allowed_hosts`,
 `[safety.shell] mode` / `allowed_commands`,
-`[safety.kill] allow_untracked`, `[safety.process] max_processes` /
+`[safety.kill] allow_untracked`, `[safety] read_only`,
+`[safety.tools] allow` / `deny`, `[safety.paths] allow` / `deny`,
+`[safety.audit] enabled`, `[safety.process] max_processes` /
 `output_disk_cap_bytes` / `ttl_secs`, plus flat `max_list_entries` /
 `max_list_depth`)
 — with the same names and defaults as before, in
@@ -399,13 +403,32 @@ What the server does protect:
   exec. On Windows allowlist mode also execs argv directly (no
   `cmd.exe`), matching basenames case-insensitively with `.exe`
   stripped.
-- **Self-protection (`safety` module):** `write_file`, download
-  destinations and explicit screenshot save paths are refused when
-  they resolve — component-wise, following symlinks (including broken
-  final links) and `..` against the real parent — into the config or
-  state dir or onto the running binary. Sibling prefixes
-  (`state-evil`) are allowed; Windows comparison is case-insensitive.
-  Bypassable under unrestricted shell, by design.
+- **Tool gating (`safety` module):** `[safety.tools]` deny > allow >
+  `[safety] read_only` (read tools: `read_file`, `list_directory`,
+  `system_info`, `get_process_output`). Hidden tools are filtered
+  from `tools/list` and the dispatch choke point refuses them
+  exactly like unknown tools. Names are validated at config load
+  against `TOOL_NAMES` in `lib` (pinned to `tool_defs()` by test, so
+  `config` need not depend on `tools`).
+- **Path policy + self-protection (`safety` module):**
+  `[safety.paths]` deny roots win, a non-empty allow list confines
+  targets (file tools, download destinations, screenshot save
+  paths, explicit working dirs) to its roots, resolved
+  component-wise following symlinks (including broken final links)
+  and `..` against the real parent. Always on top: writes into the
+  config/state dirs, `~/.ssh`, `~/.gnupg`, or onto the running
+  binary are refused; reads of `~/.ssh`, `~/.gnupg`, `conf.toml`,
+  and the state dir are refused. Sibling prefixes (`state-evil`)
+  are allowed; Windows comparison is case-insensitive. Shell
+  allowlist argv paths are not path-checked (only `working_dir`),
+  and unrestricted shell bypasses path policy, by design.
+- **Audit log (`audit` module):** JSONL at `<state dir>/audit.log`
+  (size-rotating writer reused), one entry per `tools/call`
+  decision/completion with redacted, truncated arguments (file
+  contents never logged). Mutating tools append an intent entry
+  before dispatch and fail closed on audit write failure; reads
+  fail open; denied attempts are recorded. `pcms status` and the
+  startup log print the safety posture summary.
 
 - **Authentication:** bearer token on every route except `GET
   /health`, constant-time comparison, `Bearer ` prefix case-sensitive.

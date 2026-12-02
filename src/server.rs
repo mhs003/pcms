@@ -71,6 +71,8 @@ pub struct AppState {
     /// Bounds concurrently handled requests (`max_concurrent_requests`);
     /// `/health` never takes a permit.
     pub request_semaphore: Arc<tokio::sync::Semaphore>,
+    /// JSONL audit log (`[safety.audit]`, see `crate::audit`).
+    pub audit: Arc<crate::audit::AuditLog>,
 }
 
 impl AppState {
@@ -84,9 +86,14 @@ impl AppState {
         let request_semaphore = Arc::new(tokio::sync::Semaphore::new(
             config.max_concurrent_requests.max(1),
         ));
+        let audit = Arc::new(crate::audit::AuditLog::new(
+            &config.audit_file(),
+            config.safety.audit.enabled,
+        ));
         Self {
             config,
             redactor,
+            audit,
             ui_lock: Arc::new(tokio::sync::Mutex::new(())),
             registry: Arc::new(tokio::sync::Mutex::new(registry)),
             auth_limiter,
@@ -237,6 +244,7 @@ pub async fn run(state: AppState) -> Result<(), String> {
     let host = state.config.host.clone();
     let port = state.config.port;
     tracing::info!("{SERVER_NAME} v{VERSION} starting on {host}:{port}");
+    tracing::info!("{}", crate::safety::posture_summary(&state.config));
     // Portable reload: the config-file watcher (2 s mtime poll) is
     // what makes rotation work on Windows, where SIGHUP does not
     // exist; on Unix the SIGHUP listener below is the fast path and

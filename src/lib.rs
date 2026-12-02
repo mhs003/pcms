@@ -5,6 +5,7 @@
 //! exact control over stateless JSON responses and `tools/list` schemas,
 //! with no session state.
 
+pub mod audit;
 pub mod auth;
 pub mod cli;
 pub mod config;
@@ -22,3 +23,25 @@ pub mod tools;
 pub const SERVER_NAME: &str = "pc-control-mcp";
 /// Server version, reported by `/health` and `system_info`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The 15 tool names in registration order. Kept here (not in
+/// `tools`) so `config` can validate `[safety.tools]` names at load
+/// without depending on the tools module; a `tools` test pins this
+/// list to `tool_defs()`.
+pub const TOOL_NAMES: &[&str] = &[
+    "shell_exec",
+    "read_file",
+    "write_file",
+    "list_directory",
+    "system_info",
+    "start_process",
+    "get_process_output",
+    "kill_process",
+    "download_file",
+    "take_screenshot",
+    "click",
+    "move_mouse",
+    "type_text",
+    "press_key",
+    "scroll",
+];

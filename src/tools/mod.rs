@@ -434,6 +434,13 @@ pub async fn dispatch(
     args: &Value,
     state: &AppState,
 ) -> Result<Option<ToolResult>, String> {
+    // Safety gate (choke point): a hidden tool is indistinguishable
+    // from an unknown one, including for argument errors.
+    if tool_defs().iter().any(|d| d.name == name)
+        && !crate::safety::tool_allowed(&state.config.safety, name)
+    {
+        return Ok(None);
+    }
     if let Some(arg) = unknown_arg(name, args) {
         return Err(format!("Invalid params: unknown argument '{arg}'"));
     }
@@ -466,6 +473,7 @@ mod tests {
         let defs = tool_defs();
         assert_eq!(defs.len(), 15);
         let names: Vec<&str> = defs.iter().map(|d| d.name).collect();
+        assert_eq!(names, crate::TOOL_NAMES);
         assert_eq!(
             names,
             [

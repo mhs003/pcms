@@ -74,18 +74,67 @@ pub struct Config {
 }
 
 /// Safety controls, grouped under the `[safety]` umbrella in conf.toml:
-/// `[safety.network]`, `[safety.download]`, and (later slices)
+/// a `read_only` flag plus `[safety.network]`, `[safety.download]`,
 /// `[safety.shell]`, `[safety.tools]`, `[safety.paths]`,
-/// `[safety.kill]`, `[safety.audit]`, plus a `read_only` flag. Every
+/// `[safety.kill]`, `[safety.process]`, and `[safety.audit]`. Every
 /// default is the safe one; unknown keys are rejected at every level.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SafetyConfig {
+    /// Only read tools (`read_file`, `list_directory`, `system_info`,
+    /// `get_process_output`) are visible/callable, unless
+    /// `[safety.tools] allow` explicitly lists more (deny still wins).
+    pub read_only: bool,
     pub network: NetworkSafetyConfig,
     pub download: DownloadSafetyConfig,
     pub shell: ShellSafetyConfig,
     pub kill: KillSafetyConfig,
     pub process: ProcessSafetyConfig,
+    pub tools: ToolsSafetyConfig,
+    pub paths: PathsSafetyConfig,
+    pub audit: AuditSafetyConfig,
+}
+
+/// `[safety.tools]`: tool visibility/callability. Precedence:
+/// deny > allow > read_only. Denied (or non-allowlisted, or
+/// non-read in read-only mode) tools are hidden from `tools/list`
+/// and calls fail exactly like an unknown tool.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ToolsSafetyConfig {
+    /// When non-empty, only these tools are visible/callable.
+    pub allow: Vec<String>,
+    /// These tools are never visible/callable.
+    pub deny: Vec<String>,
+}
+
+/// `[safety.paths]`: filesystem roots for file tools, download
+/// destinations, screenshot save paths, and explicit shell/start
+/// working directories. Deny wins; a non-empty allow list means the
+/// target must be under an allow root. `~/` expands to the home dir;
+/// relative roots resolve against the server's cwd. Always-on
+/// protected paths (config/state dirs, `~/.ssh`, `~/.gnupg`, the
+/// binary) apply on top — see `crate::safety`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PathsSafetyConfig {
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+}
+
+/// `[safety.audit]`: JSONL audit log at `<state_dir>/audit.log`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AuditSafetyConfig {
+    /// Default true. When enabled, mutating tools fail closed if the
+    /// audit entry cannot be written before dispatch.
+    pub enabled: bool,
+}
+
+impl Default for AuditSafetyConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 /// `[safety.process]`: background-process (`start_process`) caps.
@@ -209,6 +258,11 @@ impl Config {
     /// Server (application) log file.
     pub fn log_file(&self) -> PathBuf {
         self.state_dir.join("server.log")
+    }
+
+    /// Audit log file (JSONL, see `crate::audit`).
+    pub fn audit_file(&self) -> PathBuf {
+        self.state_dir.join("audit.log")
     }
 }
 
@@ -345,6 +399,32 @@ token = "{token}"
 # output_disk_cap_bytes = 10485760
 # ttl_secs = 86400
 
+# Read-only mode: only read_file, list_directory, system_info and
+# get_process_output are visible/callable.
+# [safety]
+# read_only = true
+#
+# Tool allow/deny lists (deny wins over allow, allow wins over
+# read_only). Denied tools are hidden from tools/list and calls fail
+# like an unknown tool. Names are validated at startup.
+# [safety.tools]
+# allow = []
+# deny = []
+#
+# Path roots for file tools / download destinations / screenshot
+# save paths / explicit working dirs (deny wins; non-empty allow =
+# target must be under an allow root). The pcms config/state dirs,
+# ~/.ssh and ~/.gnupg are always protected on top of this.
+# [safety.paths]
+# allow = []
+# deny = []
+#
+# JSONL audit log at <state dir>/audit.log (arguments redacted and
+# truncated; file contents never logged). Mutating tools fail
+# closed when an audit write fails.
+# [safety.audit]
+# enabled = true
+#
 # [safety.shell]
 # mode = "allowlist"
 # allowed_commands = ["ls", "cat", "head", "tail", "grep", "rg", "find", "echo", "pwd", "whoami", "date", "df", "du", "ps", "uname", "hostname", "wc", "sort", "uniq", "cut", "tr", "stat", "file", "which", "mkdir", "touch", "cp", "mv", "seq", "sleep", "true", "false", "test", "basename", "dirname", "realpath", "readlink", "id", "uptime", "free", "lsblk", "ip", "ping"]
@@ -707,6 +787,35 @@ fn validate(file: &FileConfig, path: &Path) -> Result<(), String> {
             "0-31536000",
         ));
     }
+    let known_tools = crate::TOOL_NAMES;
+    for name in file
+        .safety
+        .tools
+        .allow
+        .iter()
+        .chain(file.safety.tools.deny.iter())
+    {
+        if !known_tools.contains(&name.as_str()) {
+            return Err(format!(
+                "ERROR: unknown tool name in [safety.tools] in {}: {name:?}",
+                path.display()
+            ));
+        }
+    }
+    for root in file
+        .safety
+        .paths
+        .allow
+        .iter()
+        .chain(file.safety.paths.deny.iter())
+    {
+        if root.trim().is_empty() {
+            return Err(format!(
+                "ERROR: empty path root in [safety.paths] in {}",
+                path.display()
+            ));
+        }
+    }
     for host in &file.allowed_hosts {
         if crate::auth::parse_host(host).is_none() {
             return Err(format!(
@@ -1026,6 +1135,10 @@ mod tests {
         assert_eq!(cfg.safety.process.max_processes, 32);
         assert_eq!(cfg.safety.process.output_disk_cap_bytes, 10 * 1024 * 1024);
         assert_eq!(cfg.safety.process.ttl_secs, 86_400);
+        assert!(!cfg.safety.read_only);
+        assert!(cfg.safety.tools.allow.is_empty() && cfg.safety.tools.deny.is_empty());
+        assert!(cfg.safety.paths.allow.is_empty() && cfg.safety.paths.deny.is_empty());
+        assert!(cfg.safety.audit.enabled);
         assert!(!cfg.safety.network.allow_private);
         assert!(cfg.safety.download.allowed_hosts.is_empty());
         assert!(!cfg.safety.kill.allow_untracked);
@@ -1078,9 +1191,13 @@ mod tests {
         let dir = tmp_dir("safety");
         let cfg = load_toml(
             &dir,
-            "token = \"t\"\n[safety.network]\nallow_private = true\n[safety.download]\nallowed_hosts = [\"example.com\"]\n[safety.kill]\nallow_untracked = true\n[safety.process]\nmax_processes = 3\noutput_disk_cap_bytes = 12345\nttl_secs = 60\n",
+            "token = \"t\"\n[safety]\nread_only = true\n[safety.network]\nallow_private = true\n[safety.download]\nallowed_hosts = [\"example.com\"]\n[safety.kill]\nallow_untracked = true\n[safety.process]\nmax_processes = 3\noutput_disk_cap_bytes = 12345\nttl_secs = 60\n[safety.tools]\ndeny = [\"shell_exec\"]\n[safety.paths]\ndeny = [\"/etc\"]\n[safety.audit]\nenabled = false\n",
         )
         .unwrap();
+        assert!(cfg.safety.read_only);
+        assert_eq!(cfg.safety.tools.deny, vec!["shell_exec"]);
+        assert_eq!(cfg.safety.paths.deny, vec!["/etc"]);
+        assert!(!cfg.safety.audit.enabled);
         assert!(cfg.safety.network.allow_private);
         assert_eq!(cfg.safety.download.allowed_hosts, vec!["example.com"]);
         assert!(cfg.safety.kill.allow_untracked);
@@ -1093,6 +1210,12 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("unknown field"), "error: {err}");
+        let err = load_toml(
+            &dir,
+            "token = \"t\"\n[safety.tools]\ndeny = [\"shell_exe\"]\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown tool name"), "error: {err}");
         let err = load_toml(&dir, "token = \"t\"\n[safety.bogus]\nx = 1\n").unwrap_err();
         assert!(err.contains("unknown field"), "error: {err}");
         let _ = stdfs::remove_dir_all(&dir);

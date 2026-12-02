@@ -2155,3 +2155,238 @@ async fn rotate_to_short_token_in_file_keeps_old_token() {
     let (status, _) = s.mcp_raw(list, Some("abc123")).await;
     assert_eq!(status, 401, "short token must not authorise");
 }
+
+/// Raw tools/call returning the full JSON-RPC body (for denied calls,
+/// which `call` would assert on).
+async fn raw_call(s: &Server, name: &str, args: Value) -> Value {
+    let (_, body) = s
+        .mcp_raw(
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            }),
+            Some(&s.token.clone()),
+        )
+        .await;
+    body
+}
+
+async fn listed_tool_names(s: &Server) -> Vec<String> {
+    let (_, body) = s
+        .mcp_raw(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+            Some(&s.token.clone()),
+        )
+        .await;
+    body["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn read_only_mode_hides_and_blocks_mutating_tools() {
+    let mut s = Server::spawn_raw(&["[safety]", "read_only = true"]);
+    s.wait_health().await;
+    let names = listed_tool_names(&s).await;
+    assert_eq!(
+        names,
+        [
+            "read_file",
+            "list_directory",
+            "system_info",
+            "get_process_output"
+        ]
+    );
+    // Mutating calls fail exactly like an unknown tool.
+    for (name, args) in [
+        ("write_file", json!({"path": "/tmp/x", "content": "y"})),
+        ("shell_exec", json!({"command": "echo hi"})),
+        ("kill_process", json!({"pid": 12345})),
+    ] {
+        let body = raw_call(&s, name, args).await;
+        assert_eq!(body["error"]["code"], -32602, "{name}: {body}");
+        assert_eq!(
+            body["error"]["message"],
+            format!("Unknown tool: {name}"),
+            "{name}: {body}"
+        );
+    }
+    // Reads still work.
+    let dir = unique_dir("read-only-ok");
+    let file = dir.join("hello.txt");
+    std::fs::write(&file, "hello").unwrap();
+    let r = s
+        .call("read_file", json!({"path": file.to_string_lossy()}))
+        .await;
+    assert_eq!(sc(&r)["content"], "hello");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn tools_allow_and_deny_lists() {
+    let mut denied =
+        Server::spawn_raw(&["[safety.tools]", "deny = [\"shell_exec\", \"write_file\"]"]);
+    denied.wait_health().await;
+    let names = listed_tool_names(&denied).await;
+    assert_eq!(names.len(), 13);
+    assert!(!names.contains(&"shell_exec".to_string()));
+    let body = raw_call(&denied, "shell_exec", json!({"command": "echo hi"})).await;
+    assert_eq!(body["error"]["code"], -32602);
+    assert_eq!(body["error"]["message"], "Unknown tool: shell_exec");
+
+    let mut allowed =
+        Server::spawn_raw(&["[safety.tools]", "allow = [\"read_file\", \"system_info\"]"]);
+    allowed.wait_health().await;
+    assert_eq!(
+        listed_tool_names(&allowed).await,
+        ["read_file", "system_info"]
+    );
+    let body = raw_call(&allowed, "list_directory", json!({"path": "/tmp"})).await;
+    assert_eq!(body["error"]["code"], -32602);
+}
+
+#[tokio::test]
+async fn path_policy_deny_allow_and_always_on_read_protection() {
+    let work = unique_dir("path-policy-work");
+    let secret = work.join("secret");
+    std::fs::create_dir_all(&secret).unwrap();
+    std::fs::write(secret.join("s.txt"), "secret").unwrap();
+    let allow_line = format!("allow = [{:?}]", work.to_string_lossy());
+    let deny_line = format!("deny = [{:?}]", secret.to_string_lossy());
+    let mut s = Server::spawn_raw(&["[safety.paths]", &allow_line, &deny_line]);
+    s.wait_health().await;
+    // Inside allow root: write + read fine.
+    let ok_file = work.join("ok.txt");
+    let r = s
+        .call(
+            "write_file",
+            json!({"path": ok_file.to_string_lossy(), "content": "fine"}),
+        )
+        .await;
+    assert_eq!(sc(&r)["success"], true, "{r}");
+    // Deny root inside allow root wins.
+    let r = s
+        .call(
+            "read_file",
+            json!({"path": secret.join("s.txt").to_string_lossy()}),
+        )
+        .await;
+    assert!(sc(&r)["error"].as_str().is_some(), "deny root: {r}");
+    // Outside allow roots.
+    let outside = unique_dir("path-policy-outside").join("x.txt");
+    let r = s
+        .call(
+            "write_file",
+            json!({"path": outside.to_string_lossy(), "content": "no"}),
+        )
+        .await;
+    assert!(sc(&r)["error"].as_str().is_some(), "outside allow: {r}");
+    assert!(!outside.exists());
+    let _ = std::fs::remove_dir_all(&work);
+
+    // Always-on read protection with default config: conf.toml (token)
+    // and the state dir cannot be read/listed through the file tools.
+    let mut s = Server::spawn_raw(&[]);
+    s.wait_health().await;
+    let conf = s.config_dir.join("conf.toml");
+    let r = s
+        .call("read_file", json!({"path": conf.to_string_lossy()}))
+        .await;
+    assert!(sc(&r)["error"].as_str().is_some(), "conf read: {r}");
+    assert!(
+        !r.to_string().contains(&s.token),
+        "token must never leak: {r}"
+    );
+    let r = s
+        .call(
+            "list_directory",
+            json!({"path": s.state_dir.to_string_lossy()}),
+        )
+        .await;
+    assert!(sc(&r)["error"].as_str().is_some(), "state list: {r}");
+}
+
+#[tokio::test]
+async fn audit_log_records_calls_denials_and_redacts() {
+    let mut s = Server::spawn_raw(&["[safety.tools]", "deny = [\"kill_process\"]"]);
+    s.wait_health().await;
+    let dir = unique_dir("audit-ok");
+    let file = dir.join("a.txt");
+    let r = s
+        .call(
+            "write_file",
+            json!({"path": file.to_string_lossy(), "content": "audit-secret-content"}),
+        )
+        .await;
+    assert_eq!(sc(&r)["success"], true);
+    let r = s
+        .call("read_file", json!({"path": file.to_string_lossy()}))
+        .await;
+    assert_eq!(sc(&r)["content"], "audit-secret-content");
+    // Denied attempt is audited too.
+    let body = raw_call(&s, "kill_process", json!({"pid": 4242})).await;
+    assert_eq!(body["error"]["code"], -32602);
+
+    let audit = std::fs::read_to_string(s.state_dir.join("audit.log")).unwrap();
+    assert!(
+        !audit.contains("audit-secret-content"),
+        "content logged: {audit}"
+    );
+    assert!(!audit.contains(&s.token), "token logged: {audit}");
+    let entries: Vec<Value> = audit
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    // Mutating write: intent (ok null) + completion (ok true).
+    let writes: Vec<&Value> = entries
+        .iter()
+        .filter(|e| e["tool"] == "write_file")
+        .collect();
+    assert_eq!(writes.len(), 2, "{audit}");
+    assert_eq!(writes[0]["decision"], "allow");
+    assert!(writes[0]["ok"].is_null());
+    assert_eq!(writes[1]["ok"], true);
+    // Read: single completion entry.
+    let reads: Vec<&Value> = entries
+        .iter()
+        .filter(|e| e["tool"] == "read_file")
+        .collect();
+    assert_eq!(reads.len(), 1, "{audit}");
+    assert_eq!(reads[0]["ok"], true);
+    // Denied kill attempt.
+    let denied: Vec<&Value> = entries
+        .iter()
+        .filter(|e| e["tool"] == "kill_process")
+        .collect();
+    assert_eq!(denied.len(), 1, "{audit}");
+    assert_eq!(denied[0]["decision"], "deny");
+    assert_eq!(denied[0]["ok"], false);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn status_prints_safety_posture() {
+    let config_home = unique_dir("status-posture-config");
+    let state_home = unique_dir("status-posture-state");
+    let env = cli_env(&config_home, &state_home);
+    let (ok, _, _) = run_cli_with_env(&["init"], &env);
+    assert!(ok);
+    let conf_path = config_home.join("pcms").join("conf.toml");
+    let mut conf = std::fs::read_to_string(&conf_path).unwrap();
+    conf.push_str(&format!(
+        "host = \"127.0.0.1\"\nport = {}\n[safety]\nread_only = true\n",
+        free_port()
+    ));
+    std::fs::write(&conf_path, conf).unwrap();
+    let (_, stdout, _) = run_cli_with_env(&["status"], &env);
+    assert!(stdout.contains("stopped"), "{stdout}");
+    assert!(stdout.contains("safety posture:"), "{stdout}");
+    assert!(stdout.contains("read_only=true"), "{stdout}");
+    assert!(stdout.contains("tools_visible=4/15"), "{stdout}");
+    assert!(stdout.contains("audit=enabled"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&config_home);
+    let _ = std::fs::remove_dir_all(&state_home);
+}
