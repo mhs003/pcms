@@ -43,7 +43,9 @@ use std::time::Duration;
 /// Linux fallbacks (enigo 0.6.1 gates these variants to Windows only):
 /// right-Alt has no Linux variant, so it maps to `Alt`; right-Win maps to
 /// `Meta`; Apps/Menu maps to `LMenu`, which enigo sends as the Menu keysym
-/// on X11.
+/// on X11. macOS lacks several enigo key variants (`Insert`, `LMenu`,
+/// `Numlock`, `ScrollLock`, `PrintScr`, `Pause`, F21-F24); left-Alt maps
+/// to `Alt` there and the rest are unsupported (`None`).
 #[cfg(any(not(windows), test))]
 fn enigo_key_for_vk(vk: u16) -> Option<enigo::Key> {
     use enigo::Key;
@@ -54,7 +56,10 @@ fn enigo_key_for_vk(vk: u16) -> Option<enigo::Key> {
         0x20 => Key::Space,
         0x08 => Key::Backspace,
         0x2E => Key::Delete,
+        #[cfg(not(target_os = "macos"))]
         0x2D => Key::Insert,
+        #[cfg(target_os = "macos")]
+        0x2D => return None,
         0x24 => Key::Home,
         0x23 => Key::End,
         0x21 => Key::PageUp,
@@ -70,7 +75,10 @@ fn enigo_key_for_vk(vk: u16) -> Option<enigo::Key> {
         0xA1 => Key::RShift,
         0xA2 => Key::LControl,
         0xA3 => Key::RControl,
+        #[cfg(not(target_os = "macos"))]
         0xA4 => Key::LMenu,
+        #[cfg(target_os = "macos")]
+        0xA4 => Key::Alt,
         #[cfg(target_os = "windows")]
         0xA5 => Key::RMenu,
         #[cfg(not(target_os = "windows"))]
@@ -82,16 +90,29 @@ fn enigo_key_for_vk(vk: u16) -> Option<enigo::Key> {
         0x5C => Key::Meta,
         #[cfg(target_os = "windows")]
         0x5D => Key::Apps,
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
         0x5D => Key::LMenu,
+        #[cfg(target_os = "macos")]
+        0x5D => return None,
         0x14 => Key::CapsLock,
+        #[cfg(not(target_os = "macos"))]
         0x90 => Key::Numlock,
+        #[cfg(target_os = "macos")]
+        0x90 => return None,
         #[cfg(target_os = "windows")]
         0x91 => Key::Scroll,
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
         0x91 => Key::ScrollLock,
+        #[cfg(target_os = "macos")]
+        0x91 => return None,
+        #[cfg(not(target_os = "macos"))]
         0x2C => Key::PrintScr,
+        #[cfg(target_os = "macos")]
+        0x2C => return None,
+        #[cfg(not(target_os = "macos"))]
         0x13 => Key::Pause,
+        #[cfg(target_os = "macos")]
+        0x13 => return None,
         0xAD => Key::VolumeMute,
         0xAE => Key::VolumeDown,
         0xAF => Key::VolumeUp,
@@ -132,10 +153,16 @@ fn enigo_key_for_vk(vk: u16) -> Option<enigo::Key> {
             18 => Key::F18,
             19 => Key::F19,
             20 => Key::F20,
+            #[cfg(not(target_os = "macos"))]
             21 => Key::F21,
+            #[cfg(not(target_os = "macos"))]
             22 => Key::F22,
+            #[cfg(not(target_os = "macos"))]
             23 => Key::F23,
+            #[cfg(not(target_os = "macos"))]
             24 => Key::F24,
+            #[cfg(target_os = "macos")]
+            21..=24 => return None,
             _ => return None,
         },
         _ => return None,

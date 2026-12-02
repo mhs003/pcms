@@ -7,6 +7,15 @@ This file records releases of `pcms` from 0.7.0 onward.
 
 ## [Unreleased]
 
+## [0.10.2] — 2026-12-03
+
+### Fixed
+
+- macOS release build compiles: enigo key variants unavailable on
+  macOS (`Insert`, `LMenu`, `Numlock`, `ScrollLock`, `PrintScr`,
+  `Pause`, F21-F24) are cfg-gated, with left-Alt mapped to `Alt` and
+  the rest reported unsupported.
+
 ## [0.10.1] — 2026-12-02
 
 ### Changed
