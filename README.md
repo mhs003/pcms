@@ -426,6 +426,10 @@ max_download_bytes = 2147483648
 screen_max_edge = 1568
 screen_max_pixels = 1150000
 
+# list_directory caps (result carries "truncated": true at the cap).
+max_list_entries = 10000
+max_list_depth = 32
+
 # Safety: download_file is SSRF-guarded (public addresses only).
 # [safety.network]
 # allow_private = false
@@ -435,6 +439,11 @@ screen_max_pixels = 1150000
 
 # [safety.kill]
 # allow_untracked = false
+#
+# [safety.process]
+# max_processes = 32
+# output_disk_cap_bytes = 10485760
+# ttl_secs = 86400
 #
 # [safety.shell]
 # mode = "allowlist"
@@ -453,9 +462,14 @@ screen_max_pixels = 1150000
 | `max_download_bytes` | `2147483648` (2 GiB) | `download_file` size cap in bytes. |
 | `screen_max_edge` | `1568` (px) | Longest edge of the `take_screenshot` image. `0` disables this limit. |
 | `screen_max_pixels` | `1150000` | Total pixels of the `take_screenshot` image. `0` disables this limit. |
+| `max_list_entries` | `10000` | `list_directory` entry cap; the result carries `"truncated": true` when collection stopped at the cap. |
+| `max_list_depth` | `32` | `list_directory` recursive depth cap (root entries are depth 1); un-descended subdirectories flag `"truncated": true`. |
 | `safety.network.allow_private` | `false` | Allow `download_file` to fetch non-public addresses (loopback, private, link-local, ...). Off = SSRF guard rejects them. |
 | `safety.download.allowed_hosts` | _(empty)_ | Hosts `download_file` may fetch from (exact or subdomain match). Empty allows any host that passes the SSRF guard. |
 | `safety.kill.allow_untracked` | `false` | Allow `kill_process` on PIDs not started via `start_process` (killed alone, never their tree). Off = only tracked, identity-verified jobs can be killed. PID 1, the server itself, and its process group are always refused. |
+| `safety.process.max_processes` | `32` | Maximum concurrently tracked `start_process` jobs; further starts fail. |
+| `safety.process.output_disk_cap_bytes` | `10485760` (10 MiB) | Per-stream on-disk cap for a job's stdout/stderr temp files; a watcher kills a running job over the cap. |
+| `safety.process.ttl_secs` | `86400` (24 h) | Maximum job lifetime; the watcher kills a running job older than this. |
 | `safety.shell.mode` | `allowlist` | `allowlist`: no shell, metacharacters rejected, argv[0] must be in `allowed_commands`, exec'd directly. `unrestricted`: full `sh -c` / `cmd.exe /C` (root-equivalent). `deny`: shell tools always fail. |
 | `safety.shell.allowed_commands` | _(read-mostly list)_ | Commands allowed in allowlist mode (basename match; empty list denies all). Default: ls, cat, head, tail, grep, rg, find, echo, pwd, whoami, date, df, du, ps, uname, hostname, wc, sort, uniq, cut, tr, stat, file, which, mkdir, touch, cp, mv, seq, sleep, true, false, test, basename, dirname, realpath, readlink, id, uptime, free, lsblk, ip, ping. Network fetchers (curl/wget), interpreters/shells, and git are deliberately excluded. |
 
@@ -623,6 +637,24 @@ root-equivalent credential. Treat it like one either way.
   | Download size | `max_download_bytes` | `2147483648` (2 GiB) | `download_file`; enforced incrementally while streaming |
   | Screenshot long edge | `screen_max_edge` | `1568` px | `take_screenshot` image size; `0` disables the limit |
   | Screenshot total pixels | `screen_max_pixels` | `1150000` | `take_screenshot` image size; `0` disables the limit |
+  | Background processes | `safety.process.max_processes` | `32` | Concurrently tracked `start_process` jobs |
+  | Job output on disk | `safety.process.output_disk_cap_bytes` | `10485760` (10 MiB) | Per stream; watcher kills the job over the cap |
+  | Job lifetime | `safety.process.ttl_secs` | `86400` s | Watcher kills older running jobs |
+  | Directory listing | `max_list_entries` / `max_list_depth` | `10000` / `32` | `list_directory`; result flags `"truncated": true` at a cap |
+
+- **UI argument bounds.** `click` clicks 1–100, `move_mouse` duration
+  0–30 s, `type_text` interval 0–5 s and text ≤ 100 KiB,
+  `take_screenshot` delay 0–10 s, `scroll` amount ±10000 — validated
+  before the UI lock and any display access; out-of-range or
+  non-finite values are rejected, never clamped. UI calls have a 60 s
+  deadline; the blocking action itself cannot be cancelled and may
+  finish in the background (the UI lock is held until it does).
+- **Log bounds.** `server.log` rotates at 10 MiB × 5 while running.
+  `run.log` is the detached server's stdout/stderr fd, so it cannot
+  rotate mid-run; `pcms start` rotates it (same 10 MiB × 5) instead
+  of truncating when it grew past the cap, otherwise appends.
+  `pcms logs` reads tails by seeking from the end and follows in
+  bounded chunks, restarting from offset 0 after a rotation.
 
 - **DNS-rebinding protection is OFF by default**, opt-in via
   `allowed_hosts` in `conf.toml` (a list, or a comma-separated string). Rationale: the bearer token

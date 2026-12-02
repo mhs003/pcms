@@ -343,14 +343,35 @@ pub async fn write_file(args: &Value, state: &AppState) -> ToolResult {
     out
 }
 
-fn collect_recursive(root: &Path, redactor: &Redactor) -> Result<Vec<PathBuf>, String> {
-    // Python rglob("*") yields files AND directories at all depths,
-    // flattened, sorted by path. A permission error listing a subdirectory
-    // fails the whole call (only per-entry stat PermissionErrors are
-    // skipped — see list_directory).
-    let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+/// Collect directory entries under the caps: at most `max_entries`
+/// entries, recursing at most `max_depth` deep (root entries are
+/// depth 1; non-recursive is depth 1 only). Returns the paths plus
+/// `truncated`: true when collection stopped at the entry cap, or a
+/// subdirectory sat at the depth cap and was not descended into.
+/// Python rglob("*") yields files AND directories at all depths,
+/// flattened, sorted by path (sorting happens in the caller). A
+/// permission error listing a subdirectory fails the whole call
+/// (only per-entry stat PermissionErrors are skipped — see
+/// list_directory).
+fn collect_entries(
+    root: &Path,
+    recursive: bool,
+    max_entries: usize,
+    max_depth: usize,
+    redactor: &Redactor,
+) -> Result<(Vec<PathBuf>, bool), String> {
+    let depth_cap = if recursive { max_depth } else { 1 };
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut truncated = false;
+    if depth_cap == 0 {
+        // Nothing may be listed; truncated iff anything exists.
+        let mut rd = std::fs::read_dir(root)
+            .map_err(|e| io_error_string(redactor, &e, Some(&root.to_string_lossy())))?;
+        return Ok((out, rd.next().is_some()));
+    }
+    // Stack of (directory, depth of the entries inside it).
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 1)];
+    'outer: while let Some((dir, depth)) = stack.pop() {
         let entries = match std::fs::read_dir(&dir) {
             Ok(e) => e,
             Err(e) => {
@@ -364,22 +385,32 @@ fn collect_recursive(root: &Path, redactor: &Redactor) -> Result<Vec<PathBuf>, S
                     return Err(io_error_string(redactor, &e, None));
                 }
             };
+            if out.len() >= max_entries {
+                truncated = true;
+                break 'outer;
+            }
             let p = entry.path();
             // Descend only into real directories, never into symlinked
             // ones: Python's rglob() does not follow symlinked dirs by
             // default, and following them could loop forever.
-            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                stack.push(p.clone());
+            if recursive && entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                if depth < depth_cap {
+                    stack.push((p.clone(), depth + 1));
+                } else {
+                    truncated = true;
+                }
             }
             out.push(p);
         }
     }
-    Ok(out)
+    Ok((out, truncated))
 }
 
 pub async fn list_directory(args: &Value, state: &AppState) -> ToolResult {
     let path = arg_str(args, "path", "").to_string();
     let recursive = arg_bool(args, "recursive", false);
+    let max_entries = state.config.max_list_entries;
+    let max_depth = state.config.max_list_depth;
     let redactor: Arc<Redactor> = state.redactor.clone();
     let out = tokio::task::spawn_blocking(move || {
         let p = PathBuf::from(&path);
@@ -393,26 +424,11 @@ pub async fn list_directory(args: &Value, state: &AppState) -> ToolResult {
         if !md.is_dir() {
             return err_dict(redactor.sanitize(&format!("Not a directory: {path}")));
         }
-        let mut items: Vec<PathBuf> = if recursive {
-            match collect_recursive(&p, &redactor) {
+        let (mut items, truncated) =
+            match collect_entries(&p, recursive, max_entries, max_depth, &redactor) {
                 Ok(v) => v,
                 Err(msg) => return err_dict(msg),
-            }
-        } else {
-            match std::fs::read_dir(&p) {
-                Ok(rd) => {
-                    let mut v = Vec::new();
-                    for entry in rd {
-                        match entry {
-                            Ok(e) => v.push(e.path()),
-                            Err(e) => return err_dict(io_error_string(&redactor, &e, None)),
-                        }
-                    }
-                    v
-                }
-                Err(e) => return err_dict(io_error_string(&redactor, &e, Some(&path))),
-            }
-        };
+            };
         // Sorted by path (Python sorts the Path objects = their strings).
         items.sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
         let mut entries = Vec::with_capacity(items.len());
@@ -445,6 +461,7 @@ pub async fn list_directory(args: &Value, state: &AppState) -> ToolResult {
             "path": resolved(&p),
             "count": entries.len(),
             "entries": entries,
+            "truncated": truncated,
         }))
     })
     .await
@@ -455,6 +472,55 @@ pub async fn list_directory(args: &Value, state: &AppState) -> ToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn list_tree(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pcms-list-test-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a/b/c")).unwrap();
+        for f in [
+            "f1.txt",
+            "f2.txt",
+            "f3.txt",
+            "a/af.txt",
+            "a/b/bf.txt",
+            "a/b/c/cf.txt",
+        ] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn collect_entries_caps() {
+        let redactor = Redactor::new("/home/test", "/srv", "");
+        let dir = list_tree("caps");
+        // Generous caps: everything, not truncated.
+        let (all, trunc) = collect_entries(&dir, true, 10000, 32, &redactor).unwrap();
+        assert_eq!(all.len(), 9); // 3 files + a, af, b, bf, c, cf
+        assert!(!trunc);
+        // Entry cap stops collection and flags truncation.
+        let (some, trunc) = collect_entries(&dir, true, 4, 32, &redactor).unwrap();
+        assert_eq!(some.len(), 4);
+        assert!(trunc);
+        // Non-recursive entry cap.
+        let (some, trunc) = collect_entries(&dir, false, 2, 32, &redactor).unwrap();
+        assert_eq!(some.len(), 2);
+        assert!(trunc);
+        // Depth cap 1 recursive == non-recursive contents, but the
+        // un-descended subdir flags truncation.
+        let (shallow, trunc) = collect_entries(&dir, true, 10000, 1, &redactor).unwrap();
+        assert_eq!(shallow.len(), 4); // f1 f2 f3 a
+        assert!(trunc);
+        // Depth 2 reaches a/af.txt and a/b but not deeper.
+        let (mid, trunc) = collect_entries(&dir, true, 10000, 2, &redactor).unwrap();
+        assert_eq!(mid.len(), 6);
+        assert!(trunc);
+        // Depth 0 lists nothing, truncated because entries exist.
+        let (none, trunc) = collect_entries(&dir, true, 10000, 0, &redactor).unwrap();
+        assert!(none.is_empty());
+        assert!(trunc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn read_capped_under_at_and_over_cap() {

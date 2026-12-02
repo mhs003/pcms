@@ -309,7 +309,9 @@ It holds every setting — `token` (required), `host`, `port`,
 `screen_max_pixels`, and the `[safety.*]` tables
 (`[safety.network] allow_private`, `[safety.download] allowed_hosts`,
 `[safety.shell] mode` / `allowed_commands`,
-`[safety.kill] allow_untracked`)
+`[safety.kill] allow_untracked`, `[safety.process] max_processes` /
+`output_disk_cap_bytes` / `ttl_secs`, plus flat `max_list_entries` /
+`max_list_depth`)
 — with the same names and defaults as before, in
 TOML form (see the README for the full example). Missing keys take the
 built-in defaults; unknown keys are rejected so a typo fails loudly
@@ -433,8 +435,22 @@ What the server does protect:
   screenshot size caps (see AGENTS.md). `download_file` streams in
   8 KiB chunks, never writes the over-cap chunk, and deletes the
   partial file on the cap path; it never sends an `Authorization`
-  header to the download target. `take_screenshot` delay is capped at
-  10 s.
+  header to the download target. Background processes are capped by
+  `[safety.process]`: `max_processes` (32, enforced under the
+  registry lock after GC), per-stream `output_disk_cap_bytes`
+  (10 MiB) and `ttl_secs` (86400) enforced by a 5 s watcher that
+  tree-kills identity-verified offenders and drops their entries
+  (legacy unverifiable entries are logged, never killed); a bounded
+  startup sweep deletes orphaned `pcms-*.out/err.txt` temp files
+  older than the TTL. `list_directory` stops at `max_list_entries`
+  (10000) / `max_list_depth` (32) and reports `"truncated": true`.
+- **UI bounds:** clicks 1–100, move duration 0–30 s, type interval
+  0–5 s, type text ≤ 100 KiB, screenshot delay 0–10 s, scroll
+  ±10000, all validated (finite, in range; rejected, never clamped)
+  before the UI lock/display, with matching schema min/max. UI
+  blocking work runs under a 60 s deadline; the thread cannot be
+  cancelled, so the action may complete in the background with the
+  UI lock held by the closure until it finishes.
 - **Download SSRF guard:** `download_file` accepts only http/https
   URLs without credentials, enforces `[safety.download] allowed_hosts`
   when non-empty, and rejects any target resolving to a non-public
@@ -454,6 +470,11 @@ What the server does protect:
 - **Logging discipline:** `server.log` rotates at 10 MiB × 5 backups
   and never contains the token (redaction); command text is logged
   raw, truncated to 200 chars — never put a secret in a command.
+  `run.log` (the detached child's stdout/stderr fd) cannot rotate
+  mid-run, so `pcms start` rotates it past 10 MiB instead of
+  truncating; `pcms logs` tails by seeking from the end (bounded
+  backward scan) and follows in 64 KiB chunks, resetting the offset
+  when the file shrinks.
 
 What the server deliberately does NOT protect against:
 

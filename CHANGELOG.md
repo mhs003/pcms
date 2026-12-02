@@ -42,6 +42,24 @@ This file records releases of `pc-control-mcp` from 0.7.0 onward.
   validated addresses. Safety settings live under `[safety.*]` tables
   in `conf.toml`.
 
+- Background-process caps under `[safety.process]`:
+  `max_processes = 32` concurrently tracked jobs (enforced under the
+  registry lock), `output_disk_cap_bytes = 10485760` per output
+  stream and `ttl_secs = 86400` job lifetime, both enforced by a
+  watcher that kills over-cap jobs; orphaned job output files are
+  swept at startup.
+- `list_directory` caps: `max_list_entries = 10000` and
+  `max_list_depth = 32`; the result now carries `"truncated": bool`.
+- UI argument bounds validated before the UI lock/display (clicks
+  1–100, move duration 0–30 s, type interval 0–5 s, text ≤ 100 KiB,
+  screenshot delay 0–10 s, scroll ±10000; non-finite rejected, never
+  clamped), matching schema min/max, and a 60 s per-call deadline
+  for UI blocking work.
+- Log bounds: `pcms start` rotates `run.log` past 10 MiB (× 5
+  backups) instead of truncating it; `pcms logs` tails by seeking
+  from the end and follows in bounded chunks, resetting after
+  rotation.
+
 ### Fixed
 
 - `read_file` now rejects anything that is not a regular file (devices

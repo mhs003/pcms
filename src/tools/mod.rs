@@ -112,6 +112,97 @@ pub fn arg_bool(args: &Value, name: &str, default: bool) -> bool {
     args.get(name).and_then(|v| v.as_bool()).unwrap_or(default)
 }
 
+// ---- UI argument validation (pure; runs BEFORE the UI lock and
+// before any display is touched, so invalid calls fail headless).
+// Out-of-range values are rejected, never silently clamped. ----
+
+pub const MAX_CLICKS: i64 = 100;
+pub const MAX_MOVE_DURATION_SECS: f64 = 30.0;
+pub const MAX_TYPE_INTERVAL_SECS: f64 = 5.0;
+pub const MAX_TYPE_TEXT_BYTES: usize = 100 * 1024;
+pub const MAX_SCREENSHOT_DELAY_SECS: f64 = 10.0;
+pub const MAX_SCROLL_AMOUNT: i64 = 10_000;
+/// Per-call deadline for UI blocking work (see
+/// [`spawn_blocking_deadline`]).
+pub const UI_CALL_DEADLINE_SECS: u64 = 60;
+
+pub fn validate_clicks(clicks: i64) -> Result<(), String> {
+    if (1..=MAX_CLICKS).contains(&clicks) {
+        Ok(())
+    } else {
+        Err(format!(
+            "ValueError: clicks must be between 1 and {MAX_CLICKS}, got {clicks}"
+        ))
+    }
+}
+
+fn validate_secs(name: &str, value: f64, max: f64) -> Result<(), String> {
+    if value.is_finite() && (0.0..=max).contains(&value) {
+        Ok(())
+    } else {
+        Err(format!(
+            "ValueError: {name} must be a finite number between 0 and {max}, got {value}"
+        ))
+    }
+}
+
+pub fn validate_move_duration(duration: f64) -> Result<(), String> {
+    validate_secs("duration", duration, MAX_MOVE_DURATION_SECS)
+}
+
+pub fn validate_type_interval(interval: f64) -> Result<(), String> {
+    validate_secs("interval", interval, MAX_TYPE_INTERVAL_SECS)
+}
+
+pub fn validate_screenshot_delay(delay: f64) -> Result<(), String> {
+    validate_secs("delay", delay, MAX_SCREENSHOT_DELAY_SECS)
+}
+
+pub fn validate_type_text(text: &str) -> Result<(), String> {
+    if text.len() <= MAX_TYPE_TEXT_BYTES {
+        Ok(())
+    } else {
+        Err(format!(
+            "ValueError: text is {} bytes, max {MAX_TYPE_TEXT_BYTES}",
+            text.len()
+        ))
+    }
+}
+
+pub fn validate_scroll_amount(amount: i64) -> Result<(), String> {
+    if (-MAX_SCROLL_AMOUNT..=MAX_SCROLL_AMOUNT).contains(&amount) {
+        Ok(())
+    } else {
+        Err(format!(
+            "ValueError: amount must be between -{MAX_SCROLL_AMOUNT} and {MAX_SCROLL_AMOUNT}, got {amount}"
+        ))
+    }
+}
+
+/// Run UI blocking work with a per-call deadline. On timeout the
+/// caller gets an error after [`UI_CALL_DEADLINE_SECS`] s, but a
+/// `spawn_blocking` thread cannot be cancelled: the action may still
+/// run to completion in the background. Callers move the UI-lock
+/// guard into the closure so serialisation is preserved even then.
+pub async fn spawn_blocking_deadline<T, F>(what: &str, f: F) -> Result<T, ToolError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(UI_CALL_DEADLINE_SECS),
+        tokio::task::spawn_blocking(f),
+    )
+    .await
+    {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(ToolError(format!("{what} failed: {e}"))),
+        Err(_) => Err(ToolError(format!(
+            "{what} timed out after {UI_CALL_DEADLINE_SECS}s; the blocking UI action may still be running"
+        ))),
+    }
+}
+
 /// A tool's static definition for `tools/list`.
 #[derive(Debug, Clone)]
 pub struct ToolDef {
@@ -237,7 +328,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
             input_schema: schema(
                 serde_json::json!({
                     "save_path": { "anyOf": [{"type": "string"}, {"type": "null"}], "default": null },
-                    "delay": {"type": "number", "default": 0.0},
+                    "delay": {"type": "number", "default": 0.0, "minimum": 0.0, "maximum": 10.0},
                 }),
                 &[],
             ),
@@ -250,7 +341,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                     "x": {"type": "integer"},
                     "y": {"type": "integer"},
                     "button": {"type": "string", "default": "left"},
-                    "clicks": {"type": "integer", "default": 1},
+                    "clicks": {"type": "integer", "default": 1, "minimum": 1, "maximum": 100},
                 }),
                 &["x", "y"],
             ),
@@ -262,7 +353,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 serde_json::json!({
                     "x": {"type": "integer"},
                     "y": {"type": "integer"},
-                    "duration": {"type": "number", "default": 0.0},
+                    "duration": {"type": "number", "default": 0.0, "minimum": 0.0, "maximum": 30.0},
                 }),
                 &["x", "y"],
             ),
@@ -272,8 +363,8 @@ pub fn tool_defs() -> Vec<ToolDef> {
             description: "Type a string into the focused window, exactly as given. interval = seconds between characters.",
             input_schema: schema(
                 serde_json::json!({
-                    "text": {"type": "string"},
-                    "interval": {"type": "number", "default": 0.01},
+                    "text": {"type": "string", "maxLength": 102400},
+                    "interval": {"type": "number", "default": 0.01, "minimum": 0.0, "maximum": 5.0},
                 }),
                 &["text"],
             ),
@@ -293,7 +384,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
             description: "Scroll the mouse wheel by amount notches. Positive = up, negative = down.",
             input_schema: schema(
                 serde_json::json!({
-                    "amount": {"type": "integer"},
+                    "amount": {"type": "integer", "minimum": -10000, "maximum": 10000},
                     "x": { "anyOf": [{"type": "integer"}, {"type": "null"}], "default": null },
                     "y": { "anyOf": [{"type": "integer"}, {"type": "null"}], "default": null },
                 }),
@@ -373,6 +464,37 @@ mod tests {
                 "scroll",
             ]
         );
+    }
+
+    #[test]
+    fn ui_validators_boundaries() {
+        assert!(validate_clicks(1).is_ok());
+        assert!(validate_clicks(100).is_ok());
+        assert!(validate_clicks(0).is_err());
+        assert!(validate_clicks(101).is_err());
+        assert!(validate_clicks(-1).is_err());
+        for (f, max) in [
+            (
+                validate_move_duration as fn(f64) -> Result<(), String>,
+                30.0,
+            ),
+            (validate_type_interval, 5.0),
+            (validate_screenshot_delay, 10.0),
+        ] {
+            assert!(f(0.0).is_ok());
+            assert!(f(max).is_ok());
+            assert!(f(-0.1).is_err());
+            assert!(f(max + 0.1).is_err());
+            assert!(f(f64::NAN).is_err());
+            assert!(f(f64::INFINITY).is_err());
+            assert!(f(f64::NEG_INFINITY).is_err());
+        }
+        assert!(validate_type_text(&"x".repeat(MAX_TYPE_TEXT_BYTES)).is_ok());
+        assert!(validate_type_text(&"x".repeat(MAX_TYPE_TEXT_BYTES + 1)).is_err());
+        assert!(validate_scroll_amount(10_000).is_ok());
+        assert!(validate_scroll_amount(-10_000).is_ok());
+        assert!(validate_scroll_amount(10_001).is_err());
+        assert!(validate_scroll_amount(-10_001).is_err());
     }
 
     #[test]

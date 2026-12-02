@@ -287,15 +287,70 @@ fn remove_pid_file(cfg: &Config) {
     let _ = fs::remove_file(pid_file(cfg));
 }
 
+/// Last `n` lines of a (possibly huge) log file, read by seeking
+/// backwards from the end in 8 KiB chunks — never the whole file.
+/// The backward scan is capped at 16 MiB; a single line longer than
+/// that is returned truncated to its tail. Missing/unreadable file
+/// or `n == 0` yields no lines.
 fn last_lines(path: &PathBuf, n: usize) -> Vec<String> {
-    match fs::read_to_string(path) {
-        Ok(text) => {
-            let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
-            let start = lines.len().saturating_sub(n);
-            lines[start..].to_vec()
-        }
-        Err(_) => Vec::new(),
+    const CHUNK: u64 = 8 * 1024;
+    const MAX_SCAN: u64 = 16 * 1024 * 1024;
+    if n == 0 {
+        return Vec::new();
     }
+    let Ok(mut f) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
+        return Vec::new();
+    };
+    let mut buf: Vec<u8> = Vec::new();
+    let mut pos = len;
+    // Stop once we hold more than n newlines (the first line in the
+    // buffer is then certainly complete) or hit the scan cap / BOF.
+    while pos > 0 && (buf.len() as u64) < MAX_SCAN {
+        if buf.iter().filter(|b| **b == b'\n').count() > n {
+            break;
+        }
+        let step = CHUNK.min(pos);
+        pos -= step;
+        if f.seek(SeekFrom::Start(pos)).is_err() {
+            return Vec::new();
+        }
+        let mut chunk = vec![0u8; step as usize];
+        if f.read_exact(&mut chunk).is_err() {
+            return Vec::new();
+        }
+        chunk.extend_from_slice(&buf);
+        buf = chunk;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+    let start = lines.len().saturating_sub(n);
+    lines[start..].to_vec()
+}
+
+/// One bounded follow-read for `pcms logs`: at most `cap` bytes from
+/// `offset`. If the file shrank below `offset` (rotated/truncated),
+/// restart from the beginning. Returns the bytes read (possibly
+/// empty); `offset` is advanced past them.
+fn read_follow_chunk(path: &Path, offset: &mut u64, cap: u64) -> Vec<u8> {
+    let Ok(mut f) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if len < *offset {
+        *offset = 0;
+    }
+    if f.seek(SeekFrom::Start(*offset)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if f.take(cap).read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    *offset += buf.len() as u64;
+    buf
 }
 
 /// Create the config file with a fresh random token. Refuses to
@@ -386,8 +441,15 @@ async fn cmd_start(cfg: &Config) -> ExitCode {
         ));
     }
     remove_pid_file(cfg);
-    if fs::write(run_log(cfg), "").is_err() {
-        return die("cannot truncate run log");
+    // run.log is the detached child's stdout/stderr fd: it cannot be
+    // rotated mid-run (the fd follows the inode), so the bound is
+    // enforced here at start — rotate instead of truncating when it
+    // grew past the log cap, otherwise append to the previous run's
+    // log. (server.log, the application log, rotates by size while
+    // running via logging::SizeRotatingWriter.)
+    let run = run_log(cfg);
+    if fs::metadata(&run).map(|m| m.len()).unwrap_or(0) > crate::logging::MAX_LOG_BYTES {
+        crate::logging::rotate_file(&run);
     }
     println!("Starting pc-control-mcp ...");
 
@@ -553,17 +615,14 @@ async fn cmd_logs(cfg: &Config) -> ExitCode {
                 let stdout = std::io::stdout();
                 let mut out = stdout.lock();
                 for (path, offset) in offsets.iter_mut() {
-                    if let Ok(mut f) = fs::File::open(path) {
-                        if f.seek(SeekFrom::Start(*offset)).is_ok() {
-                            let mut buf = String::new();
-                            if f.read_to_string(&mut buf).is_ok() && !buf.is_empty() {
-                                *offset += buf.len() as u64;
-                                if write!(out, "{buf}").is_err() {
-                                    return ExitCode::SUCCESS;
-                                }
-                                let _ = out.flush();
-                            }
+                    // Bounded chunk per poll; a file that shrank
+                    // (rotated/truncated) restarts from offset 0.
+                    let buf = read_follow_chunk(path, offset, 64 * 1024);
+                    if !buf.is_empty() {
+                        if out.write_all(&buf).is_err() {
+                            return ExitCode::SUCCESS;
                         }
+                        let _ = out.flush();
                     }
                 }
             }
@@ -988,5 +1047,60 @@ pub async fn run_cli() -> ExitCode {
             };
             cmd_enable(&cfg, now)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_log(tag: &str, content: &[u8]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pcms-cli-log-test-{tag}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("run.log");
+        fs::write(&path, content).unwrap();
+        path
+    }
+
+    #[test]
+    fn last_lines_edges() {
+        let path = tmp_log("edges", b"one\ntwo\nthree");
+        assert_eq!(last_lines(&path, 2), ["two", "three"]); // no trailing NL
+        assert_eq!(last_lines(&path, 100), ["one", "two", "three"]);
+        assert!(last_lines(&path, 0).is_empty());
+        assert!(last_lines(&PathBuf::from("/definitely/not/here"), 5).is_empty());
+        let path = tmp_log("empty", b"");
+        assert!(last_lines(&path, 5).is_empty());
+    }
+
+    #[test]
+    fn last_lines_multi_mb() {
+        // ~3 MiB of lines; only the tail is read back.
+        let mut content = String::new();
+        for i in 0..300_000 {
+            content.push_str(&format!("line{i}\n"));
+        }
+        let path = tmp_log("big", content.as_bytes());
+        assert_eq!(
+            last_lines(&path, 3),
+            ["line299997", "line299998", "line299999"]
+        );
+        assert_eq!(last_lines(&path, 1), ["line299999"]);
+    }
+
+    #[test]
+    fn follow_chunk_bounded_and_resets_on_shrink() {
+        let path = tmp_log("follow", b"0123456789");
+        let mut offset = 0u64;
+        assert_eq!(read_follow_chunk(&path, &mut offset, 4), b"0123");
+        assert_eq!(offset, 4);
+        assert_eq!(read_follow_chunk(&path, &mut offset, 100), b"456789");
+        assert_eq!(offset, 10);
+        assert!(read_follow_chunk(&path, &mut offset, 100).is_empty());
+        // File shrank below offset (rotation): restart from 0.
+        fs::write(&path, b"ab").unwrap();
+        assert_eq!(read_follow_chunk(&path, &mut offset, 100), b"ab");
+        assert_eq!(offset, 2);
     }
 }

@@ -755,6 +755,7 @@ async fn list_directory_basic_and_recursive() {
         .map(|e| e["name"].as_str().unwrap())
         .collect();
     assert!(names.contains(&"a.txt") && names.contains(&"b.txt"));
+    assert_eq!(sc(&r)["truncated"], false);
     // Recursive finds the nested file too.
     let r = s
         .call(
@@ -995,6 +996,107 @@ async fn kill_allow_untracked_opt_in_still_protects_server_group() {
     assert!(sibling.try_wait().unwrap().is_none(), "sibling sleep died");
     sibling.kill().unwrap();
     sibling.wait().unwrap();
+}
+
+#[tokio::test]
+async fn process_count_cap_enforced() {
+    let mut s = Server::spawn(&["[safety.process]", "max_processes = 1"]);
+    s.wait_health().await;
+    let r = s
+        .call("start_process", json!({"command": "sleep 20"}))
+        .await;
+    let pid = sc(&r)["pid"].as_i64().unwrap();
+    let r = s
+        .call("start_process", json!({"command": "sleep 20"}))
+        .await;
+    assert!(
+        sc(&r)["error"].as_str().unwrap().contains("Too many"),
+        "second start over cap must fail: {}",
+        sc(&r)
+    );
+    let r = s.call("kill_process", json!({"pid": pid})).await;
+    assert_eq!(sc(&r)["killed"], true);
+    // Slot freed: starting works again.
+    let r = s
+        .call("start_process", json!({"command": "sleep 20"}))
+        .await;
+    let pid = sc(&r)["pid"].as_i64().unwrap();
+    let r = s.call("kill_process", json!({"pid": pid})).await;
+    assert_eq!(sc(&r)["killed"], true);
+}
+
+#[tokio::test]
+async fn process_disk_cap_watcher_kills_job() {
+    let mut s = Server::spawn(&["[safety.process]", "output_disk_cap_bytes = 1024"]);
+    s.wait_health().await;
+    // Finite producer (~288 KB) then sleep: over the 1 KiB disk cap
+    // while still running, so the watcher must kill + untrack it.
+    let r = s
+        .call("start_process", json!({"command": "seq 1 50000; sleep 30"}))
+        .await;
+    let pid = sc(&r)["pid"].as_i64().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let mut gone = false;
+    while Instant::now() < deadline {
+        let r = s.call("get_process_output", json!({"pid": pid})).await;
+        if sc(&r)["error"]
+            .as_str()
+            .map(|e| e.contains("not tracked"))
+            .unwrap_or(false)
+        {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(gone, "disk-cap watcher did not kill/untrack pid {pid}");
+}
+
+#[tokio::test]
+async fn list_directory_entry_cap_truncates() {
+    let mut s = Server::spawn(&["max_list_entries = 2"]);
+    s.wait_health().await;
+    let dir = unique_dir("listcap");
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        std::fs::write(dir.join(name), "x").unwrap();
+    }
+    let r = s
+        .call("list_directory", json!({"path": dir.to_string_lossy()}))
+        .await;
+    assert_eq!(sc(&r)["count"], 2);
+    assert_eq!(sc(&r)["truncated"], true);
+}
+
+#[tokio::test]
+async fn ui_invalid_args_rejected_before_display() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    // Every one of these must fail validation (ValueError) without
+    // touching a display: this host has none for the test server.
+    let cases: Vec<(&str, Value)> = vec![
+        ("click", json!({"x": 0, "y": 0, "clicks": 0})),
+        ("click", json!({"x": 0, "y": 0, "clicks": 101})),
+        ("move_mouse", json!({"x": 0, "y": 0, "duration": 31.0})),
+        ("move_mouse", json!({"x": 0, "y": 0, "duration": -1.0})),
+        ("scroll", json!({"amount": 10001})),
+        ("scroll", json!({"amount": -10001})),
+        ("type_text", json!({"text": "hi", "interval": 6.0})),
+        (
+            "type_text",
+            json!({"text": "x".repeat(102_401), "interval": 0.0}),
+        ),
+        ("take_screenshot", json!({"delay": 11.0})),
+        ("take_screenshot", json!({"delay": -1.0})),
+    ];
+    for (tool, args) in cases {
+        let r = s.call(tool, args).await;
+        let err = sc(&r)["error"].as_str().unwrap_or("");
+        assert!(
+            err.contains("ValueError"),
+            "{tool} invalid args must be a validation error, got: {}",
+            sc(&r)
+        );
+    }
 }
 
 #[tokio::test]

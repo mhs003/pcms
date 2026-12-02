@@ -57,6 +57,11 @@ pub struct Config {
     pub max_concurrent_requests: usize,
     pub screen_max_edge: i64,
     pub screen_max_pixels: i64,
+    /// `list_directory` entry cap (result carries `truncated: true`
+    /// when collection stopped at the cap).
+    pub max_list_entries: usize,
+    /// `list_directory` recursive depth cap (root entries are depth 1).
+    pub max_list_depth: usize,
     /// Safety controls (`[safety.*]` tables in conf.toml).
     pub safety: SafetyConfig,
     /// Directory holding `conf.toml` (`$XDG_CONFIG_HOME/pcms` or
@@ -81,6 +86,34 @@ pub struct SafetyConfig {
     pub download: DownloadSafetyConfig,
     pub shell: ShellSafetyConfig,
     pub kill: KillSafetyConfig,
+    pub process: ProcessSafetyConfig,
+}
+
+/// `[safety.process]`: background-process (`start_process`) caps.
+/// Zero values fail closed: `max_processes = 0` denies every start,
+/// a zero disk cap / TTL makes the watcher kill jobs immediately.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProcessSafetyConfig {
+    /// Maximum concurrently tracked background processes.
+    pub max_processes: usize,
+    /// Per-stream on-disk cap for a job's stdout/stderr temp files;
+    /// the watcher kills a running job whose file exceeds it. (The
+    /// read side stays capped by `max_process_output_bytes`.)
+    pub output_disk_cap_bytes: u64,
+    /// Maximum job lifetime in seconds; the watcher kills a running
+    /// job older than this.
+    pub ttl_secs: u64,
+}
+
+impl Default for ProcessSafetyConfig {
+    fn default() -> Self {
+        Self {
+            max_processes: 32,
+            output_disk_cap_bytes: 10 * 1024 * 1024,
+            ttl_secs: 86_400,
+        }
+    }
 }
 
 /// `[safety.shell] mode`: how `shell_exec` / `start_process` commands run.
@@ -277,6 +310,11 @@ token = "{token}"
 # screen_max_edge = 1568
 # screen_max_pixels = 1150000
 
+# list_directory caps: at most this many entries (result then carries
+# "truncated": true), recursing at most this deep (root entries = 1).
+# max_list_entries = 10000
+# max_list_depth = 32
+
 # Safety: download_file is SSRF-guarded by default (public addresses
 # only, http/https, no URL credentials, every redirect re-checked).
 # Uncomment to allow downloads from loopback/private addresses:
@@ -299,6 +337,14 @@ token = "{token}"
 # the server itself, and its process group stay refused):
 # [safety.kill]
 # allow_untracked = true
+
+# Background-process caps: at most max_processes tracked jobs; a
+# watcher kills a running job whose stdout/stderr temp file exceeds
+# output_disk_cap_bytes or that lives longer than ttl_secs.
+# [safety.process]
+# max_processes = 32
+# output_disk_cap_bytes = 10485760
+# ttl_secs = 86400
 
 # [safety.shell]
 # mode = "allowlist"
@@ -390,6 +436,14 @@ fn default_screen_max_pixels() -> i64 {
     1_150_000
 }
 
+fn default_max_list_entries() -> usize {
+    10_000
+}
+
+fn default_max_list_depth() -> usize {
+    32
+}
+
 /// `allowed_hosts` accepts either a TOML array of strings or a single
 /// comma-separated string (the old form, so a migrated value pastes in).
 fn de_allowed_hosts<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
@@ -446,6 +500,10 @@ struct FileConfig {
     screen_max_edge: i64,
     #[serde(default = "default_screen_max_pixels")]
     screen_max_pixels: i64,
+    #[serde(default = "default_max_list_entries")]
+    max_list_entries: usize,
+    #[serde(default = "default_max_list_depth")]
+    max_list_depth: usize,
     #[serde(default)]
     safety: SafetyConfig,
 }
@@ -516,6 +574,8 @@ pub fn load_from(
         max_concurrent_requests: file.max_concurrent_requests,
         screen_max_edge: file.screen_max_edge,
         screen_max_pixels: file.screen_max_pixels,
+        max_list_entries: file.max_list_entries,
+        max_list_depth: file.max_list_depth,
         safety: file.safety,
         config_dir: cfg_dir.to_path_buf(),
         state_dir: st_dir.to_path_buf(),
@@ -731,6 +791,11 @@ mod tests {
         assert!(token_acceptable(&"x".repeat(MIN_TOKEN_LEN)));
         assert_eq!(cfg.screen_max_edge, 1568);
         assert_eq!(cfg.screen_max_pixels, 1_150_000);
+        assert_eq!(cfg.max_list_entries, 10_000);
+        assert_eq!(cfg.max_list_depth, 32);
+        assert_eq!(cfg.safety.process.max_processes, 32);
+        assert_eq!(cfg.safety.process.output_disk_cap_bytes, 10 * 1024 * 1024);
+        assert_eq!(cfg.safety.process.ttl_secs, 86_400);
         assert!(!cfg.safety.network.allow_private);
         assert!(cfg.safety.download.allowed_hosts.is_empty());
         assert!(!cfg.safety.kill.allow_untracked);
@@ -776,12 +841,15 @@ mod tests {
         let dir = tmp_dir("safety");
         let cfg = load_toml(
             &dir,
-            "token = \"t\"\n[safety.network]\nallow_private = true\n[safety.download]\nallowed_hosts = [\"example.com\"]\n[safety.kill]\nallow_untracked = true\n",
+            "token = \"t\"\n[safety.network]\nallow_private = true\n[safety.download]\nallowed_hosts = [\"example.com\"]\n[safety.kill]\nallow_untracked = true\n[safety.process]\nmax_processes = 3\noutput_disk_cap_bytes = 12345\nttl_secs = 60\n",
         )
         .unwrap();
         assert!(cfg.safety.network.allow_private);
         assert_eq!(cfg.safety.download.allowed_hosts, vec!["example.com"]);
         assert!(cfg.safety.kill.allow_untracked);
+        assert_eq!(cfg.safety.process.max_processes, 3);
+        assert_eq!(cfg.safety.process.output_disk_cap_bytes, 12345);
+        assert_eq!(cfg.safety.process.ttl_secs, 60);
         let err = load_toml(
             &dir,
             "token = \"t\"\n[safety.network]\nallow_privte = true\n",

@@ -24,8 +24,9 @@ use crate::redact::Redactor;
 use crate::screen::{check_point_possibly_inside, image_size, scale_for, to_desktop, Desktop};
 use crate::server::AppState;
 use crate::tools::{
-    arg_f64, arg_i64, arg_opt_str, arg_str, err_dict, io_error_string, ok_dict, ToolOutcome,
-    ToolResult,
+    arg_f64, arg_i64, arg_opt_str, arg_str, err_dict, io_error_string, ok_dict,
+    spawn_blocking_deadline, validate_clicks, validate_move_duration, validate_screenshot_delay,
+    validate_scroll_amount, ToolOutcome, ToolResult,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -108,6 +109,9 @@ fn new_enigo_for(redactor: &Redactor) -> Result<enigo::Enigo, String> {
 
 pub async fn take_screenshot(args: &Value, state: &AppState) -> ToolResult {
     let delay = arg_f64(args, "delay", 0.0);
+    if let Err(msg) = validate_screenshot_delay(delay) {
+        return err_dict(state.redactor.sanitize(&msg));
+    }
     let save_path = arg_opt_str(args, "save_path").map(|s| s.to_string());
     // Self-protection for an explicit save path (the default temp path
     // is exempt).
@@ -116,9 +120,9 @@ pub async fn take_screenshot(args: &Value, state: &AppState) -> ToolResult {
             return err_dict(state.redactor.sanitize(&msg));
         }
     }
-    // Delay first, capped at 10 s (a negative delay sleeps nothing).
+    // Delay first (validated to 0..=10 s above; never clamped).
     if delay > 0.0 {
-        tokio::time::sleep(Duration::from_secs_f64(delay.min(10.0))).await;
+        tokio::time::sleep(Duration::from_secs_f64(delay)).await;
     }
     let save_path = save_path.unwrap_or_else(|| {
         let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
@@ -130,11 +134,10 @@ pub async fn take_screenshot(args: &Value, state: &AppState) -> ToolResult {
     let redactor: Arc<Redactor> = state.redactor.clone();
     let max_edge = state.config.screen_max_edge;
     let max_pixels = state.config.screen_max_pixels;
-    let out = tokio::task::spawn_blocking(move || {
+    let out = spawn_blocking_deadline("take_screenshot", move || {
         capture_and_resize(&save_path, max_edge, max_pixels, &redactor)
     })
-    .await
-    .map_err(|e| crate::tools::ToolError(format!("take_screenshot failed: {e}")))?;
+    .await?;
     out
 }
 
@@ -372,17 +375,21 @@ pub async fn click(args: &Value, state: &AppState) -> ToolResult {
     let y = arg_i64(args, "y", 0);
     let button = arg_str(args, "button", "left").to_string();
     let clicks = arg_i64(args, "clicks", 1);
+    if let Err(msg) = validate_clicks(clicks) {
+        return err_dict(state.redactor.sanitize(&msg));
+    }
     let (dx, dy) = match to_desktop_live(state, x, y) {
         Ok(p) => p,
         Err(msg) => return err_dict(msg),
     };
-    let _guard = state.ui_lock.lock().await;
+    let guard = state.ui_lock.clone().lock_owned().await;
     let redactor: Arc<Redactor> = state.redactor.clone();
     let button_for_click = button.clone();
-    let out =
-        tokio::task::spawn_blocking(move || click_at(dx, dy, &button_for_click, clicks, &redactor))
-            .await
-            .map_err(|e| crate::tools::ToolError(format!("click failed: {e}")))?;
+    let out = spawn_blocking_deadline("click", move || {
+        let _guard = guard;
+        click_at(dx, dy, &button_for_click, clicks, &redactor)
+    })
+    .await?;
     match out {
         Ok(()) => ok_dict(serde_json::json!({
             "success": true, "x": x, "y": y,
@@ -433,13 +440,17 @@ pub async fn move_mouse(args: &Value, state: &AppState) -> ToolResult {
     let x = arg_i64(args, "x", 0);
     let y = arg_i64(args, "y", 0);
     let duration = arg_f64(args, "duration", 0.0);
+    if let Err(msg) = validate_move_duration(duration) {
+        return err_dict(state.redactor.sanitize(&msg));
+    }
     let (dx, dy) = match to_desktop_live(state, x, y) {
         Ok(p) => p,
         Err(msg) => return err_dict(msg),
     };
-    let _guard = state.ui_lock.lock().await;
+    let guard = state.ui_lock.clone().lock_owned().await;
     let redactor: Arc<Redactor> = state.redactor.clone();
-    let out = tokio::task::spawn_blocking(move || {
+    let out = spawn_blocking_deadline("move_mouse", move || {
+        let _guard = guard;
         use enigo::{Coordinate, Mouse};
         let mut enigo = match new_enigo_for(&redactor) {
             Ok(e) => e,
@@ -469,8 +480,7 @@ pub async fn move_mouse(args: &Value, state: &AppState) -> ToolResult {
         }
         Ok(())
     })
-    .await
-    .map_err(|e| crate::tools::ToolError(format!("move_mouse failed: {e}")))?;
+    .await?;
     match out {
         Ok(()) => ok_dict(serde_json::json!({
             "success": true, "x": x, "y": y,
@@ -482,6 +492,9 @@ pub async fn move_mouse(args: &Value, state: &AppState) -> ToolResult {
 
 pub async fn scroll(args: &Value, state: &AppState) -> ToolResult {
     let amount = arg_i64(args, "amount", 0);
+    if let Err(msg) = validate_scroll_amount(amount) {
+        return err_dict(state.redactor.sanitize(&msg));
+    }
     let x = args.get("x").and_then(|v| v.as_i64());
     let y = args.get("y").and_then(|v| v.as_i64());
     // Coordinate mapping happens outside the lock (spec §5.11). (Python
@@ -493,9 +506,10 @@ pub async fn scroll(args: &Value, state: &AppState) -> ToolResult {
         }),
         _ => None,
     };
-    let _guard = state.ui_lock.lock().await;
+    let guard = state.ui_lock.clone().lock_owned().await;
     let redactor: Arc<Redactor> = state.redactor.clone();
-    let out = tokio::task::spawn_blocking(move || {
+    let out = spawn_blocking_deadline("scroll", move || {
+        let _guard = guard;
         use enigo::{Axis, Coordinate, Mouse};
         let mut enigo = match new_enigo_for(&redactor) {
             Ok(e) => e,
@@ -517,8 +531,7 @@ pub async fn scroll(args: &Value, state: &AppState) -> ToolResult {
         }
         Ok(())
     })
-    .await
-    .map_err(|e| crate::tools::ToolError(format!("scroll failed: {e}")))?;
+    .await?;
     match out {
         Ok(()) => ok_dict(serde_json::json!({"success": true, "amount": amount})),
         Err(msg) => err_dict(msg),

@@ -29,7 +29,10 @@ use crate::keys::text_events;
 use crate::keys::KEYEVENTF_KEYUP;
 use crate::redact::Redactor;
 use crate::server::AppState;
-use crate::tools::{arg_f64, arg_str, err_dict, ok_dict, ToolResult};
+use crate::tools::{
+    arg_f64, arg_str, err_dict, ok_dict, spawn_blocking_deadline, validate_type_interval,
+    validate_type_text, ToolResult,
+};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
@@ -149,14 +152,19 @@ fn new_enigo(redactor: &Redactor) -> Result<enigo::Enigo, String> {
 pub async fn type_text(args: &Value, state: &AppState) -> ToolResult {
     let text = arg_str(args, "text", "").to_string();
     let interval = arg_f64(args, "interval", 0.01);
+    // Validate before the UI lock / any display access.
+    if let Err(msg) = validate_type_interval(interval).and_then(|()| validate_type_text(&text)) {
+        return err_dict(state.redactor.sanitize(&msg));
+    }
     let length = text.chars().count() as u64;
     if text.is_empty() {
         // Nothing is sent either way (spec §5.14).
         return ok_dict(serde_json::json!({"success": true, "length": 0}));
     }
-    let _guard = state.ui_lock.lock().await;
+    let guard = state.ui_lock.clone().lock_owned().await;
     let redactor: Arc<Redactor> = state.redactor.clone();
-    let out = tokio::task::spawn_blocking(move || -> Result<(), String> {
+    let out = spawn_blocking_deadline("type_text", move || -> Result<(), String> {
+        let _guard = guard; // serialisation survives a caller timeout
         #[cfg(windows)]
         {
             if interval > 0.0 {
@@ -196,8 +204,7 @@ pub async fn type_text(args: &Value, state: &AppState) -> ToolResult {
             Ok(())
         }
     })
-    .await
-    .map_err(|e| crate::tools::ToolError(format!("type_text failed: {e}")))?;
+    .await?;
     match out {
         Ok(()) => ok_dict(serde_json::json!({"success": true, "length": length})),
         Err(msg) => err_dict(msg),
@@ -212,9 +219,10 @@ pub async fn press_key(args: &Value, state: &AppState) -> ToolResult {
         Ok(e) => e,
         Err(msg) => return err_dict(state.redactor.sanitize(&msg)),
     };
-    let _guard = state.ui_lock.lock().await;
+    let guard = state.ui_lock.clone().lock_owned().await;
     let redactor: Arc<Redactor> = state.redactor.clone();
-    let out = tokio::task::spawn_blocking(move || -> Result<(), String> {
+    let out = spawn_blocking_deadline("press_key", move || -> Result<(), String> {
+        let _guard = guard;
         #[cfg(windows)]
         {
             // The whole combo as ONE SendInput batch (spec §5.15).
@@ -246,8 +254,7 @@ pub async fn press_key(args: &Value, state: &AppState) -> ToolResult {
             Ok(())
         }
     })
-    .await
-    .map_err(|e| crate::tools::ToolError(format!("press_key failed: {e}")))?;
+    .await?;
     match out {
         Ok(()) => ok_dict(serde_json::json!({"success": true, "key": key})),
         Err(msg) => err_dict(msg),

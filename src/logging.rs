@@ -49,17 +49,7 @@ impl SizeRotatingWriter {
     fn rotate(inner: &mut RotatingInner) {
         // Drop the open handle first so renames succeed on Windows too.
         inner.file.take();
-        for i in (1..=BACKUP_COUNT).rev() {
-            let src = if i == 1 {
-                inner.path.clone()
-            } else {
-                numbered(&inner.path, i - 1)
-            };
-            let dst = numbered(&inner.path, i);
-            if src.exists() {
-                let _ = fs::rename(&src, &dst);
-            }
-        }
+        rotate_file(&inner.path);
         inner.file = OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -67,6 +57,26 @@ impl SizeRotatingWriter {
             .open(&inner.path)
             .ok();
         inner.bytes_written = 0;
+    }
+}
+
+/// Rotate `path` to `path.1`, shifting existing backups up and
+/// dropping the oldest beyond [`BACKUP_COUNT`] (keeps `.1`..`.5`).
+/// The caller must not hold the file open (renames on Windows) and
+/// recreates `path` itself if it wants a fresh file. Missing files
+/// are skipped; rename errors are ignored (logging must not fail
+/// the server).
+pub fn rotate_file(path: &Path) {
+    for i in (1..=BACKUP_COUNT).rev() {
+        let src = if i == 1 {
+            path.to_path_buf()
+        } else {
+            numbered(path, i - 1)
+        };
+        let dst = numbered(path, i);
+        if src.exists() {
+            let _ = fs::rename(&src, &dst);
+        }
     }
 }
 
@@ -172,6 +182,29 @@ mod tests {
         assert!(path.exists());
         assert!(numbered(&path, 1).exists());
         assert!(fs::metadata(&path).unwrap().len() <= MAX_LOG_BYTES);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_file_keeps_five_backups() {
+        let dir = std::env::temp_dir().join("pc-mcp-rotate-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("run.log");
+        fs::write(&path, "current").unwrap();
+        for i in 1..=BACKUP_COUNT {
+            fs::write(numbered(&path, i), format!("backup{i}")).unwrap();
+        }
+        rotate_file(&path);
+        assert!(!path.exists(), "rotate_file does not recreate the file");
+        assert_eq!(fs::read_to_string(numbered(&path, 1)).unwrap(), "current");
+        for i in 2..=BACKUP_COUNT {
+            assert_eq!(
+                fs::read_to_string(numbered(&path, i)).unwrap(),
+                format!("backup{}", i - 1)
+            );
+        }
+        assert!(!numbered(&path, BACKUP_COUNT + 1).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

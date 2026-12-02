@@ -11,8 +11,9 @@
 //! That is a slicing quirk, not an intended semantic; this port clamps
 //! `tail_lines` to `>= 0` and treats 0 as "no lines". Recorded here.
 
+use crate::config::ProcessSafetyConfig;
 use crate::process_registry::{
-    entry_is_running, pid_is_alive, process_start_time_ticks, ProcEntry,
+    entry_is_running, entry_is_same_process, pid_is_alive, process_start_time_ticks, ProcEntry,
 };
 use crate::redact::Redactor;
 use crate::server::AppState;
@@ -218,6 +219,20 @@ pub async fn start_process(args: &Value, state: &AppState) -> ToolResult {
         Err(msg) => return err_dict(state.redactor.sanitize(&msg)),
     };
 
+    // Count cap under the registry lock (GC dead/reused entries
+    // first), held across the spawn so concurrent starts cannot race
+    // past `[safety.process] max_processes`.
+    let mut reg = state.registry.lock().await;
+    reg.gc_dead();
+    let max_processes = state.config.safety.process.max_processes;
+    if reg.entries.len() >= max_processes {
+        return err_dict(format!(
+            "Too many background processes ({} tracked, max {max_processes}); \
+             kill or wait for one to finish first",
+            reg.entries.len()
+        ));
+    }
+
     // Spawn on a blocking thread: create the two temp files first, then
     // spawn with the child's stdout/stderr wired to them (Python:
     // NamedTemporaryFile(delete=False, suffix=".out.txt"/".err.txt")).
@@ -342,11 +357,9 @@ pub async fn start_process(args: &Value, state: &AppState) -> ToolResult {
         started_at: utc_now_iso(),
         start_time_ticks,
     };
-    {
-        let mut reg = state.registry.lock().await;
-        reg.insert(entry);
-        persist_failure(state, &reg);
-    }
+    reg.insert(entry);
+    persist_failure(state, &reg);
+    drop(reg);
     let audit = if command.chars().count() <= 200 {
         command.clone()
     } else {
@@ -354,6 +367,144 @@ pub async fn start_process(args: &Value, state: &AppState) -> ToolResult {
     };
     tracing::info!("start_process pid={pid} cmd='{audit}'");
     ok_dict(serde_json::json!({"pid": pid, "command": command}))
+}
+
+/// Why a running job violates `[safety.process]` caps, if it does.
+/// Pure: sizes/age are gathered by the watcher.
+fn cap_violation(
+    stdout_len: u64,
+    stderr_len: u64,
+    age_secs: Option<u64>,
+    cfg: &ProcessSafetyConfig,
+) -> Option<&'static str> {
+    if stdout_len > cfg.output_disk_cap_bytes || stderr_len > cfg.output_disk_cap_bytes {
+        return Some("output disk cap exceeded");
+    }
+    if let Some(age) = age_secs {
+        if age > cfg.ttl_secs {
+            return Some("process TTL exceeded");
+        }
+    }
+    None
+}
+
+fn entry_age_secs(entry: &ProcEntry) -> Option<u64> {
+    let started = chrono::DateTime::parse_from_rfc3339(&entry.started_at).ok()?;
+    let age = chrono::Utc::now().signed_duration_since(started.with_timezone(&chrono::Utc));
+    u64::try_from(age.num_seconds()).ok()
+}
+
+/// One watcher pass: kill (tree) every running, identity-verified
+/// job over its disk cap or TTL, then drop its registry entry and
+/// temp files. Legacy entries without a start time are never killed
+/// by the watcher (identity unverifiable — same fail-closed rule as
+/// `kill_process`); they are logged and left tracked.
+async fn enforce_process_caps(state: &AppState) {
+    let cfg = state.config.safety.process.clone();
+    let entries: Vec<ProcEntry> = {
+        let reg = state.registry.lock().await;
+        reg.entries.values().cloned().collect()
+    };
+    for entry in entries {
+        if !entry_is_running(&entry) {
+            continue;
+        }
+        let stdout_len = std::fs::metadata(&entry.stdout_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let stderr_len = std::fs::metadata(&entry.stderr_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let Some(reason) = cap_violation(stdout_len, stderr_len, entry_age_secs(&entry), &cfg)
+        else {
+            continue;
+        };
+        if entry.start_time_ticks.is_none() {
+            tracing::warn!(
+                "process watcher: pid={} over cap ({reason}) but identity unverifiable (legacy entry); not killing",
+                entry.pid
+            );
+            continue;
+        }
+        if !entry_is_same_process(&entry) {
+            continue; // exited / PID reused since the snapshot
+        }
+        tracing::warn!(
+            "process watcher: killing pid={} ({reason}; stdout={stdout_len} stderr={stderr_len})",
+            entry.pid
+        );
+        let pid = entry.pid;
+        let redactor: Arc<Redactor> = state.redactor.clone();
+        let _ = tokio::task::spawn_blocking(move || kill_sequence(pid, true, &redactor)).await;
+        {
+            let mut reg = state.registry.lock().await;
+            // Drop only if still the same tracked job.
+            if reg.entries.get(&pid).map(|e| e.start_time_ticks) == Some(entry.start_time_ticks) {
+                reg.remove(pid);
+                persist_failure(state, &reg);
+            }
+        }
+        let mut map = handles().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut child) = map.remove(&pid) {
+            let _ = child.try_wait();
+        }
+    }
+}
+
+/// Background watcher enforcing `[safety.process]` disk/TTL caps,
+/// polling every 5 s. Spawned by `server::run`.
+pub async fn watch_process_caps(state: AppState) {
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    loop {
+        tick.tick().await;
+        enforce_process_caps(&state).await;
+    }
+}
+
+/// Startup orphan sweep: delete `pcms-*.out.txt` / `pcms-*.err.txt`
+/// files in `dir` older than the TTL that no registry entry points
+/// at (left behind by a crashed/killed server). Bounded: examines at
+/// most 10,000 directory entries and deletes at most 1,000 files.
+/// Returns the number deleted.
+pub fn sweep_orphan_outputs(
+    dir: &std::path::Path,
+    registered: &std::collections::HashSet<std::path::PathBuf>,
+    ttl_secs: u64,
+    now: std::time::SystemTime,
+) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut deleted = 0usize;
+    for entry in rd.take(10_000).flatten() {
+        if deleted >= 1_000 {
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !(name.starts_with("pcms-")
+            && (name.ends_with(".out.txt") || name.ends_with(".err.txt")))
+        {
+            continue;
+        }
+        let path = entry.path();
+        if registered.contains(&path) {
+            continue;
+        }
+        let Ok(md) = entry.metadata() else { continue };
+        if !md.is_file() {
+            continue;
+        }
+        let Ok(modified) = md.modified() else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(modified) else {
+            continue;
+        };
+        if age.as_secs() > ttl_secs && std::fs::remove_file(&path).is_ok() {
+            deleted += 1;
+        }
+    }
+    deleted
 }
 
 /// Read the last `tail_lines` lines of a temp output file, reading at
@@ -806,6 +957,61 @@ mod tests {
             KillDecision::Deny(msg) => assert!(msg.contains("Restart the job"), "{msg}"),
             other => panic!("legacy entry must be denied, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cap_violation_disk_and_ttl() {
+        let cfg = ProcessSafetyConfig {
+            max_processes: 2,
+            output_disk_cap_bytes: 100,
+            ttl_secs: 60,
+        };
+        assert_eq!(cap_violation(100, 100, Some(60), &cfg), None);
+        assert_eq!(
+            cap_violation(101, 0, Some(0), &cfg),
+            Some("output disk cap exceeded")
+        );
+        assert_eq!(
+            cap_violation(0, 101, None, &cfg),
+            Some("output disk cap exceeded")
+        );
+        assert_eq!(
+            cap_violation(0, 0, Some(61), &cfg),
+            Some("process TTL exceeded")
+        );
+        assert_eq!(cap_violation(0, 0, None, &cfg), None);
+    }
+
+    #[test]
+    fn orphan_sweep_only_old_unregistered_matching() {
+        let dir = std::env::temp_dir().join("pcms-orphan-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "pcms-1-111.out.txt",
+            "pcms-2-222.err.txt",
+            "pcms-3-333.out.txt",
+            "other.out.txt",
+            "pcms-4-444.txt",
+        ] {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+        let registered: std::collections::HashSet<PathBuf> =
+            [dir.join("pcms-3-333.out.txt")].into_iter().collect();
+        // Fresh files, short TTL window: nothing is old enough.
+        let n = sweep_orphan_outputs(&dir, &registered, 3600, std::time::SystemTime::now());
+        assert_eq!(n, 0);
+        // Two hours later with a 1 h TTL: the two unregistered
+        // matching files go; registered and non-matching stay.
+        let later = std::time::SystemTime::now() + Duration::from_secs(7200);
+        let n = sweep_orphan_outputs(&dir, &registered, 3600, later);
+        assert_eq!(n, 2);
+        assert!(!dir.join("pcms-1-111.out.txt").exists());
+        assert!(!dir.join("pcms-2-222.err.txt").exists());
+        assert!(dir.join("pcms-3-333.out.txt").exists());
+        assert!(dir.join("other.out.txt").exists());
+        assert!(dir.join("pcms-4-444.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn temp_output(tag: &str, content: &str) -> PathBuf {

@@ -243,6 +243,39 @@ pub async fn run(state: AppState) -> Result<(), String> {
     // this is the backstop. (Detached: dropping a JoinHandle does not
     // stop the task.)
     std::mem::drop(tokio::spawn(watch_config_mtime(state.clone())));
+    // Background-process caps watcher ([safety.process] disk/TTL),
+    // plus a one-off startup sweep of orphaned job output files
+    // (pcms-*.out/err.txt in the temp dir, older than the TTL, not
+    // in the registry — left by a crashed server).
+    std::mem::drop(tokio::spawn(crate::tools::process::watch_process_caps(
+        state.clone(),
+    )));
+    {
+        let registered: std::collections::HashSet<std::path::PathBuf> = {
+            let reg = state.registry.lock().await;
+            reg.entries
+                .values()
+                .flat_map(|e| {
+                    [
+                        std::path::PathBuf::from(&e.stdout_path),
+                        std::path::PathBuf::from(&e.stderr_path),
+                    ]
+                })
+                .collect()
+        };
+        let ttl = state.config.safety.process.ttl_secs;
+        std::mem::drop(tokio::task::spawn_blocking(move || {
+            let n = crate::tools::process::sweep_orphan_outputs(
+                &std::env::temp_dir(),
+                &registered,
+                ttl,
+                std::time::SystemTime::now(),
+            );
+            if n > 0 {
+                tracing::info!("startup orphan sweep removed {n} stale job output file(s)");
+            }
+        }));
+    }
     // SIGHUP reload: `pcms rotate-token` rewrites conf.toml, then
     // signals this process; the task swaps the live token without
     // touching the listener or the registry.
