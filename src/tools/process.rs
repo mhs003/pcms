@@ -17,7 +17,9 @@ use crate::server::AppState;
 use crate::tools::{arg_i64, arg_opt_str, arg_str, err_dict, io_error_string, ok_dict, ToolResult};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
+#[cfg(test)]
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -293,24 +295,49 @@ pub async fn start_process(args: &Value, state: &AppState) -> ToolResult {
     ok_dict(serde_json::json!({"pid": pid, "command": command}))
 }
 
-/// Read the last `tail_lines` lines of a temp output file. A missing or
-/// unreadable file degrades to the marker string (spec §5.7), it does not
-/// fail the call. Undecodable bytes are replaced (Python `errors="replace"`).
-fn tail_file(path: &str, tail_lines: i64, redactor: &Redactor) -> String {
-    let read = (|| -> Result<String, std::io::Error> {
+/// Read the last `tail_lines` lines of a temp output file, reading at
+/// most `cap` bytes from the end of the file (seek to `len - cap`), so
+/// a job that wrote gigabytes cannot make this call buffer it all.
+/// When the cap cut into the file, the partial first line is dropped
+/// and the result is prefixed with `[output truncated]`. A missing or
+/// unreadable file degrades to the marker string (spec §5.7), it does
+/// not fail the call. Undecodable bytes are replaced (Python
+/// `errors="replace"`). `tail_lines <= 0` returns "" without reading.
+fn tail_file(path: &str, tail_lines: i64, cap: u64, redactor: &Redactor) -> String {
+    if tail_lines <= 0 {
+        return String::new();
+    }
+    let read = (|| -> Result<(String, bool), std::io::Error> {
+        let mut file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        let offset = len.saturating_sub(cap);
+        file.seek(SeekFrom::Start(offset))?;
         let mut bytes = Vec::new();
-        std::fs::File::open(path)?.read_to_end(&mut bytes)?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        file.take(cap).read_to_end(&mut bytes)?;
+        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        if offset > 0 {
+            // The cap cut mid-file: the first line is partial, drop it.
+            text = match text.find('\n') {
+                Some(i) => text[i + 1..].to_string(),
+                None => String::new(),
+            };
+        }
+        Ok((text, offset > 0))
     })();
     match read {
-        Ok(text) => {
+        Ok((text, truncated)) => {
             // Python splitlines() also splits on lone \r, \x0b, \x0c, etc.;
             // Rust lines() splits on \n (stripping a trailing \r). The
             // difference only shows for exotic line separators.
             let lines: Vec<&str> = text.lines().collect();
-            let n = tail_lines.max(0) as usize;
+            let n = tail_lines as usize;
             let start = lines.len().saturating_sub(n);
-            lines[start..].join("\n")
+            let body = lines[start..].join("\n");
+            if truncated {
+                format!("[output truncated]\n{body}")
+            } else {
+                body
+            }
         }
         Err(e) => format!(
             "[error reading output: {}]",
@@ -360,10 +387,11 @@ pub async fn get_process_output(args: &Value, state: &AppState) -> ToolResult {
         }
     }
     let redactor: Arc<Redactor> = state.redactor.clone();
+    let cap = state.config.max_process_output_bytes;
     let (stdout, stderr) = tokio::task::spawn_blocking(move || {
         (
-            tail_file(&entry.stdout_path, tail_lines, &redactor),
-            tail_file(&entry.stderr_path, tail_lines, &redactor),
+            tail_file(&entry.stdout_path, tail_lines, cap, &redactor),
+            tail_file(&entry.stderr_path, tail_lines, cap, &redactor),
         )
     })
     .await
@@ -497,5 +525,62 @@ fn kill_sequence(pid: u32, tracked: bool, redactor: &Redactor) -> Result<(usize,
             let _ = wait_for_death(&alive, Duration::from_secs(5));
         }
         Ok((processes, force_killed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn redactor() -> Redactor {
+        Redactor::new("/home/test", "/srv", "")
+    }
+
+    fn temp_output(tag: &str, content: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pcms-tail-test-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out.txt");
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    #[test]
+    fn tail_small_file_unchanged() {
+        let path = temp_output("small", "one\ntwo\nthree\n");
+        let p = path.to_string_lossy();
+        assert_eq!(tail_file(&p, 100, 1024, &redactor()), "one\ntwo\nthree");
+        assert_eq!(tail_file(&p, 2, 1024, &redactor()), "two\nthree");
+    }
+
+    #[test]
+    fn tail_zero_or_negative_lines_reads_nothing() {
+        let path = temp_output("zero", "one\ntwo\n");
+        let p = path.to_string_lossy();
+        assert_eq!(tail_file(&p, 0, 1024, &redactor()), "");
+        assert_eq!(tail_file(&p, -5, 1024, &redactor()), "");
+        // No read at all: even a missing file yields "".
+        assert_eq!(tail_file("/definitely/not/here", 0, 1024, &redactor()), "");
+    }
+
+    #[test]
+    fn tail_bounded_by_cap_and_drops_partial_line() {
+        // 100 lines of "lineNNN\n" (8 bytes each = 800 bytes); cap 80
+        // bytes lands exactly on a line boundary (offset 720), so the
+        // partial-line drop removes the first whole line in the window.
+        let content: String = (0..100).map(|i| format!("line{i:03}\n")).collect();
+        let path = temp_output("bounded", &content);
+        let p = path.to_string_lossy();
+        let out = tail_file(&p, 1000, 80, &redactor());
+        assert!(out.starts_with("[output truncated]\n"), "out: {out}");
+        assert!(out.ends_with("line099"), "out: {out}");
+        assert!(!out.contains("line090"), "partial line kept: {out}");
+        assert!(out.len() <= 80 + "[output truncated]\n".len());
+    }
+
+    #[test]
+    fn tail_missing_file_marker_unchanged() {
+        let out = tail_file("/definitely/not/here", 10, 1024, &redactor());
+        assert!(out.starts_with("[error reading output: "), "out: {out}");
     }
 }

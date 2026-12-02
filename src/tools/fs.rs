@@ -23,6 +23,7 @@ use crate::server::AppState;
 use crate::tools::{arg_bool, arg_str, err_dict, io_error_string, ok_dict, ToolResult};
 use base64::Engine;
 use serde_json::Value;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -187,6 +188,20 @@ fn mtime_iso(md: &std::fs::Metadata) -> String {
     }
 }
 
+/// Read at most `max` bytes from `reader`, streaming through a
+/// `take(max + 1)` cap so an over-cap source is detected after reading
+/// one byte past the cap, never by buffering the whole thing. Returns
+/// `None` when the source holds more than `max` bytes.
+fn read_capped<R: Read>(reader: R, max: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let mut buf = Vec::new();
+    reader.take(max.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max {
+        Ok(None)
+    } else {
+        Ok(Some(buf))
+    }
+}
+
 pub async fn read_file(args: &Value, state: &AppState) -> ToolResult {
     let path = arg_str(args, "path", "").to_string();
     let encoding = arg_str(args, "encoding", "utf-8").to_string();
@@ -202,16 +217,46 @@ pub async fn read_file(args: &Value, state: &AppState) -> ToolResult {
                 return err_dict(redactor.sanitize(&format!("Not found: {path}")));
             }
         };
-        // 2. Size check BEFORE reading.
+        // 2. Type check BEFORE opening: only regular files are read.
+        // A directory keeps its IsADirectory error (the read attempt
+        // below fails exactly as it did before); anything else that is
+        // not a regular file (device, FIFO, socket, ...) is rejected
+        // without opening it, so e.g. /dev/zero can never stream
+        // forever and a FIFO can never block waiting for a writer.
+        if md.is_dir() {
+            return match std::fs::read(&path) {
+                Err(e) => err_dict(io_error_string(&redactor, &e, Some(&path))),
+                Ok(_) => err_dict(io_error_string(
+                    &redactor,
+                    &std::io::Error::from(std::io::ErrorKind::IsADirectory),
+                    Some(&path),
+                )),
+            };
+        }
+        if !md.is_file() {
+            return err_dict(redactor.sanitize(&format!("Not a regular file: {path}")));
+        }
+        // 3. Early size reject from stat, before reading. (A file that
+        // grows after this, or whose stat size understates its content
+        // like /proc files, is still bounded by the capped read below.)
         let size = md.len();
         if size > max {
             return err_dict(format!("File too large ({size} bytes, max {max})"));
         }
-        // 3. Read as text; decode failure → base64 fallback.
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
+        // 4. Streamed capped read; the reported size is the number of
+        // bytes actually read, not the stat size.
+        let file = match std::fs::File::open(&path) {
+            Ok(f) => f,
             Err(e) => return err_dict(io_error_string(&redactor, &e, Some(&path))),
         };
+        let bytes = match read_capped(file, max) {
+            Ok(Some(b)) => b,
+            Ok(None) => {
+                return err_dict(format!("File too large (>{max} bytes, max {max})"));
+            }
+            Err(e) => return err_dict(io_error_string(&redactor, &e, Some(&path))),
+        };
+        let size = bytes.len() as u64;
         match decode_text(&bytes, &encoding) {
             Ok(text) => ok_dict(serde_json::json!({
                 "content": text,
@@ -400,4 +445,33 @@ pub async fn list_directory(args: &Value, state: &AppState) -> ToolResult {
     .await
     .map_err(|e| crate::tools::ToolError(format!("list_directory failed: {e}")))?;
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_capped_under_at_and_over_cap() {
+        assert_eq!(
+            read_capped(std::io::Cursor::new(b"abc".to_vec()), 10).unwrap(),
+            Some(b"abc".to_vec())
+        );
+        assert_eq!(
+            read_capped(std::io::Cursor::new(b"abc".to_vec()), 3).unwrap(),
+            Some(b"abc".to_vec())
+        );
+        assert_eq!(
+            read_capped(std::io::Cursor::new(b"abcd".to_vec()), 3).unwrap(),
+            None
+        );
+        assert_eq!(
+            read_capped(std::io::Cursor::new(Vec::new()), 0).unwrap(),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            read_capped(std::io::Cursor::new(b"x".to_vec()), 0).unwrap(),
+            None
+        );
+    }
 }

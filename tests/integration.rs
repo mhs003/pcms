@@ -1460,3 +1460,153 @@ async fn config_watch_reloads_token_without_sighup() {
         "server must not have restarted"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_file_special_files() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    // /proc files report stat size 0 but have real content: the size
+    // reported must be the bytes actually read.
+    let r = s.call("read_file", json!({"path": "/proc/version"})).await;
+    let content = sc(&r)["content"].as_str().unwrap();
+    assert!(!content.is_empty(), "/proc/version content: {r}");
+    assert_eq!(
+        sc(&r)["size"].as_u64().unwrap(),
+        content.len() as u64,
+        "reported size must be actual bytes read"
+    );
+    // A character device is rejected without opening it (promptly:
+    // opening and reading /dev/zero would never finish).
+    let started = Instant::now();
+    let r = s.call("read_file", json!({"path": "/dev/zero"})).await;
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let err = sc(&r)["error"].as_str().unwrap();
+    assert!(err.contains("Not a regular file"), "error: {err}");
+    // A directory keeps its IsADirectory error.
+    let dir = unique_dir("read-dir");
+    let r = s
+        .call("read_file", json!({"path": dir.to_string_lossy()}))
+        .await;
+    let err = sc(&r)["error"].as_str().unwrap();
+    assert!(err.contains("IsADirectoryError"), "error: {err}");
+    // A FIFO is rejected without opening it (opening would block
+    // waiting for a writer).
+    let fifo = dir.join("pipe");
+    let c_path = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    let started = Instant::now();
+    let r = s
+        .call("read_file", json!({"path": fifo.to_string_lossy()}))
+        .await;
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let err = sc(&r)["error"].as_str().unwrap();
+    assert!(err.contains("Not a regular file"), "error: {err}");
+}
+
+#[tokio::test]
+async fn shell_exec_output_capped_per_stream() {
+    let mut s = Server::spawn(&["max_shell_output_bytes = 65536"]);
+    s.wait_health().await;
+    let marker = "[output truncated: showing first 65536 bytes]";
+    // Finite producer crossing the cap on stdout: exit 0 (draining
+    // past the cap means the producer never blocks on a full pipe),
+    // bounded length, marker present.
+    let r = s
+        .call(
+            "shell_exec",
+            json!({"command": "head -c 200000 /dev/zero | tr '\\0' x"}),
+        )
+        .await;
+    assert_eq!(sc(&r)["exit_code"], 0, "result: {}", sc(&r));
+    let stdout = sc(&r)["stdout"].as_str().unwrap();
+    assert!(
+        stdout.contains(marker),
+        "stdout tail: {}",
+        &stdout[stdout.len().saturating_sub(80)..]
+    );
+    assert!(
+        stdout.len() <= 65536 + marker.len() + 1,
+        "stdout len {} over cap",
+        stdout.len()
+    );
+    assert!(stdout.starts_with("xxxx"));
+    // Same on stderr.
+    let r = s
+        .call(
+            "shell_exec",
+            json!({"command": "head -c 200000 /dev/zero | tr '\\0' y >&2"}),
+        )
+        .await;
+    assert_eq!(sc(&r)["exit_code"], 0, "result: {}", sc(&r));
+    let stderr = sc(&r)["stderr"].as_str().unwrap();
+    assert!(
+        stderr.contains(marker),
+        "stderr tail: {}",
+        &stderr[stderr.len().saturating_sub(80)..]
+    );
+    assert!(
+        stderr.len() <= 65536 + marker.len() + 1,
+        "stderr len {} over cap",
+        stderr.len()
+    );
+    assert!(stderr.starts_with("yyyy"));
+}
+
+#[tokio::test]
+async fn shell_exec_timeout_with_large_output_returns_promptly() {
+    let mut s = Server::spawn(&["max_shell_output_bytes = 65536"]);
+    s.wait_health().await;
+    let started = Instant::now();
+    let r = s
+        .call(
+            "shell_exec",
+            json!({"command": "head -c 5000000 /dev/zero | tr '\\0' x; sleep 60", "timeout": 1}),
+        )
+        .await;
+    assert_eq!(sc(&r)["timed_out"], true);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "timeout path took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn process_output_bounded_by_cap() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let r = s
+        .call("start_process", json!({"command": "seq 1 200000"}))
+        .await;
+    let pid = sc(&r)["pid"].as_i64().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let stdout = loop {
+        let r = s
+            .call(
+                "get_process_output",
+                json!({"pid": pid, "tail_lines": 1000000}),
+            )
+            .await;
+        if !sc(&r)["running"].as_bool().unwrap() {
+            break sc(&r)["stdout"].as_str().unwrap().to_string();
+        }
+        assert!(Instant::now() < deadline, "seq job did not exit");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(
+        stdout.starts_with("[output truncated]\n"),
+        "stdout head: {}",
+        &stdout[..stdout.len().min(80)]
+    );
+    assert!(
+        stdout.len() <= 1024 * 1024 + "[output truncated]\n".len(),
+        "stdout len {} over cap",
+        stdout.len()
+    );
+    assert!(
+        stdout.trim_end().ends_with("200000"),
+        "stdout tail: {}",
+        &stdout[stdout.len().saturating_sub(80)..]
+    );
+}

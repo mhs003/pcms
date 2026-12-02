@@ -5,6 +5,28 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 This file records releases of `pc-control-mcp` from 0.7.0 onward.
 
+## [Unreleased]
+
+### Fixed
+
+- `read_file` now rejects anything that is not a regular file (devices
+  such as `/dev/zero`, FIFOs, sockets) without opening it, reads
+  regular files through a streamed cap of `max_read_bytes` (so a file
+  that grows after the stat check, or understates its size like
+  `/proc` files, is still bounded), and reports the size actually
+  read. Directories keep their `IsADirectoryError`.
+- `shell_exec` output is capped per stream by the new
+  `max_shell_output_bytes` setting (default 1 MiB): excess output is
+  drained and discarded so the command never blocks on a full pipe,
+  and a truncated stream ends with an `[output truncated: ...]`
+  marker. Reader collection is time-bounded, so a grandchild holding
+  a pipe open can no longer hang the call.
+- `get_process_output` reads at most `max_process_output_bytes`
+  (new setting, default 1 MiB) from the end of a job's output file,
+  dropping the partial first line and prefixing
+  `[output truncated]` when the cap cut into the file.
+  `tail_lines <= 0` returns empty output without reading.
+
 ## [0.8.0] — 2026-12-02
 
 Breaking change: configuration moves from environment variables and a

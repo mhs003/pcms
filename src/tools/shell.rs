@@ -32,6 +32,48 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Default per-stream output cap for `shell_exec` (and the screenshot
+/// capture chain, which passes this directly): 1 MiB. Configurable via
+/// `max_shell_output_bytes` in conf.toml.
+pub(crate) const DEFAULT_MAX_SHELL_OUTPUT_BYTES: u64 = 1024 * 1024;
+
+/// Drain `reader` to EOF in 64 KiB chunks, keeping only the first `cap`
+/// bytes. Draining continues (discarding) past the cap so the child
+/// never blocks on a full pipe; a truncated stream gets a marker line
+/// appended naming the cap.
+fn drain_capped<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut kept: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = cap.saturating_sub(kept.len());
+                if n > room {
+                    truncated = true;
+                }
+                kept.extend_from_slice(&chunk[..n.min(room)]);
+            }
+            Err(_) => break,
+        }
+    }
+    if truncated {
+        kept.extend_from_slice(
+            format!("\n[output truncated: showing first {cap} bytes]").as_bytes(),
+        );
+    }
+    kept
+}
+
+/// Collect a reader thread's result with a bounded wait: a grandchild
+/// that inherited the pipe and outlives the child must not hang the
+/// call forever (the old `join()` did exactly that).
+fn recv_reader(rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>) -> Vec<u8> {
+    rx.and_then(|rx| rx.recv_timeout(Duration::from_secs(2)).ok())
+        .unwrap_or_default()
+}
+
 /// Result of a blocking shell run: either a spawn failure (before any
 /// process existed — the `Popen`-outside-`try` case) or the outcome dict.
 pub(crate) enum ShellRun {
@@ -49,6 +91,7 @@ pub(crate) fn run_shell_blocking(
     command: &str,
     timeout: Duration,
     working_dir: Option<&str>,
+    max_output_bytes: u64,
     redactor: &Redactor,
 ) -> ShellRun {
     #[cfg(windows)]
@@ -87,19 +130,20 @@ pub(crate) fn run_shell_blocking(
         }
     };
     let pid = child.id();
-    let mut out_reader = child.stdout.take().map(|mut out| {
+    let cap = usize::try_from(max_output_bytes).unwrap_or(usize::MAX);
+    let out_reader = child.stdout.take().map(|out| {
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = out.read_to_end(&mut buf);
-            buf
-        })
+            let _ = tx.send(drain_capped(out, cap));
+        });
+        rx
     });
-    let mut err_reader = child.stderr.take().map(|mut err| {
+    let err_reader = child.stderr.take().map(|err| {
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = err.read_to_end(&mut buf);
-            buf
-        })
+            let _ = tx.send(drain_capped(err, cap));
+        });
+        rx
     });
 
     let started = Instant::now();
@@ -117,8 +161,8 @@ pub(crate) fn run_shell_blocking(
                 // tree and report the sanitised error, exit_code -1.
                 crate::tools::process::kill_tree_sigkill(pid);
                 let _ = child.wait();
-                let _ = out_reader.take().map(|h| h.join());
-                let _ = err_reader.take().map(|h| h.join());
+                let _ = recv_reader(out_reader);
+                let _ = recv_reader(err_reader);
                 return ShellRun::Done(serde_json::json!({
                     "stdout": "",
                     "stderr": redactor.safe_error("OSError", &e.to_string()),
@@ -139,10 +183,12 @@ pub(crate) fn run_shell_blocking(
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        // Do NOT join the reader threads here: a surviving grandchild
-        // holding a pipe open would block the join forever. The tree kill
-        // closes the pipes in the normal case; a leaked reader thread is
-        // detached and harmless, and the partial output is discarded anyway.
+        // Collect the readers with a bounded wait, never a join: a
+        // surviving grandchild holding a pipe open would block a join
+        // forever. The tree kill closes the pipes in the normal case;
+        // the partial output is discarded either way.
+        let _ = recv_reader(out_reader);
+        let _ = recv_reader(err_reader);
         return ShellRun::Done(serde_json::json!({
             "stdout": "",
             "stderr": "Timed out",
@@ -151,14 +197,8 @@ pub(crate) fn run_shell_blocking(
         }));
     };
 
-    let stdout = out_reader
-        .take()
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = err_reader
-        .take()
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let stdout = recv_reader(out_reader);
+    let stderr = recv_reader(err_reader);
     // Python returncode is -N when killed by signal N.
     let exit_code = exit_code_of(&status);
     ShellRun::Done(serde_json::json!({
@@ -203,11 +243,13 @@ pub async fn run(args: &Value, state: &AppState) -> ToolResult {
         working_dir.as_deref().unwrap_or("None")
     );
     let redactor: Arc<Redactor> = state.redactor.clone();
+    let max_output_bytes = state.config.max_shell_output_bytes;
     let outcome = tokio::task::spawn_blocking(move || {
         run_shell_blocking(
             &command,
             Duration::from_secs(capped),
             working_dir.as_deref(),
+            max_output_bytes,
             &redactor,
         )
     })
@@ -216,5 +258,32 @@ pub async fn run(args: &Value, state: &AppState) -> ToolResult {
     match outcome {
         ShellRun::SpawnFailed(msg) => Err(ToolError(msg)),
         ShellRun::Done(dict) => ok_dict(dict),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_capped_keeps_small_output_unchanged() {
+        assert_eq!(
+            drain_capped(std::io::Cursor::new(b"hello".to_vec()), 1024),
+            b"hello".to_vec()
+        );
+        // Exactly at the cap: no marker.
+        assert_eq!(
+            drain_capped(std::io::Cursor::new(vec![b'x'; 100]), 100),
+            vec![b'x'; 100]
+        );
+    }
+
+    #[test]
+    fn drain_capped_truncates_and_marks() {
+        let out = drain_capped(std::io::Cursor::new(vec![b'x'; 200_000]), 65_536);
+        let marker = b"\n[output truncated: showing first 65536 bytes]";
+        assert_eq!(out.len(), 65_536 + marker.len());
+        assert!(out[..65_536].iter().all(|b| *b == b'x'));
+        assert_eq!(&out[65_536..], marker);
     }
 }

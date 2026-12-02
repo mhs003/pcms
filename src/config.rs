@@ -42,6 +42,8 @@ pub struct Config {
     pub max_read_bytes: u64,
     pub max_write_bytes: u64,
     pub max_download_bytes: u64,
+    pub max_shell_output_bytes: u64,
+    pub max_process_output_bytes: u64,
     pub screen_max_edge: i64,
     pub screen_max_pixels: i64,
     /// Directory holding `conf.toml` (`$XDG_CONFIG_HOME/pcms` or
@@ -152,6 +154,8 @@ token = "{token}"
 # max_read_bytes = 52428800
 # max_write_bytes = 52428800
 # max_download_bytes = 2147483648
+# max_shell_output_bytes = 1048576
+# max_process_output_bytes = 1048576
 
 # Screenshot size limits (pixels). 0 disables that limit.
 # screen_max_edge = 1568
@@ -214,6 +218,14 @@ fn default_max_download_bytes() -> u64 {
     2 * 1024 * 1024 * 1024
 }
 
+fn default_max_shell_output_bytes() -> u64 {
+    1024 * 1024
+}
+
+fn default_max_process_output_bytes() -> u64 {
+    1024 * 1024
+}
+
 fn default_screen_max_edge() -> i64 {
     1568
 }
@@ -266,6 +278,10 @@ struct FileConfig {
     max_write_bytes: u64,
     #[serde(default = "default_max_download_bytes")]
     max_download_bytes: u64,
+    #[serde(default = "default_max_shell_output_bytes")]
+    max_shell_output_bytes: u64,
+    #[serde(default = "default_max_process_output_bytes")]
+    max_process_output_bytes: u64,
     #[serde(default = "default_screen_max_edge")]
     screen_max_edge: i64,
     #[serde(default = "default_screen_max_pixels")]
@@ -332,6 +348,8 @@ pub fn load_from(
         max_read_bytes: file.max_read_bytes,
         max_write_bytes: file.max_write_bytes,
         max_download_bytes: file.max_download_bytes,
+        max_shell_output_bytes: file.max_shell_output_bytes,
+        max_process_output_bytes: file.max_process_output_bytes,
         screen_max_edge: file.screen_max_edge,
         screen_max_pixels: file.screen_max_pixels,
         config_dir: cfg_dir.to_path_buf(),
@@ -539,6 +557,8 @@ mod tests {
         assert_eq!(cfg.max_read_bytes, 50 * 1024 * 1024);
         assert_eq!(cfg.max_write_bytes, 50 * 1024 * 1024);
         assert_eq!(cfg.max_download_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(cfg.max_shell_output_bytes, 1024 * 1024);
+        assert_eq!(cfg.max_process_output_bytes, 1024 * 1024);
         assert_eq!(cfg.screen_max_edge, 1568);
         assert_eq!(cfg.screen_max_pixels, 1_150_000);
         assert_eq!(cfg.procs_file(), dir.join("state").join("procs.json"));

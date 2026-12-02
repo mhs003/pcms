@@ -256,6 +256,8 @@ mod tests {
                 max_read_bytes: 50 * 1024 * 1024,
                 max_write_bytes: 50 * 1024 * 1024,
                 max_download_bytes: 2 * 1024 * 1024 * 1024,
+                max_shell_output_bytes: 1024 * 1024,
+                max_process_output_bytes: 1024 * 1024,
                 screen_max_edge: 1568,
                 screen_max_pixels: 1_150_000,
                 config_dir: dir.clone(),
