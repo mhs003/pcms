@@ -261,9 +261,12 @@ fn windows_process_is_ours(
     true
 }
 
-/// Snapshot one process via sysinfo: (name, exe, argv, cwd).
+/// Snapshot of one process via sysinfo: (name, exe, argv, cwd).
 #[cfg(windows)]
-fn sysinfo_process(pid: u32) -> Option<(String, Option<String>, Vec<String>, Option<String>)> {
+type ProcessSnapshot = (String, Option<String>, Vec<String>, Option<String>);
+
+#[cfg(windows)]
+fn sysinfo_process(pid: u32) -> Option<ProcessSnapshot> {
     use sysinfo::{Pid, System};
     let mut sys = System::new();
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
@@ -298,6 +301,8 @@ fn is_our_pid(pid: u32, binary_path: &str, state_dir: &std::path::Path) -> bool 
     }
     #[cfg(windows)]
     {
+        // The cfg'd blocks below make this the tail on Windows only.
+        #[allow(clippy::needless_return)]
         return match sysinfo_process(pid) {
             Some((name, exe, argv, cwd)) => windows_process_is_ours(
                 &name,
