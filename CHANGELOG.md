@@ -9,6 +9,22 @@ This file records releases of `pc-control-mcp` from 0.7.0 onward.
 
 ### Added
 
+- Windows support: config/state paths resolve via the `dirs` crate
+  (config `%APPDATA%\pcms\conf.toml`, state `%LOCALAPPDATA%\pcms`;
+  a legacy `%USERPROFILE%\.config\pcms\conf.toml` is still used when
+  the new location has no config yet; Linux XDG paths unchanged).
+  `pcms enable [--now]` registers a Task Scheduler logon task
+  (generated XML with restart-on-failure, least privilege) and
+  `pcms disable` ends and deletes it; `pcms start` launches detached
+  (`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`); `pcms stop`
+  terminates the identity-verified server tree via `taskkill`
+  (previously a no-op off Unix); server PID discovery on Windows uses
+  sysinfo (name `pcms.exe`, exe is this binary, `serve` in argv,
+  state-dir cwd when readable). Windows runtime remains unverified
+  until run on Windows — CI proves build + clippy only.
+
+### Added
+
 - Safety controls: `[safety] read_only`, `[safety.tools] allow/deny`
   (deny > allow > read-only; hidden tools are filtered from
   `tools/list` and fail like unknown tools; names validated at

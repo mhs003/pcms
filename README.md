@@ -9,7 +9,8 @@ HTTP.
 
 `pcms` is a single-binary Rust server that exposes one
 PC's capabilities over MCP: 15 MCP tools, configuration through a single
-TOML file (`~/.config/pcms/conf.toml`), and a `/health` endpoint — with
+TOML file (Linux `~/.config/pcms/conf.toml`, Windows
+`%APPDATA%\pcms\conf.toml`), and a `/health` endpoint — with
 no daemon and no shipped installer.
 The binary itself is the only launcher: `pcms start` runs a temporary
 server — a reboot or logout ends it, and if the server crashes nothing
@@ -30,8 +31,8 @@ restarts it — you re-run `pcms start`. Start-on-login is opt-in via
   `cargo build --release`.
 - Names: the product is `pcms`; the binary is `pcms`; the MCP server name and the `/health` `server`
   field are `pc-control-mcp`; version is `0.9.0`.
-- Launcher: there is no daemon, no `install.sh`, no shipped systemd
-  unit, and no Windows autostart. The **only** launcher is the `pcms`
+- Launcher: there is no daemon, no `install.sh`, and no shipped
+  autostart file. The **only** launcher is the `pcms`
   CLI built into the binary itself: `pcms start` runs a temporary
   background server — no install step, no autostart unless you run
   `pcms enable`, no crash restart. See
@@ -118,9 +119,11 @@ cargo build --release
 ./target/release/pcms init
 ```
 
-`pcms init` writes `~/.config/pcms/conf.toml` with a fresh random token
-and every other setting at its default, commented out. The file is
-readable only by you (0600, directory 0700). It refuses to overwrite
+`pcms init` writes the config file (`~/.config/pcms/conf.toml` on
+Linux, `%APPDATA%\pcms\conf.toml` on Windows) with a fresh random
+token and every other setting at its default, commented out. The file
+is readable only by you (0600 / directory 0700 on Linux; an owner-only
+DACL on Windows). It refuses to overwrite
 an existing file and never prints the token. Edit the file if you need
 a different host or port; `pcms init` prints the exact path it wrote.
 
@@ -173,8 +176,8 @@ Unless you run `pcms enable` (below), there is **no install step, no
 autostart, and no supervisor**. The server runs as a detached background
 process started by `pcms start`:
 
-- A reboot or logout ends it. There is no systemd unit, no Startup-folder
-  shortcut, and no daemon watching it — until you opt in with
+- A reboot or logout ends it. There is no systemd unit, no Task
+  Scheduler task, and no daemon watching it — until you opt in with
   `pcms enable`.
 - **If the server crashes, nothing restarts it.** `pcms start`'s health
   poll reports the failure; you re-run `pcms start` yourself.
@@ -188,13 +191,13 @@ process started by `pcms start`:
 | `pcms init` | Create the config file with a fresh random token (refuses if it already exists). |
 | `pcms start` | Check the token (missing or placeholder is refused), refuse to start a second instance, launch the server detached in the background, then poll `/health` for ~20 s. On success it prints the PID, the URL, and the `logs` / `status` / `stop` hints, plus a reminder that this is not installed as a service. On failure it prints `ERROR: server did not come up.`, the last 20 lines of `<state dir>/run.log` if any, stops the process if it is still alive, removes the PID file, and exits 1. |
 | `pcms status` | Reports whether the server started from this config is running (PID file + `/health`), is present but unhealthy, is responding but was not started by `pcms`, or is stopped. Exit codes: `0` running/responding, `1` process exists but `/health` is not responding, `3` stopped. |
-| `pcms stop` | Stops the server started from this config: SIGTERM to the whole process group, up to 10 s grace, then SIGKILL to any stragglers (announced on stderr). Prints `already stopped` and exits 0 when nothing is running. Never checks `/health` or the token. |
+| `pcms stop` | Stops the server started from this config: SIGTERM to the whole process group on Unix (identity-verified `taskkill` tree termination on Windows), up to 10 s grace, then SIGKILL / forced termination for stragglers (announced on stderr). Prints `already stopped` and exits 0 when nothing is running. Never checks `/health` or the token. |
 | `pcms restart` | `stop` followed by `start`, sequentially. Restarting from stopped still starts. |
 | `pcms rotate-token` | Generate a fresh token (32 random bytes, hex), rewrite only the `token` line in `conf.toml` in place (every other setting, comment, and formatting preserved; file stays 0600), reload a running server so it switches to the new token with no restart (SIGHUP on Unix; the server's config-file watcher, within ~2 s, on platforms without SIGHUP), and verify the new token works and the old one is rejected (401). Prints the new token exactly once — save it now. With no server running it just updates the file; the new token takes effect on the next start. If the server does not pick the new token up, it exits 1 and says so. |
 | `pcms logs` | Prints the last 100 lines of `<state dir>/run.log` (launcher log) and `<state dir>/server.log` (application log), if they exist, then follows new output until Ctrl-C. Exits 1 with a hint to start the server if neither log exists. |
-| `pcms serve` | Run the server in the foreground — this is what `start` spawns detached, and what the systemd unit created by `pcms enable` runs. It is the internal/server mode, not the normal way users start the server: it does the same strict token check as `start`, but has no PID file, no health poll, and no already-running or port-in-use check (Ctrl-C stops it). |
-| `pcms enable [--now]` | Write a systemd user unit (see below) and enable it, so the server starts on login. With `--now`, also start the service immediately. |
-| `pcms disable` | Stop the systemd service and disable it. The unit file is left in place. |
+| `pcms serve` | Run the server in the foreground — this is what `start` spawns detached, and what the autostart entry created by `pcms enable` runs. It is the internal/server mode, not the normal way users start the server: it does the same strict token check as `start`, but has no PID file, no health poll, and no already-running or port-in-use check (Ctrl-C stops it). |
+| `pcms enable [--now]` | Enable start-on-login: a systemd user unit on Linux, a Task Scheduler logon task on Windows (see below). With `--now`, also start the service immediately. |
+| `pcms disable` | Stop and disable start-on-login. The systemd unit file is left in place on Linux; the Task Scheduler task is deleted on Windows. |
 | `pcms --help` | Print help, exit 0. |
 
 ### Rotating the token
@@ -260,7 +263,7 @@ Notes on `start`:
 
 ### Start on login: `pcms enable`
 
-`pcms enable` writes a systemd **user** unit to
+On Linux, `pcms enable` writes a systemd **user** unit to
 `~/.config/systemd/user/pcms.service` and enables it, so the server
 starts on login (subject to lingering, below). No unit file is shipped
 in the repo — `pcms enable` generates it. The unit it writes is:
@@ -283,7 +286,7 @@ WantedBy=default.target
 ```
 
 That is, the service runs `pcms serve` in the foreground, reads its
-configuration from the config file (`~/.config/pcms/conf.toml`), and
+configuration from the config file, and
 restarts on failure after 5 s. There is no `EnvironmentFile` and no
 reference to the project directory: the unit needs nothing but the
 binary. `WorkingDirectory` is the state directory deliberately —
@@ -318,6 +321,43 @@ sudo loginctl enable-linger $USER
 With lingering off, `pcms enable` still starts the server on login —
 it just will not survive a logout. `pcms start` (without `enable`) is
 unaffected by lingering either way: it always ends at logout/reboot.
+
+### Windows
+
+Build and run the same way (PowerShell):
+
+```powershell
+cargo build --release
+.\target\release\pcms.exe init
+.\target\release\pcms.exe start
+.\target\release\pcms.exe status
+.\target\release\pcms.exe logs
+.\target\release\pcms.exe stop
+```
+
+- Config: `%APPDATA%\pcms\conf.toml`. If that file does not exist yet
+  but a legacy `%USERPROFILE%\.config\pcms\conf.toml` does, the legacy
+  file is used instead, so an existing install keeps its token; move
+  it to `%APPDATA%\pcms\conf.toml` to switch locations.
+- State (PID file, logs, process registry, audit log):
+  `%LOCALAPPDATA%\pcms\`.
+- `pcms start` launches the server detached
+  (`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`), so closing the
+  terminal does not stop it; `pcms stop` terminates the
+  identity-verified server process tree with `taskkill`.
+- `pcms enable [--now]` registers a Task Scheduler logon task named
+  `pcms` (least privilege, runs `pcms.exe serve` with the state dir as
+  working directory, restart-on-failure every minute up to 999 times);
+  `--now` also runs it immediately. `pcms disable` ends and deletes
+  the task.
+- `pcms rotate-token` works as on Linux; the running server picks the
+  new token up via its config-file watcher (within ~2 s) instead of
+  SIGHUP.
+
+Honest status: the Windows build is compile- and clippy-proven in CI
+on every change, and the pure builders behind it (task XML, `schtasks`
+/ `taskkill` argv, PID identity) are unit-tested, but the Windows
+runtime paths have not yet been exercised on a real Windows machine.
 
 ### Verify it is up
 
@@ -394,8 +434,11 @@ refresh in MCP panel) or restart the client.
 
 ## Configuration
 
-All settings live in one file: `$XDG_CONFIG_HOME/pcms/conf.toml`, or
-`~/.config/pcms/conf.toml` when `XDG_CONFIG_HOME` is unset. Create it
+All settings live in one file: on Linux `$XDG_CONFIG_HOME/pcms/conf.toml`,
+or `~/.config/pcms/conf.toml` when `XDG_CONFIG_HOME` is unset; on
+Windows `%APPDATA%\pcms\conf.toml` (with the legacy
+`%USERPROFILE%\.config\pcms\conf.toml` fallback described under
+[Windows](#windows)). Create it
 with `pcms init` (see [Setup](#setup)). Only `token` is required; every
 other key defaults as below. Unknown keys are rejected, so a typo fails
 startup with a clear error instead of silently doing nothing. The file
@@ -548,7 +591,7 @@ Single-binary crate. The library is organised by concern:
 
 | Module | Responsibility |
 |--------|---------------|
-| `config` | `conf.toml` loading, defaults, XDG config/state-dir resolution |
+| `config` | `conf.toml` loading, defaults, platform config/state-dir resolution (`dirs` crate; XDG on Linux, `%APPDATA%`/`%LOCALAPPDATA%` on Windows) |
 | `auth` | Bearer-token check (constant-time compare), `/health` exemption |
 | `redact` | Error sanitisation: home → `~`, server dir → `<server-dir>`, token → `<token>`, 500-char cap |
 | `logging` | `<state dir>/server.log` setup (rotation, format) and the app log call sites |
@@ -580,9 +623,10 @@ Rules that matter:
 - **Startup order:** token check → process-registry garbage collection →
   startup log line → serve. A missing token exits before any state
   directory or log file is created and never opens a listener.
-- **Runtime files** (config under `$XDG_CONFIG_HOME/pcms`, state under
-  `$XDG_STATE_HOME/pcms` — defaults `~/.config/pcms` and
-  `~/.local/state/pcms`; nothing runtime-written lives in the checkout):
+- **Runtime files** (Linux: config under `$XDG_CONFIG_HOME/pcms`,
+  state under `$XDG_STATE_HOME/pcms` — defaults `~/.config/pcms` and
+  `~/.local/state/pcms`; Windows: `%APPDATA%\pcms` and
+  `%LOCALAPPDATA%\pcms`; nothing runtime-written lives in the checkout):
   - `conf.toml` — configuration, including the token
   - `server.log` — application + HTTP-server log (10 MiB rotation,
     5 backups), in the state dir
@@ -836,8 +880,8 @@ What is NOT verified:
 
 ## Logs and troubleshooting
 
-Two log files in the state dir (`$XDG_STATE_HOME/pcms`, else
-`~/.local/state/pcms`):
+Two log files in the state dir (Linux `$XDG_STATE_HOME/pcms`, else
+`~/.local/state/pcms`; Windows `%LOCALAPPDATA%\pcms`):
 
 | File | What's in it | Rotation |
 |------|--------------|----------|

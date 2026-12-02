@@ -3,19 +3,23 @@
 //! Subcommands: `init`, `start`, `status`, `logs`, `stop`, `serve`,
 //! `restart`, `rotate-token`, `enable [--now]`, `disable`. No args prints help.
 //!
-//! Configuration comes from a single TOML file,
-//! `$XDG_CONFIG_HOME/pcms/conf.toml` (else `~/.config/pcms/conf.toml`);
+//! Configuration comes from a single TOML file in the platform config
+//! dir (Linux `$XDG_CONFIG_HOME/pcms/conf.toml`, else
+//! `~/.config/pcms/conf.toml`; Windows `%APPDATA%\pcms\conf.toml`);
 //! see `config`. `init` creates it with a fresh random token.
-//! `start` spawns `pcms serve` detached (own process group,
+//! `start` spawns `pcms serve` detached (own process group on Unix,
+//! `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` on Windows,
 //! stdout/stderr to `<state dir>/run.log`, PID in `<state dir>/run.pid`)
-//! and polls `/health` for ~20 s. Runtime state lives in the XDG state
-//! dir (`$XDG_STATE_HOME/pcms`, else `~/.local/state/pcms/`); nothing
-//! runtime-written lives in the project checkout.
+//! and polls `/health` for ~20 s. Runtime state lives in the platform
+//! state dir (Linux `$XDG_STATE_HOME/pcms`, else `~/.local/state/pcms/`;
+//! Windows `%LOCALAPPDATA%\pcms\`); nothing runtime-written lives in
+//! the project checkout.
 //!
 //! There is deliberately NO daemon/supervisor: no in-process crash-restart
-//! loop and no watch-takeover. Restarts come from systemd only when the
-//! user runs `pcms enable`. The server's in-process listener
-//! rebind-backoff stays inside `serve`.
+//! loop and no watch-takeover. Restarts come from the OS autostart
+//! mechanism only when the user runs `pcms enable` (systemd user unit
+//! on Linux, Task Scheduler logon task on Windows). The server's
+//! in-process listener rebind-backoff stays inside `serve`.
 //!
 //! The PID-ownership guard (`is_our_pid`) requires: alive, `comm` is
 //! `pcms`, the cmdline points at this `pcms` binary, and (on Unix) the
@@ -61,7 +65,8 @@ pub enum Commands {
     Status,
     /// Print the last 100 lines of the logs, then follow new output.
     Logs,
-    /// Stop the running server (SIGTERM, then SIGKILL stragglers).
+    /// Stop the running server (SIGTERM then SIGKILL on Unix; taskkill
+    /// tree termination on Windows).
     Stop,
     /// Run the MCP server in the foreground (what `start` spawns detached;
     /// not the normal way users start it).
@@ -76,13 +81,15 @@ pub enum Commands {
     /// old one is rejected (401). Prints the new token exactly once —
     /// save it now.
     RotateToken,
-    /// Install + enable a systemd user unit so the server starts on login.
+    /// Enable start-on-login (systemd user unit on Linux, Task
+    /// Scheduler logon task on Windows).
     Enable {
         /// Also start the service now.
         #[arg(long)]
         now: bool,
     },
-    /// Stop the systemd service and disable it (unit file left in place).
+    /// Stop and disable start-on-login (the systemd unit file is left
+    /// in place on Linux; the Task Scheduler task is deleted on Windows).
     Disable,
 }
 
@@ -202,11 +209,6 @@ fn pid_cmdline(pid: u32) -> Option<String> {
     fs::read_to_string(format!("/proc/{pid}/cmdline")).ok()
 }
 
-#[cfg(not(unix))]
-fn pid_cmdline(_pid: u32) -> Option<String> {
-    None
-}
-
 #[cfg(unix)]
 fn pid_comm(pid: u32) -> Option<String> {
     fs::read_to_string(format!("/proc/{pid}/comm"))
@@ -214,9 +216,68 @@ fn pid_comm(pid: u32) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
-#[cfg(not(unix))]
-fn pid_comm(_pid: u32) -> Option<String> {
-    None
+/// Normalise a Windows path for comparison: strip the `\\?\`
+/// verbatim prefix `canonicalize` adds, unify separators, lowercase.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn normalise_windows_path(path: &str) -> String {
+    let stripped = path.strip_prefix(r"\\?\").unwrap_or(path);
+    stripped.replace('/', "\\").to_ascii_lowercase()
+}
+
+/// Pure Windows identity check (unit-tested on every platform): the
+/// process name is `pcms.exe`, its executable is this binary, its
+/// argv contains the `serve` subcommand, and — when the working
+/// directory is readable — it is this config's state dir (so a
+/// server from another config home is never stopped by this one).
+/// An unreadable cwd is accepted only on the strength of the
+/// name+exe+argv checks; a mismatched cwd always refuses.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_process_is_ours(
+    name: &str,
+    exe: Option<&str>,
+    argv: &[String],
+    cwd: Option<&str>,
+    binary_path: &str,
+    state_dir: &Path,
+) -> bool {
+    if !name.eq_ignore_ascii_case("pcms.exe") && !name.eq_ignore_ascii_case("pcms") {
+        return false;
+    }
+    if binary_path.is_empty() {
+        return false;
+    }
+    match exe {
+        Some(exe) if normalise_windows_path(exe) == normalise_windows_path(binary_path) => {}
+        _ => return false,
+    }
+    if !argv.iter().any(|a| a == "serve") {
+        return false;
+    }
+    if let Some(cwd) = cwd {
+        if normalise_windows_path(cwd) != normalise_windows_path(&state_dir.to_string_lossy()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Snapshot one process via sysinfo: (name, exe, argv, cwd).
+#[cfg(windows)]
+fn sysinfo_process(pid: u32) -> Option<(String, Option<String>, Vec<String>, Option<String>)> {
+    use sysinfo::{Pid, System};
+    let mut sys = System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    let proc_ = sys.process(Pid::from_u32(pid))?;
+    Some((
+        proc_.name().to_string_lossy().into_owned(),
+        proc_.exe().map(|p| p.to_string_lossy().into_owned()),
+        proc_
+            .cmd()
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect(),
+        proc_.cwd().map(|p| p.to_string_lossy().into_owned()),
+    ))
 }
 
 /// A PID is "ours" only if ALL hold: alive, `comm` is `pcms`, the
@@ -224,7 +285,9 @@ fn pid_comm(_pid: u32) -> Option<String> {
 /// process's working directory is the state dir. The `comm` check exists so a
 /// shell or editor whose cmdline merely mentions the binary is never
 /// killed; the cwd check exists so a server from another config home is never
-/// stopped by this home's `stop`.
+/// stopped by this home's `stop`. Windows uses the sysinfo equivalent
+/// ([`windows_process_is_ours`]: name `pcms.exe`, exe is this binary,
+/// argv contains `serve`, cwd is the state dir when readable).
 fn is_our_pid(pid: u32, binary_path: &str, state_dir: &std::path::Path) -> bool {
     // Never match our own CLI process: the CLI binary is `pcms`, its
     // comm is `pcms`, and its cmdline contains its own path — without this
@@ -233,6 +296,20 @@ fn is_our_pid(pid: u32, binary_path: &str, state_dir: &std::path::Path) -> bool 
     if pid == 0 || pid == std::process::id() || !pid_is_alive(pid) {
         return false;
     }
+    #[cfg(windows)]
+    {
+        return match sysinfo_process(pid) {
+            Some((name, exe, argv, cwd)) => windows_process_is_ours(
+                &name,
+                exe.as_deref(),
+                &argv,
+                cwd.as_deref(),
+                binary_path,
+                state_dir,
+            ),
+            None => false,
+        };
+    }
     #[cfg(unix)]
     {
         let want = fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
@@ -240,14 +317,18 @@ fn is_our_pid(pid: u32, binary_path: &str, state_dir: &std::path::Path) -> bool 
             Ok(cwd) if cwd == want => {}
             _ => return false,
         }
+        if pid_comm(pid).as_deref() != Some("pcms") {
+            return false;
+        }
+        match pid_cmdline(pid) {
+            Some(cmdline) => !binary_path.is_empty() && cmdline.contains(binary_path),
+            None => false,
+        }
     }
-    let _ = state_dir;
-    if pid_comm(pid).as_deref() != Some("pcms") {
-        return false;
-    }
-    match pid_cmdline(pid) {
-        Some(cmdline) => !binary_path.is_empty() && cmdline.contains(binary_path),
-        None => false,
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (binary_path, state_dir);
+        false
     }
 }
 
@@ -277,6 +358,39 @@ fn find_server_pids(cfg: &Config) -> Vec<u32> {
                         out.push(pid);
                     }
                 }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        // One sysinfo snapshot for the scan; each candidate is then
+        // verified by the same pure identity check (name + exe +
+        // `serve` argv + state-dir cwd when readable).
+        use sysinfo::System;
+        let mut sys = System::new();
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        for (pid, proc_) in sys.processes() {
+            let pid = pid.as_u32();
+            if out.contains(&pid) || pid == std::process::id() {
+                continue;
+            }
+            let name = proc_.name().to_string_lossy().into_owned();
+            let exe = proc_.exe().map(|p| p.to_string_lossy().into_owned());
+            let argv: Vec<String> = proc_
+                .cmd()
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let cwd = proc_.cwd().map(|p| p.to_string_lossy().into_owned());
+            if windows_process_is_ours(
+                &name,
+                exe.as_deref(),
+                &argv,
+                cwd.as_deref(),
+                &binary_path,
+                &cfg.state_dir,
+            ) {
+                out.push(pid);
             }
         }
     }
@@ -414,7 +528,7 @@ fn cmd_init() -> ExitCode {
     }
     println!("Wrote config file: {}", path.display());
     println!("Next: edit it if you need a different host or port, then run `pcms start`.");
-    println!("The token is inside the file (0600, readable only by you) — keep it secret.");
+    println!("The token is inside the file (readable only by you) — keep it secret.");
     ExitCode::SUCCESS
 }
 
@@ -467,10 +581,11 @@ async fn cmd_start(cfg: &Config) -> ExitCode {
     println!("Starting pc-control-mcp ...");
 
     // Detached launch: own process group (setsid-equivalent for group-kill
-    // purposes), stdin /dev/null, stdout+stderr appended to run.log.
+    // purposes; DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP on Windows),
+    // stdin null, stdout+stderr appended to run.log.
     // The child runs with cwd = the state dir (which is also what the
-    // PID-ownership guard checks) and inherits the config path from the
-    // environment's XDG variables — no variables are set for it.
+    // PID-ownership guard checks) and resolves the same config path
+    // from the platform dirs — no variables are set for it.
     let log_file = match fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -497,7 +612,26 @@ async fn cmd_start(cfg: &Config) -> ExitCode {
         .process_group(0)
         .spawn()
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let child = {
+        use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS (0x8): no console, survives the parent
+        // terminal closing. CREATE_NEW_PROCESS_GROUP (0x200): its own
+        // group, so Ctrl-C in the parent's console cannot reach it.
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        std::process::Command::new(
+            std::env::current_exe().unwrap_or_else(|_| PathBuf::from("pcms")),
+        )
+        .arg("serve")
+        .current_dir(&cfg.state_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log_file))
+        .stderr(std::process::Stdio::from(log_file2))
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+    };
+    #[cfg(not(any(unix, windows)))]
     let child = std::process::Command::new(
         std::env::current_exe().unwrap_or_else(|_| PathBuf::from("pcms")),
     )
@@ -661,6 +795,18 @@ fn signal_pid(pid: u32, sig: libc::c_int) {
     }
 }
 
+/// `taskkill` argv for terminating a verified server PID tree:
+/// graceful (`/T` only) or forced (`/T /F`). Pure builder — the PID
+/// is a number, never shell-interpolated.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn taskkill_args(pid: u32, force: bool) -> Vec<String> {
+    let mut args = vec!["/PID".to_string(), pid.to_string(), "/T".to_string()];
+    if force {
+        args.push("/F".to_string());
+    }
+    args
+}
+
 async fn cmd_stop(cfg: &Config) -> ExitCode {
     let pids = find_server_pids(cfg);
     if pids.is_empty() {
@@ -678,9 +824,16 @@ async fn cmd_stop(cfg: &Config) -> ExitCode {
     for pid in &pids {
         signal_pid(*pid, libc::SIGTERM);
     }
-    #[cfg(not(unix))]
-    {
-        let _ = pids;
+    #[cfg(windows)]
+    for pid in &pids {
+        // Re-verify identity immediately before terminating: the PID
+        // list was built moments ago, but a reused PID must never be
+        // killed. Graceful tree termination first (no /F).
+        if is_our_pid(*pid, &own_binary_path(), &cfg.state_dir) {
+            let _ = std::process::Command::new("taskkill")
+                .args(taskkill_args(*pid, false))
+                .output();
+        }
     }
     // Grace period, up to 10 s.
     for _ in 0..100 {
@@ -695,6 +848,15 @@ async fn cmd_stop(cfg: &Config) -> ExitCode {
         if pid_is_alive(*pid) {
             eprintln!("Process {pid} ignored SIGTERM; sending SIGKILL");
             signal_pid(*pid, libc::SIGKILL);
+        }
+    }
+    #[cfg(windows)]
+    for pid in &pids {
+        if pid_is_alive(*pid) && is_our_pid(*pid, &own_binary_path(), &cfg.state_dir) {
+            eprintln!("Process {pid} did not exit; forcing termination");
+            let _ = std::process::Command::new("taskkill")
+                .args(taskkill_args(*pid, true))
+                .output();
         }
     }
     remove_pid_file(cfg);
@@ -888,6 +1050,192 @@ async fn cmd_serve(cfg: Config) -> ExitCode {
     }
 }
 
+/// Task Scheduler task name for `pcms enable` on Windows.
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_TASK_NAME: &str = "pcms";
+
+/// Escape a string for XML element text.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// The Task Scheduler XML `pcms enable` registers on Windows: a
+/// logon trigger running `<exe> serve` with cwd = the state dir
+/// (what the PID-ownership guard checks), least privilege, no
+/// execution time limit, and restart-on-failure (Task Scheduler's
+/// minimum interval is 1 minute; count is capped at 999) — the
+/// closest equivalent of the systemd unit's `Restart=on-failure`.
+/// Pure builder so the XML (and its escaping) is unit-tested on
+/// every platform; registration itself is Windows-only.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_task_xml(exe: &str, state_dir: &Path) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
+         <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
+         <RegistrationInfo><Description>pc-control-mcp server</Description></RegistrationInfo>\n\
+         <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>\n\
+         <Principals><Principal id=\"Author\"><LogonType>InteractiveToken</LogonType>\
+         <RunLevel>LeastPrivilege</RunLevel></Principal></Principals>\n\
+         <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\
+         <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\
+         <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\
+         <AllowHardTerminate>true</AllowHardTerminate>\
+         <StartWhenAvailable>true</StartWhenAvailable>\
+         <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\
+         <AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled>\
+         <Hidden>false</Hidden><RunOnlyIfIdle>false</RunOnlyIfIdle>\
+         <WakeToRun>false</WakeToRun><ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\
+         <Priority>7</Priority>\
+         <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>\
+         </Settings>\n\
+         <Actions Context=\"Author\"><Exec><Command>{}</Command>\
+         <Arguments>serve</Arguments><WorkingDirectory>{}</WorkingDirectory>\
+         </Exec></Actions>\n</Task>\n",
+        xml_escape(exe),
+        xml_escape(&state_dir.to_string_lossy())
+    )
+}
+
+/// Encode task XML the way `schtasks /Create /XML` expects it:
+/// UTF-16LE with a byte-order mark.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn utf16le_bom(text: &str) -> Vec<u8> {
+    let mut out = vec![0xFF, 0xFE];
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
+/// `schtasks.exe` argv builders (pure; always exec'd directly, never
+/// through a shell, so paths with spaces need no quoting games).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn schtasks_create_args(xml_path: &Path) -> Vec<String> {
+    vec![
+        "/Create".into(),
+        "/TN".into(),
+        WINDOWS_TASK_NAME.into(),
+        "/XML".into(),
+        xml_path.to_string_lossy().into_owned(),
+        "/F".into(),
+    ]
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn schtasks_run_args() -> Vec<String> {
+    vec!["/Run".into(), "/TN".into(), WINDOWS_TASK_NAME.into()]
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn schtasks_end_args() -> Vec<String> {
+    vec!["/End".into(), "/TN".into(), WINDOWS_TASK_NAME.into()]
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn schtasks_delete_args() -> Vec<String> {
+    vec![
+        "/Delete".into(),
+        "/TN".into(),
+        WINDOWS_TASK_NAME.into(),
+        "/F".into(),
+    ]
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn schtasks_query_args() -> Vec<String> {
+    vec!["/Query".into(), "/TN".into(), WINDOWS_TASK_NAME.into()]
+}
+
+#[cfg(windows)]
+fn schtasks(args: &[String]) -> std::io::Result<std::process::Output> {
+    std::process::Command::new("schtasks.exe")
+        .args(args)
+        .output()
+}
+
+/// Windows `pcms enable`: register the logon task from generated XML
+/// (restart-on-failure needs XML; the `/SC ONLOGON` flag form cannot
+/// express it). The XML file lives briefly in the state dir and is
+/// removed after registration either way.
+#[cfg(windows)]
+fn cmd_enable_windows(cfg: &Config, now: bool) -> ExitCode {
+    if let Err(e) = fs::create_dir_all(&cfg.state_dir) {
+        return die(&format!(
+            "cannot create state dir {}: {e}",
+            cfg.state_dir.display()
+        ));
+    }
+    let binary = own_binary_path();
+    let xml_path = cfg.state_dir.join("pcms-task.xml");
+    let xml = windows_task_xml(&binary, &cfg.state_dir);
+    if let Err(e) = fs::write(&xml_path, utf16le_bom(&xml)) {
+        return die(&format!("cannot write {}: {e}", xml_path.display()));
+    }
+    let created = schtasks(&schtasks_create_args(&xml_path));
+    let _ = fs::remove_file(&xml_path);
+    match created {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            eprintln!("ERROR: schtasks /Create /TN {WINDOWS_TASK_NAME} failed:");
+            eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+            eprintln!("{}", String::from_utf8_lossy(&out.stdout));
+            return ExitCode::from(1);
+        }
+        Err(e) => return die(&format!("cannot run schtasks.exe: {e}")),
+    }
+    println!("Created Task Scheduler logon task: {WINDOWS_TASK_NAME}");
+    if now {
+        match schtasks(&schtasks_run_args()) {
+            Ok(out) if out.status.success() => println!("Started pcms service."),
+            Ok(out) => {
+                eprintln!("ERROR: schtasks /Run /TN {WINDOWS_TASK_NAME} failed:");
+                eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+                return ExitCode::from(1);
+            }
+            Err(e) => return die(&format!("cannot run schtasks.exe: {e}")),
+        }
+    }
+    println!("Enabled pcms service (Task Scheduler task: {WINDOWS_TASK_NAME}).");
+    ExitCode::SUCCESS
+}
+
+/// Windows `pcms disable`: end the task (tolerating not-running /
+/// not-registered), then delete it (tolerating not-registered,
+/// verified by a query so a real delete failure still errors).
+#[cfg(windows)]
+fn cmd_disable_windows() -> ExitCode {
+    match schtasks(&schtasks_end_args()) {
+        Ok(out) if out.status.success() => println!("Stopped pcms service."),
+        Ok(_) => println!("pcms service was not running."),
+        Err(e) => {
+            eprintln!("ERROR: cannot run schtasks.exe: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    match schtasks(&schtasks_delete_args()) {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            // Tolerate "task does not exist": if a query also fails,
+            // there is nothing registered and disable has succeeded.
+            let absent = matches!(schtasks(&schtasks_query_args()), Ok(q) if !q.status.success());
+            if !absent {
+                eprintln!("ERROR: schtasks /Delete /TN {WINDOWS_TASK_NAME} failed:");
+                eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+                return ExitCode::from(1);
+            }
+        }
+        Err(e) => return die(&format!("cannot run schtasks.exe: {e}")),
+    }
+    println!("Disabled pcms service. The Task Scheduler task was deleted.");
+    ExitCode::SUCCESS
+}
+
+#[cfg(not(windows))]
 fn systemctl(args: &[&str]) -> std::io::Result<std::process::Output> {
     std::process::Command::new("systemctl")
         .arg("--user")
@@ -898,6 +1246,7 @@ fn systemctl(args: &[&str]) -> std::io::Result<std::process::Output> {
 /// Directory for systemd user units: `$XDG_CONFIG_HOME/systemd/user`
 /// (else `~/.config/systemd/user`) — the config base, not the `pcms`
 /// config dir itself.
+#[cfg(not(windows))]
 fn systemd_unit_dir(cfg: &Config) -> PathBuf {
     config::config_dir(&cfg.home_dir)
         .parent()
@@ -906,6 +1255,18 @@ fn systemd_unit_dir(cfg: &Config) -> PathBuf {
 }
 
 fn cmd_enable(cfg: &Config, now: bool) -> ExitCode {
+    #[cfg(windows)]
+    {
+        cmd_enable_windows(cfg, now)
+    }
+    #[cfg(not(windows))]
+    {
+        cmd_enable_systemd(cfg, now)
+    }
+}
+
+#[cfg(not(windows))]
+fn cmd_enable_systemd(cfg: &Config, now: bool) -> ExitCode {
     let unit_dir = systemd_unit_dir(cfg);
     let unit_path = unit_dir.join("pcms.service");
     if let Err(e) = fs::create_dir_all(&unit_dir) {
@@ -914,7 +1275,7 @@ fn cmd_enable(cfg: &Config, now: bool) -> ExitCode {
     let binary = own_binary_path();
     // No EnvironmentFile and no reference to the project directory: the
     // service reads its configuration from the config file
-    // ($XDG_CONFIG_HOME/pcms/conf.toml, else ~/.config/pcms/conf.toml),
+    // (the platform config dir; see `config`),
     // so the unit needs nothing but the binary. WorkingDirectory is the
     // state dir: `serve` runs with cwd = state dir, which is what the
     // PID-ownership guard checks — without it, `pcms status`/`stop`
@@ -976,6 +1337,18 @@ fn cmd_enable(cfg: &Config, now: bool) -> ExitCode {
 }
 
 fn cmd_disable() -> ExitCode {
+    #[cfg(windows)]
+    {
+        cmd_disable_windows()
+    }
+    #[cfg(not(windows))]
+    {
+        cmd_disable_systemd()
+    }
+}
+
+#[cfg(not(windows))]
+fn cmd_disable_systemd() -> ExitCode {
     match systemctl(&["stop", "pcms"]) {
         Ok(out) if out.status.success() => println!("Stopped pcms service."),
         Ok(_) => println!("pcms service was not running."),
@@ -1124,5 +1497,113 @@ mod tests {
         fs::write(&path, b"ab").unwrap();
         assert_eq!(read_follow_chunk(&path, &mut offset, 100), b"ab");
         assert_eq!(offset, 2);
+    }
+
+    #[test]
+    fn windows_task_xml_escapes_and_restarts() {
+        let xml = windows_task_xml(
+            r"C:\Users\A & B\pcms.exe",
+            Path::new(r"C:\Users\A & B\AppData\Local\pcms"),
+        );
+        assert!(
+            xml.contains(r"<Command>C:\Users\A &amp; B\pcms.exe</Command>"),
+            "{xml}"
+        );
+        assert!(xml.contains("<Arguments>serve</Arguments>"));
+        assert!(xml.contains("<LogonTrigger>"));
+        assert!(xml.contains(
+            "<RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>"
+        ));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(!xml.contains("A & B"), "unescaped ampersand: {xml}");
+        // UTF-16LE BOM encoding for schtasks /XML.
+        let bytes = utf16le_bom("AB");
+        assert_eq!(bytes, [0xFF, 0xFE, b'A', 0, b'B', 0]);
+    }
+
+    #[test]
+    fn schtasks_and_taskkill_argv() {
+        assert_eq!(
+            schtasks_create_args(Path::new(r"C:\state\pcms-task.xml")),
+            [
+                "/Create",
+                "/TN",
+                "pcms",
+                "/XML",
+                r"C:\state\pcms-task.xml",
+                "/F"
+            ]
+        );
+        assert_eq!(schtasks_run_args(), ["/Run", "/TN", "pcms"]);
+        assert_eq!(schtasks_end_args(), ["/End", "/TN", "pcms"]);
+        assert_eq!(schtasks_delete_args(), ["/Delete", "/TN", "pcms", "/F"]);
+        assert_eq!(schtasks_query_args(), ["/Query", "/TN", "pcms"]);
+        assert_eq!(taskkill_args(4242, false), ["/PID", "4242", "/T"]);
+        assert_eq!(taskkill_args(4242, true), ["/PID", "4242", "/T", "/F"]);
+    }
+
+    #[test]
+    fn windows_identity_check() {
+        let state = Path::new(r"C:\Users\me\AppData\Local\pcms");
+        let argv = vec![r"C:\tools\pcms.exe".to_string(), "serve".to_string()];
+        // Exact match, case-insensitive, verbatim prefix tolerated.
+        assert!(windows_process_is_ours(
+            "pcms.exe",
+            Some(r"C:\TOOLS\PCMS.EXE"),
+            &argv,
+            Some(r"c:\users\me\appdata\local\pcms"),
+            r"\\?\C:\tools\pcms.exe",
+            state
+        ));
+        // Unreadable cwd: name+exe+serve still identifies it.
+        assert!(windows_process_is_ours(
+            "pcms.exe",
+            Some(r"C:\tools\pcms.exe"),
+            &argv,
+            None,
+            r"C:\tools\pcms.exe",
+            state
+        ));
+        // Wrong name, wrong exe, no serve, other home's cwd: refuse.
+        assert!(!windows_process_is_ours(
+            "notepad.exe",
+            Some(r"C:\tools\pcms.exe"),
+            &argv,
+            None,
+            r"C:\tools\pcms.exe",
+            state
+        ));
+        assert!(!windows_process_is_ours(
+            "pcms.exe",
+            Some(r"C:\other\pcms.exe"),
+            &argv,
+            None,
+            r"C:\tools\pcms.exe",
+            state
+        ));
+        assert!(!windows_process_is_ours(
+            "pcms.exe",
+            Some(r"C:\tools\pcms.exe"),
+            &["pcms.exe".to_string(), "status".to_string()],
+            None,
+            r"C:\tools\pcms.exe",
+            state
+        ));
+        assert!(!windows_process_is_ours(
+            "pcms.exe",
+            Some(r"C:\tools\pcms.exe"),
+            &argv,
+            Some(r"C:\Users\other\AppData\Local\pcms"),
+            r"C:\tools\pcms.exe",
+            state
+        ));
+        assert!(!windows_process_is_ours(
+            "pcms.exe",
+            None,
+            &argv,
+            None,
+            r"C:\tools\pcms.exe",
+            state
+        ));
     }
 }

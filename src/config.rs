@@ -1,8 +1,11 @@
 //! Configuration: a TOML file, the single source of truth.
 //!
-//! The file lives at `$XDG_CONFIG_HOME/pcms/conf.toml`, or
-//! `~/.config/pcms/conf.toml` when `XDG_CONFIG_HOME` is unset (a relative
-//! `XDG_CONFIG_HOME` is ignored, per the XDG spec). It holds everything
+//! The file lives in the platform config dir (via the `dirs` crate):
+//! Linux `$XDG_CONFIG_HOME/pcms/conf.toml`, else `~/.config/pcms/conf.toml`
+//! (a relative `XDG_CONFIG_HOME` is ignored, per the XDG spec); Windows
+//! `%APPDATA%\pcms\conf.toml`. On Windows, a legacy
+//! `%USERPROFILE%\.config\pcms\conf.toml` is still used when the new
+//! location has no `conf.toml` yet (see [`config_dir`]). It holds everything
 //! the server needs: the bearer token (required), bind host/port, the
 //! Host allowlist, and all resource caps — same setting names and
 //! defaults as before, in TOML form.
@@ -14,8 +17,9 @@
 //! production server's variables must not leak them into this binary.)
 //!
 //! Runtime state (PID file, launcher log, process registry, server log)
-//! lives separately, under `$XDG_STATE_HOME/pcms/` (else
-//! `~/.local/state/pcms/`); see [`Config::state_dir`].
+//! lives separately: Linux `$XDG_STATE_HOME/pcms/` (else
+//! `~/.local/state/pcms/`), Windows `%LOCALAPPDATA%\pcms\`;
+//! see [`Config::state_dir`].
 
 use serde::Deserialize;
 use std::env;
@@ -63,11 +67,11 @@ pub struct Config {
     pub max_list_depth: usize,
     /// Safety controls (`[safety.*]` tables in conf.toml).
     pub safety: SafetyConfig,
-    /// Directory holding `conf.toml` (`$XDG_CONFIG_HOME/pcms` or
-    /// `~/.config/pcms`).
+    /// Directory holding `conf.toml` (Linux `$XDG_CONFIG_HOME/pcms` or
+    /// `~/.config/pcms`; Windows `%APPDATA%\pcms`).
     pub config_dir: PathBuf,
-    /// Directory holding runtime state (`$XDG_STATE_HOME/pcms` or
-    /// `~/.local/state/pcms`).
+    /// Directory holding runtime state (Linux `$XDG_STATE_HOME/pcms` or
+    /// `~/.local/state/pcms`; Windows `%LOCALAPPDATA%\pcms`).
     pub state_dir: PathBuf,
     /// User's home directory, used for redaction.
     pub home_dir: PathBuf,
@@ -266,9 +270,15 @@ impl Config {
     }
 }
 
-/// The user's home directory (`HOME`, else `USERPROFILE` on Windows).
-/// An error here is fatal: both XDG fallbacks are anchored at home.
+/// The user's home directory (via the `dirs` crate: `$HOME` on Linux,
+/// the profile folder on Windows; `HOME`/`USERPROFILE` env as fallback).
+/// An error here is fatal: the path fallbacks are anchored at home.
 pub fn home_dir() -> Result<PathBuf, String> {
+    if let Some(home) = dirs::home_dir() {
+        if !home.as_os_str().is_empty() {
+            return Ok(home);
+        }
+    }
     for var in ["HOME", "USERPROFILE"] {
         if let Ok(v) = env::var(var) {
             if !v.is_empty() {
@@ -279,26 +289,115 @@ pub fn home_dir() -> Result<PathBuf, String> {
     Err("ERROR: cannot determine home directory: HOME is not set".to_string())
 }
 
-/// Resolve an XDG base dir: `$VAR/pcms` when `$VAR` is set, non-empty and
-/// absolute; otherwise `<home>/<fallback>/pcms`.
-fn xdg_dir(var: &str, fallback: &str, home: &Path) -> PathBuf {
-    if let Ok(v) = env::var(var) {
-        let p = PathBuf::from(&v);
-        if !v.is_empty() && p.is_absolute() {
-            return p.join("pcms");
-        }
+/// An XDG base override: `$VAR/pcms` when the value is set, non-empty
+/// and absolute; otherwise `None` (a relative value is ignored, per
+/// the XDG spec). Pure helper so path resolution is unit-testable
+/// with injected bases.
+fn xdg_override(value: Option<&str>) -> Option<PathBuf> {
+    let v = value?;
+    let p = PathBuf::from(v);
+    if !v.is_empty() && p.is_absolute() {
+        Some(p.join("pcms"))
+    } else {
+        None
     }
-    home.join(fallback).join("pcms")
 }
 
-/// Directory holding `conf.toml`.
+/// Resolve the config dir from injected bases: an absolute
+/// `XDG_CONFIG_HOME` wins (Linux, and the test harness's temp dirs);
+/// else the platform config dir (`dirs::config_dir()`: `~/.config` on
+/// Linux, `%APPDATA%` on Windows); else `<home>/.config/pcms`.
+pub fn resolve_config_dir(
+    xdg_config_home: Option<&str>,
+    platform_config_dir: Option<PathBuf>,
+    home: &Path,
+) -> PathBuf {
+    if let Some(dir) = xdg_override(xdg_config_home) {
+        return dir;
+    }
+    match platform_config_dir {
+        Some(base) => base.join("pcms"),
+        None => home.join(".config").join("pcms"),
+    }
+}
+
+/// Resolve the state dir from injected bases: an absolute
+/// `XDG_STATE_HOME` wins; else the platform state dir
+/// (`dirs::state_dir()`: `~/.local/state` on Linux, `None` on
+/// Windows); else the platform local-data dir
+/// (`dirs::data_local_dir()`: `%LOCALAPPDATA%` on Windows); else
+/// `<home>/.local/state/pcms`.
+pub fn resolve_state_dir(
+    xdg_state_home: Option<&str>,
+    platform_state_dir: Option<PathBuf>,
+    platform_data_local_dir: Option<PathBuf>,
+    home: &Path,
+) -> PathBuf {
+    if let Some(dir) = xdg_override(xdg_state_home) {
+        return dir;
+    }
+    match platform_state_dir.or(platform_data_local_dir) {
+        Some(base) => base.join("pcms"),
+        None => home.join(".local/state").join("pcms"),
+    }
+}
+
+/// The pre-`dirs` config dir: `<home>/.config/pcms` (on Windows that
+/// was `%USERPROFILE%\.config\pcms`).
+pub fn legacy_config_dir(home: &Path) -> PathBuf {
+    home.join(".config").join("pcms")
+}
+
+/// Legacy migration choice: when the resolved config dir has no
+/// `conf.toml` yet but the legacy dir does, keep using the legacy dir
+/// so an existing Windows install keeps its token/settings instead of
+/// silently starting over. Pure helper; existence is injected.
+pub fn choose_config_dir(
+    resolved: PathBuf,
+    legacy: PathBuf,
+    resolved_has_conf: bool,
+    legacy_has_conf: bool,
+) -> PathBuf {
+    if !resolved_has_conf && legacy_has_conf && resolved != legacy {
+        legacy
+    } else {
+        resolved
+    }
+}
+
+/// Directory holding `conf.toml`. On Windows the legacy
+/// `%USERPROFILE%\.config\pcms\conf.toml` still wins when
+/// `%APPDATA%\pcms\conf.toml` does not exist yet (migration: move
+/// the file to the new location to switch; `pcms init` refuses while
+/// either exists). On Linux the resolved dir is used as-is, so an
+/// explicit `XDG_CONFIG_HOME` is never hijacked by a legacy file.
 pub fn config_dir(home: &Path) -> PathBuf {
-    xdg_dir("XDG_CONFIG_HOME", ".config", home)
+    let resolved = resolve_config_dir(
+        env::var("XDG_CONFIG_HOME").ok().as_deref(),
+        dirs::config_dir(),
+        home,
+    );
+    #[cfg(windows)]
+    {
+        let legacy = legacy_config_dir(home);
+        let resolved_has_conf = resolved.join(CONFIG_FILE_NAME).exists();
+        let legacy_has_conf = legacy.join(CONFIG_FILE_NAME).exists();
+        choose_config_dir(resolved, legacy, resolved_has_conf, legacy_has_conf)
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
 }
 
 /// Directory holding runtime state.
 pub fn state_dir(home: &Path) -> PathBuf {
-    xdg_dir("XDG_STATE_HOME", ".local/state", home)
+    resolve_state_dir(
+        env::var("XDG_STATE_HOME").ok().as_deref(),
+        dirs::state_dir(),
+        dirs::data_local_dir(),
+        home,
+    )
 }
 
 /// Full path of the configuration file, resolved from the environment.
@@ -321,7 +420,8 @@ pub fn generate_token() -> String {
 pub fn default_conf_toml(token: &str) -> String {
     format!(
         r#"# pcms configuration file.
-# Location: $XDG_CONFIG_HOME/pcms/conf.toml, or ~/.config/pcms/conf.toml.
+# Location: the pcms config dir (Linux: $XDG_CONFIG_HOME/pcms or
+# ~/.config/pcms; Windows: %APPDATA%\pcms).
 # This file is the only source of settings: environment variables are
 # ignored. Restart the server (or run `pcms restart`) after changing it.
 # Unknown keys are rejected: a typo fails startup with a clear error.
@@ -1468,5 +1568,86 @@ mod tests {
         ]);
         assert_eq!(found.len(), 3);
         assert!(!found.contains(&"PATH".to_string()));
+    }
+
+    #[test]
+    fn path_resolution_with_injected_bases() {
+        let home = Path::new("/home/tester");
+        // Absolute XDG override wins (temp-XDG test harness).
+        assert_eq!(
+            resolve_config_dir(Some("/tmp/xdg-cfg"), Some(PathBuf::from("/appdata")), home),
+            PathBuf::from("/tmp/xdg-cfg/pcms")
+        );
+        assert_eq!(
+            resolve_state_dir(
+                Some("/tmp/xdg-state"),
+                Some(PathBuf::from("/state")),
+                Some(PathBuf::from("/localappdata")),
+                home
+            ),
+            PathBuf::from("/tmp/xdg-state/pcms")
+        );
+        // Relative / empty XDG is ignored; platform base is used
+        // (Windows: %APPDATA% config, %LOCALAPPDATA% state because
+        // dirs::state_dir() is None there).
+        assert_eq!(
+            resolve_config_dir(Some("relative"), Some(PathBuf::from("/appdata")), home),
+            PathBuf::from("/appdata/pcms")
+        );
+        assert_eq!(
+            resolve_config_dir(Some(""), Some(PathBuf::from("/appdata")), home),
+            PathBuf::from("/appdata/pcms")
+        );
+        assert_eq!(
+            resolve_state_dir(None, None, Some(PathBuf::from("/localappdata")), home),
+            PathBuf::from("/localappdata/pcms")
+        );
+        // Linux platform state dir beats the data-local fallback.
+        assert_eq!(
+            resolve_state_dir(
+                None,
+                Some(PathBuf::from("/home/tester/.local/state")),
+                Some(PathBuf::from("/home/tester/.local/share")),
+                home
+            ),
+            PathBuf::from("/home/tester/.local/state/pcms")
+        );
+        // No platform base at all: home-anchored fallbacks.
+        assert_eq!(
+            resolve_config_dir(None, None, home),
+            PathBuf::from("/home/tester/.config/pcms")
+        );
+        assert_eq!(
+            resolve_state_dir(None, None, None, home),
+            PathBuf::from("/home/tester/.local/state/pcms")
+        );
+    }
+
+    #[test]
+    fn legacy_config_dir_migration_choice() {
+        let home = Path::new("/users/tester");
+        let resolved = PathBuf::from("/appdata/pcms");
+        let legacy = legacy_config_dir(home);
+        assert_eq!(legacy, PathBuf::from("/users/tester/.config/pcms"));
+        // New missing, legacy present: keep the legacy install.
+        assert_eq!(
+            choose_config_dir(resolved.clone(), legacy.clone(), false, true),
+            legacy
+        );
+        // New present: it wins even if legacy also exists.
+        assert_eq!(
+            choose_config_dir(resolved.clone(), legacy.clone(), true, true),
+            resolved
+        );
+        // Neither present (fresh init): the new location.
+        assert_eq!(
+            choose_config_dir(resolved.clone(), legacy.clone(), false, false),
+            resolved
+        );
+        // Same dir (Linux default): unchanged either way.
+        assert_eq!(
+            choose_config_dir(legacy.clone(), legacy.clone(), false, true),
+            legacy
+        );
     }
 }

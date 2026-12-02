@@ -30,7 +30,7 @@ Dependency direction: `main` → `cli` → `server` → `mcp` → `tools` →
 |---|---|---|
 | `main` | Binary entry point only; calls `cli::run_cli` | Anything except `cli` |
 | `lib` | Module list; `SERVER_NAME` (`pc-control-mcp`) and `VERSION` (`0.9.0`) constants | — |
-| `config` | `conf.toml` (TOML) loading, defaults, XDG config/state-dir resolution, token generation, the `init` template, in-place token replacement (`rotate_token_in_file`); `config_path()` / `procs_file()` / `log_file()` paths | `server`, `cli`, `tools` |
+| `config` | `conf.toml` (TOML) loading, defaults, platform config/state-dir resolution (`dirs` crate), token generation, the `init` template, in-place token replacement (`rotate_token_in_file`); `config_path()` / `procs_file()` / `log_file()` paths | `server`, `cli`, `tools` |
 | `auth` | Pure auth decision: bearer-token check, Host allowlist, `/health` exemption | Everything (pure function over path + headers + token + allowlist) |
 | `redact` | Sanitiser: home → `~`, server dir (state dir) → `<server-dir>`, token → `<token>`, 500-char cap; also the live token store (`token()` / `set_token()`, swapped on SIGHUP) | Everything |
 | `safety` | Tool gate, path policy, posture summary | `cli`, `mcp` |
@@ -41,7 +41,7 @@ Dependency direction: `main` → `cli` → `server` → `mcp` → `tools` →
 | `process_registry` | `<state dir>/procs.json` persistence, atomic save, startup GC, liveness via `/proc` (Unix) | `server`, `tools`, `cli` |
 | `mcp` | JSON-RPC 2.0 dispatch for `POST /mcp`: `initialize`, `tools/list`, `tools/call`, `ping`, notifications; argument validation; result/error rendering | `cli` |
 | `server` | axum app (`GET /health`, `POST /mcp`), auth middleware (live token from the redactor), shared `AppState` (config, redactor, UI lock, registry), listener rebind loop, graceful shutdown, token reload (SIGHUP on Unix, config-file mtime watch on every platform) | `cli` |
-| `cli` | `pcms` subcommands: `init`, `start`, `status`, `logs`, `stop`, `serve`, `restart`, `rotate-token`, `enable [--now]`, `disable`; PID-ownership guard; systemd user unit | `mcp`, `tools` (except through `server`) |
+| `cli` | `pcms` subcommands: `init`, `start`, `status`, `logs`, `stop`, `serve`, `restart`, `rotate-token`, `enable [--now]`, `disable`; PID-ownership guard; systemd user unit / Task Scheduler task | `mcp`, `tools` (except through `server`) |
 | `tools/mod` | Tool registry: the 15 `ToolDef`s (name, description, input schema), `required_args`, `dispatch`, shared arg helpers and error formatting | `cli`, `mcp` |
 | `tools/shell` | `shell_exec`; shared blocking shell runner used by screenshot capture | `cli`, `mcp` |
 | `tools/fs` | `read_file`, `write_file`, `list_directory` | `cli`, `mcp` |
@@ -76,7 +76,8 @@ daemon/supervisor process and no shell-script launcher.
   instead of looping.
 - Rejected: a separate supervisor process — an extra process to
   install, monitor, and debug, for a server whose only restart
-  requirement is opt-in start-on-login (handled by systemd, see §7);
+  requirement is opt-in start-on-login (handled by systemd on Linux /
+  Task Scheduler on Windows, see §7);
   and a shell launcher — shell is fragile for PID tracking, health
   polling, and signal handling, and would be a second thing to ship
   alongside the binary.
@@ -291,9 +292,27 @@ discards partial output. On Windows the tree kill is `taskkill /T`
   starts the service. `disable` stops and disables it, leaving the
   unit file in place. Lingering is never changed by `pcms`; it only
   prints a hint when lingering is off.
-- Why systemd for start-on-login instead of a built-in supervisor:
+- On Windows, `enable` registers a Task Scheduler logon task named
+  `pcms` from generated XML (`schtasks.exe /Create /TN pcms /XML
+  <file> /F`, UTF-16LE file in the state dir, removed after
+  registration; argv always exec'd directly, never shell-interpolated).
+  XML is used because restart-on-failure cannot be expressed with the
+  `/SC ONLOGON` flag form: the task runs `<exe> serve` at logon with
+  `WorkingDirectory` = state dir, least privilege, no execution time
+  limit, and `RestartOnFailure` every 1 minute (Task Scheduler's
+  minimum interval) up to 999 times — the closest equivalent of
+  `Restart=on-failure` / `RestartSec=5s`. `--now` also runs
+  `schtasks /Run`. `disable` runs `/End` (tolerating not-running) then
+  `/Delete /F` (tolerating not-registered, verified by `/Query`).
+  `start` detaches with `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`;
+  `stop` re-verifies each PID (sysinfo: name `pcms.exe`, exe is this
+  binary, `serve` in argv, state-dir cwd when readable) immediately
+  before `taskkill /PID <pid> /T` (graceful) and `/T /F` (forced
+  stragglers) — never an unverified PID. `logs` is the same streaming
+  Rust reader as on Linux (no `tail` dependency).
+- Why the OS scheduler for start-on-login instead of a built-in supervisor:
   restart-on-crash and start-on-login are the operating system's job;
-  a supervisor inside `pcms` would duplicate systemd badly (and
+  a supervisor inside `pcms` would duplicate systemd/Task Scheduler badly (and
   `start` explicitly does not restart crashes — a crash is visible,
   not hidden). Start-on-login stays opt-in: without `enable`, a
   reboot or logout ends the server.
@@ -303,8 +322,15 @@ discards partial output. On Windows the tree kill is `taskkill /T`
 
 ### 8. Configuration: one TOML file, the single source of truth
 
-The config file is `$XDG_CONFIG_HOME/pcms/conf.toml` (else
-`~/.config/pcms/conf.toml`); a relative `XDG_CONFIG_HOME` is ignored.
+The config file lives in the platform config dir resolved via the
+`dirs` crate: Linux `$XDG_CONFIG_HOME/pcms/conf.toml` (else
+`~/.config/pcms/conf.toml`; a relative `XDG_CONFIG_HOME` is ignored),
+Windows `%APPDATA%\pcms\conf.toml`. Windows legacy migration: when
+`%APPDATA%\pcms\conf.toml` does not exist yet but
+`%USERPROFILE%\.config\pcms\conf.toml` does, the legacy file is used
+(so an existing install keeps its token); moving the file to the new
+location switches. Absolute `XDG_CONFIG_HOME`/`XDG_STATE_HOME`
+overrides are honoured on Linux (the test harness's temp dirs).
 It holds every setting — `token` (required), `host`, `port`,
 `allowed_hosts`, `max_shell_timeout`, `max_read_bytes`,
 `max_write_bytes`, `max_download_bytes`, `screen_max_edge`,
@@ -515,8 +541,12 @@ What the server deliberately does NOT protect against:
 
 ## Runtime files (config + state dirs; nothing in the checkout)
 
-Config dir is `$XDG_CONFIG_HOME/pcms` (else `~/.config/pcms`); state
-dir is `$XDG_STATE_HOME/pcms` (else `~/.local/state/pcms`).
+Config dir: Linux `$XDG_CONFIG_HOME/pcms` (else `~/.config/pcms`),
+Windows `%APPDATA%\pcms` (legacy `%USERPROFILE%\.config\pcms`
+fallback, see decision 8). State dir: Linux `$XDG_STATE_HOME/pcms`
+(else `~/.local/state/pcms`), Windows `%LOCALAPPDATA%\pcms`
+(`dirs::state_dir()` is `None` on Windows, so the local-data dir is
+used).
 
 | File | Contents |
 |---|---|
@@ -550,13 +580,18 @@ Verified (implementation work, counts confirmed from the source):
 
 Explicitly unverified — do not claim otherwise:
 
-- **Windows paths: never compiled or run.** The cross-check
-  (`cargo check --target x86_64-pc-windows-gnu`) could not run on the
-  build host — the mingw cross-compiler (`x86_64-w64-mingw32-gcc`) is
-  not installed — and no Windows smoke run has been done. SendInput
-  batching, per-monitor DPI awareness, virtual-desktop geometry, GDI
-  capture, and `cmd.exe` shell behaviour are intended behaviours
-  recorded from the implementation, not verified results.
+- **Windows runtime: compile-proven, never run.** CI builds and
+  clippy-checks the `x86_64-pc-windows-msvc` target on
+  `windows-latest` for every change, and the pure builders behind the
+  Windows paths (Task Scheduler XML + `schtasks` argv, `taskkill`
+  argv, PID identity, path resolution with injected bases) are
+  unit-tested on Linux. But no Windows smoke run has been done:
+  SendInput batching, per-monitor DPI awareness, virtual-desktop
+  geometry, GDI capture, `cmd.exe` shell behaviour, detached start,
+  `taskkill` stop, Task Scheduler registration, and the
+  `%APPDATA%`/`%LOCALAPPDATA%` path resolution at runtime are intended
+  behaviours recorded from the implementation, not verified results,
+  until exercised on a real Windows machine.
 - **Screenshot capture/resize never exercised live.** No capture tool
   (`scrot`, `gnome-screenshot`, `import`) is installed on the build
   host, so only the no-tool error path has been tested; the capture
