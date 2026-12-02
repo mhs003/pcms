@@ -41,6 +41,7 @@ use std::time::Duration;
 /// right-Alt has no Linux variant, so it maps to `Alt`; right-Win maps to
 /// `Meta`; Apps/Menu maps to `LMenu`, which enigo sends as the Menu keysym
 /// on X11.
+#[cfg(any(not(windows), test))]
 fn enigo_key_for_vk(vk: u16) -> Option<enigo::Key> {
     use enigo::Key;
     Some(match vk {
@@ -138,6 +139,7 @@ fn enigo_key_for_vk(vk: u16) -> Option<enigo::Key> {
     })
 }
 
+#[cfg(not(windows))]
 fn new_enigo(redactor: &Redactor) -> Result<enigo::Enigo, String> {
     use enigo::{Enigo, Settings};
     Enigo::new(&Settings::default())

@@ -282,7 +282,7 @@ fn capture_windows(save_path: &str, redactor: &Redactor) -> Result<(), String> {
         }
         let bmp: HBITMAP = CreateCompatibleBitmap(screen_dc, w, h);
         if bmp.0.is_null() {
-            DeleteDC(mem_dc);
+            let _ = DeleteDC(mem_dc);
             ReleaseDC(None, screen_dc);
             return Err(redactor.safe_error("OSError", "CreateCompatibleBitmap failed"));
         }
@@ -300,8 +300,8 @@ fn capture_windows(save_path: &str, redactor: &Redactor) -> Result<(), String> {
         );
         if ok.is_err() {
             SelectObject(mem_dc, old);
-            DeleteObject(bmp.into());
-            DeleteDC(mem_dc);
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(mem_dc);
             ReleaseDC(None, screen_dc);
             return Err(redactor.safe_error("OSError", "BitBlt failed"));
         }
@@ -329,15 +329,15 @@ fn capture_windows(save_path: &str, redactor: &Redactor) -> Result<(), String> {
             DIB_RGB_COLORS,
         );
         SelectObject(mem_dc, old);
-        DeleteObject(bmp.into());
-        DeleteDC(mem_dc);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem_dc);
         ReleaseDC(None, screen_dc);
         if lines == 0 {
             return Err(redactor.safe_error("OSError", "GetDIBits failed"));
         }
         // BGRA → RGB.
         let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-        for px in pixels.chunks_exact(4) {
+        for px in pixels.as_chunks::<4>().0 {
             rgb.push(px[2]);
             rgb.push(px[1]);
             rgb.push(px[0]);
