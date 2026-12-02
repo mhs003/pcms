@@ -32,11 +32,6 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Default per-stream output cap for `shell_exec` (and the screenshot
-/// capture chain, which passes this directly): 1 MiB. Configurable via
-/// `max_shell_output_bytes` in conf.toml.
-pub(crate) const DEFAULT_MAX_SHELL_OUTPUT_BYTES: u64 = 1024 * 1024;
-
 /// Drain `reader` to EOF in 64 KiB chunks, keeping only the first `cap`
 /// bytes. Draining continues (discarding) past the cap so the child
 /// never blocks on a full pipe; a truncated stream gets a marker line

@@ -238,8 +238,13 @@ fn default_max_download_bytes() -> u64 {
     2 * 1024 * 1024 * 1024
 }
 
+/// Default per-stream `shell_exec` output cap: 1 MiB. The screenshot
+/// capture chain passes this directly; `shell_exec` itself is
+/// configurable via `max_shell_output_bytes` in conf.toml.
+pub(crate) const DEFAULT_MAX_SHELL_OUTPUT_BYTES: u64 = 1024 * 1024;
+
 fn default_max_shell_output_bytes() -> u64 {
-    1024 * 1024
+    DEFAULT_MAX_SHELL_OUTPUT_BYTES
 }
 
 fn default_max_process_output_bytes() -> u64 {

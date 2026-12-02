@@ -166,7 +166,7 @@ fn capture_and_resize(
                 &cmd,
                 Duration::from_secs(10),
                 None,
-                crate::tools::shell::DEFAULT_MAX_SHELL_OUTPUT_BYTES,
+                crate::config::DEFAULT_MAX_SHELL_OUTPUT_BYTES,
                 redactor,
             ) {
                 crate::tools::shell::ShellRun::Done(dict) => {
