@@ -492,11 +492,9 @@ impl Render for ManagerApp {
                             .size(ButtonSize::Medium)
                             .variant(ButtonVariant::Outlined)
                             .disabled(self.busy.is_some())
-                            .on_click(cx.listener(
-                                |this, _: &ClickEvent, _: &mut Window, cx| {
-                                    this.refresh(cx);
-                                },
-                            )),
+                            .on_click(cx.listener(|this, _: &ClickEvent, _: &mut Window, cx| {
+                                this.refresh(cx);
+                            })),
                     ),
             )
             .child(
@@ -526,11 +524,23 @@ impl Render for ManagerApp {
                     .border_color(theme::border_variant())
                     .bg(theme::panel_background())
                     .child(
-                        Label::new(
-                            "pcms-gui manages the separate pcms CLI; the pcms command is unchanged.",
-                        )
-                        .size(LabelSize::XSmall)
-                        .color(LabelColor::Muted),
+                        Label::new(format!("Version {}", pcms::VERSION))
+                            .size(LabelSize::XSmall)
+                            .color(LabelColor::Muted),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("repo-link")
+                            .cursor_pointer()
+                            .child(
+                                Label::new("github.com/mhs003/pcms")
+                                    .size(LabelSize::XSmall)
+                                    .color(LabelColor::Accent),
+                            )
+                            .on_click(cx.listener(|_, _: &ClickEvent, _: &mut Window, cx| {
+                                cx.open_url("https://github.com/mhs003/pcms");
+                            })),
                     ),
             )
     }

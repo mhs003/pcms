@@ -4,7 +4,7 @@
 
 It serves Streamable HTTP at `/mcp`, requires a bearer token for every MCP request, and exposes an unauthenticated `/health` endpoint for local checks.
 
-Current version: **0.12.1**
+Current version: **0.12.2**
 
 ## Features
 
@@ -83,7 +83,7 @@ curl http://127.0.0.1:8765/health
 Expected health response:
 
 ```json
-{"server":"pcms","status":"ok","version":"0.12.1"}
+{"server":"pcms","status":"ok","version":"0.12.2"}
 ```
 
 Stop it with:

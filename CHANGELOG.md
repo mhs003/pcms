@@ -7,6 +7,13 @@ This file records releases of `pcms` from 0.7.0 onward.
 
 ## [Unreleased]
 
+## [0.12.2] — 2026-12-04
+
+### Changed
+
+- The `pcms-gui` footer now shows the current version and a link to
+  the repository instead of the previous explanatory line.
+
 ## [0.12.1] — 2026-12-03
 
 ### Changed
