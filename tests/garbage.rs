@@ -1,5 +1,5 @@
 //! Garbage / fuzz-style tests: arbitrary bytes, arbitrary JSON,
-//! mutations of valid requests, garbage tool arguments for all 23
+//! mutations of valid requests, garbage tool arguments for all 24
 //! tools, and garbage TOML. The contract under test is narrow and
 //! absolute: never panic, always answer with a well-formed JSON-RPC
 //! 2.0 envelope (or 202), and never execute a side effect from
@@ -227,7 +227,7 @@ fn refused(body: &Value) -> bool {
     result["isError"] == json!(true) || result["structuredContent"].get("error").is_some()
 }
 
-/// Garbage arguments for every one of the 23 tools. Mutating tools
+/// Garbage arguments for every one of the 24 tools. Mutating tools
 /// get only invalid arguments; read tools get nonexistent scratch
 /// paths (plus the safe valid executions noted inline). Afterwards
 /// the scratch tree must contain nothing the calls created.
@@ -316,6 +316,7 @@ async fn dispatch_garbage_args_all_tools() {
         ("list_processes", json!({"limit": 0})),
         ("disk_usage", json!({"path": 42})),
         ("system_info", json!({"bogus": 1})),
+        ("get_agent_skills", json!({"bogus": 1})),
     ];
     let mut covered: Vec<&str> = Vec::new();
     for (name, args) in &refused_cases {
@@ -328,7 +329,7 @@ async fn dispatch_garbage_args_all_tools() {
     assert_eq!(
         covered.len(),
         pcms::TOOL_NAMES.len(),
-        "garbage table must cover all 23 tools, covered: {covered:?}"
+        "garbage table must cover all 24 tools, covered: {covered:?}"
     );
     for name in pcms::TOOL_NAMES {
         assert!(covered.contains(name), "tool {name} not covered");
@@ -337,6 +338,7 @@ async fn dispatch_garbage_args_all_tools() {
     // Safe valid executions (read-class, scratch only).
     for (name, args) in [
         ("system_info", json!({})),
+        ("get_agent_skills", json!({})),
         ("list_processes", json!({"limit": 5})),
         ("disk_usage", json!({"path": scratch.to_string_lossy()})),
         ("list_directory", json!({"path": scratch.to_string_lossy()})),

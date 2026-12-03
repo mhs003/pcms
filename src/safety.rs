@@ -47,6 +47,7 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "file_stat",
     "list_processes",
     "disk_usage",
+    "get_agent_skills",
 ];
 
 /// True iff `name` is visible/callable under the tool gate.

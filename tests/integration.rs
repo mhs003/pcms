@@ -497,7 +497,7 @@ async fn host_header_allowlist_enforced_when_set() {
 }
 
 #[tokio::test]
-async fn tools_list_returns_all_twenty_three() {
+async fn tools_list_returns_all_twenty_four() {
     let mut s = Server::spawn(&[]);
     s.wait_health().await;
     let (status, body) = s
@@ -519,7 +519,7 @@ async fn tools_list_returns_all_twenty_three() {
         .await;
     assert_eq!(status, 200);
     let tools = body["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 23);
+    assert_eq!(tools.len(), 24);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
@@ -546,9 +546,31 @@ async fn tools_list_returns_all_twenty_three() {
             "move_file",
             "delete_file",
             "list_processes",
+            "get_agent_skills",
             "disk_usage",
         ]
     );
+}
+
+#[tokio::test]
+async fn get_agent_skills_returns_current_skill_without_token() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let r = s.call("get_agent_skills", json!({})).await;
+    let bundle = sc(&r);
+    assert_eq!(bundle["format"], "agent-skills", "{r}");
+    assert_eq!(bundle["skills"][0]["name"], "pcms", "{r}");
+    assert_eq!(bundle["skills"][0]["path"], "pcms/SKILL.md", "{r}");
+    let content = bundle["skills"][0]["content"].as_str().unwrap();
+    assert!(
+        content.starts_with("---\nname: pcms\ndescription: "),
+        "{content}"
+    );
+    assert!(content.contains("## Current machine"), "{content}");
+    assert!(content.contains("## Configuration"), "{content}");
+    assert!(content.contains("## CLI"), "{content}");
+    assert!(content.contains("Shell mode: `unrestricted`"), "{content}");
+    assert!(!content.contains(&s.token), "skill leaked the token");
 }
 
 #[tokio::test]
@@ -1524,6 +1546,60 @@ async fn init_creates_config_and_refuses_overwrite() {
 }
 
 #[tokio::test]
+async fn skills_command_prints_json_and_writes_skill_without_token() {
+    let config_home = unique_dir("skills-xdg-config");
+    let state_home = unique_dir("skills-xdg-state");
+    let env = cli_env(&config_home, &state_home);
+
+    // Before init, the command still prints a valid default skill.
+    let (ok, stdout, stderr) = run_cli_with_env(&["skills"], &env);
+    assert!(ok, "pcms skills failed before init: {stdout} {stderr}");
+    assert!(
+        stdout.starts_with("---\nname: pcms\ndescription: "),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Configuration: not created yet"),
+        "{stdout}"
+    );
+
+    let (ok, stdout, stderr) = run_cli_with_env(&["init"], &env);
+    assert!(ok, "pcms init failed: {stdout} {stderr}");
+    let conf_path = config_home.join("pcms").join("conf.toml");
+    let token = token_from_conf(&conf_path);
+
+    let (ok, stdout, stderr) = run_cli_with_env(&["skills"], &env);
+    assert!(ok, "pcms skills failed: {stdout} {stderr}");
+    assert!(stdout.contains("Configuration: loaded"), "{stdout}");
+    assert!(stdout.contains("## CLI"), "{stdout}");
+    assert!(!stdout.contains(&token), "skills leaked the token");
+
+    let (ok, stdout, stderr) = run_cli_with_env(&["skills", "--json"], &env);
+    assert!(ok, "pcms skills --json failed: {stdout} {stderr}");
+    let bundle: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(bundle["format"], "agent-skills");
+    assert_eq!(bundle["skills"][0]["path"], "pcms/SKILL.md");
+    assert!(!stdout.contains(&token), "skills JSON leaked the token");
+
+    let output_dir = unique_dir("skills-output");
+    let output_arg = output_dir.to_string_lossy().into_owned();
+    let (ok, stdout, stderr) = run_cli_with_env(&["skills", "--output", &output_arg], &env);
+    assert!(ok, "pcms skills --output failed: {stdout} {stderr}");
+    let skill_path = output_dir.join("pcms").join("SKILL.md");
+    assert!(
+        stdout.contains(&skill_path.display().to_string()),
+        "{stdout}"
+    );
+    let written = std::fs::read_to_string(&skill_path).unwrap();
+    assert!(written.starts_with("---\nname: pcms\n"), "{written}");
+    assert!(!written.contains(&token), "written skill leaked the token");
+
+    let _ = std::fs::remove_dir_all(&config_home);
+    let _ = std::fs::remove_dir_all(&state_home);
+    let _ = std::fs::remove_dir_all(&output_dir);
+}
+
+#[tokio::test]
 async fn missing_config_fails_naming_path_and_init() {
     let config_home = unique_dir("missing-xdg-config");
     let state_home = unique_dir("missing-xdg-state");
@@ -2209,6 +2285,7 @@ async fn read_only_mode_hides_and_blocks_mutating_tools() {
             "search_files",
             "file_stat",
             "list_processes",
+            "get_agent_skills",
             "disk_usage"
         ]
     );
@@ -2243,7 +2320,7 @@ async fn tools_allow_and_deny_lists() {
         Server::spawn_raw(&["[safety.tools]", "deny = [\"shell_exec\", \"write_file\"]"]);
     denied.wait_health().await;
     let names = listed_tool_names(&denied).await;
-    assert_eq!(names.len(), 21);
+    assert_eq!(names.len(), 22);
     assert!(!names.contains(&"shell_exec".to_string()));
     let body = raw_call(&denied, "shell_exec", json!({"command": "echo hi"})).await;
     assert_eq!(body["error"]["code"], -32602);
@@ -2397,7 +2474,7 @@ async fn status_prints_safety_posture() {
     assert!(stdout.contains("stopped"), "{stdout}");
     assert!(stdout.contains("safety posture:"), "{stdout}");
     assert!(stdout.contains("read_only=true"), "{stdout}");
-    assert!(stdout.contains("tools_visible=8/23"), "{stdout}");
+    assert!(stdout.contains("tools_visible=9/24"), "{stdout}");
     assert!(stdout.contains("audit=enabled"), "{stdout}");
     let _ = std::fs::remove_dir_all(&config_home);
     let _ = std::fs::remove_dir_all(&state_home);

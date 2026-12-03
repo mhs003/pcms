@@ -4,16 +4,17 @@
 
 It serves Streamable HTTP at `/mcp`, requires a bearer token for every MCP request, and exposes an unauthenticated `/health` endpoint for local checks.
 
-Current version: **0.10.3**
+Current version: **0.11.0**
 
 ## Features
 
 - One binary. No installer, daemon binary, or shell wrapper.
-- 23 MCP tools for shell, files, processes, system state, and desktop control.
+- 24 MCP tools for shell, files, processes, system state, desktop control, and agent guidance.
 - Token authentication with live token rotation.
 - Safety controls for shell execution, tools, paths, downloads, process kills, and read-only operation.
 - Resource caps for output, files, downloads, processes, requests, and screenshots.
 - Redacted JSONL audit log for tool calls.
+- Built-in Agent Skill for the current machine, available through MCP or the CLI.
 - Linux, Windows, and macOS release builds.
 
 ## Install
@@ -76,7 +77,7 @@ curl http://127.0.0.1:8765/health
 Expected health response:
 
 ```json
-{"server":"pcms","status":"ok","version":"0.10.3"}
+{"server":"pcms","status":"ok","version":"0.11.0"}
 ```
 
 Stop it with:
@@ -130,8 +131,21 @@ Client configuration formats differ. Keep the URL and bearer header, and adapt t
 | `pcms rotate-token` | Replace the token, reload it without restarting, and verify the old token is rejected. |
 | `pcms enable --now` | Enable start-on-login and start now. |
 | `pcms disable` | Stop and disable start-on-login. |
+| `pcms skills` | Print the Agent Skill for using pcms on this machine. |
 
 Running `pcms` with no command prints help.
+
+### Agent Skill
+
+`pcms skills` prints a current-machine `SKILL.md` in Agent Skills format. It covers the visible tools, safety posture, configuration, CLI commands, and operating rules for this computer. The token is never included.
+
+```bash
+pcms skills
+pcms skills --json
+pcms skills --output ~/.agents/skills
+```
+
+The `--output` form writes `pcms/SKILL.md` under the given directory. MCP clients can pull the same bundle with the `get_agent_skills` tool.
 
 ## Tools
 
@@ -165,6 +179,7 @@ Running `pcms` with no command prints help.
 | Tool | Purpose |
 | --- | --- |
 | `system_info` | Report OS, CPU, RAM, GPU, and server version. |
+| `get_agent_skills` | Return the current-machine Agent Skill bundle (`pcms/SKILL.md`). |
 | `disk_usage` | Report filesystem capacity and free space. |
 | `take_screenshot` | Capture the desktop as a resized JPEG. |
 | `click` | Click at screenshot coordinates. |

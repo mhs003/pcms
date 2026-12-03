@@ -87,7 +87,8 @@ pub struct Config {
 pub struct SafetyConfig {
     /// Only read tools (`read_file`, `list_directory`, `system_info`,
     /// `get_process_output`, `search_files`, `file_stat`,
-    /// `list_processes`, `disk_usage`) are visible/callable, unless
+    /// `list_processes`, `disk_usage`, `get_agent_skills`) are
+    /// visible/callable, unless
     /// `[safety.tools] allow` explicitly lists more (deny still wins).
     pub read_only: bool,
     pub network: NetworkSafetyConfig,
@@ -502,7 +503,7 @@ token = "{token}"
 
 # Read-only mode: only read_file, list_directory, system_info,
 # get_process_output, search_files, file_stat, list_processes and
-# disk_usage are visible/callable.
+# disk_usage and get_agent_skills are visible/callable.
 # [safety]
 # read_only = true
 #

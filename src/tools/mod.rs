@@ -43,7 +43,7 @@ impl std::fmt::Display for ToolError {
 
 impl std::error::Error for ToolError {}
 
-/// What a tool call produces: a structured dict (22 tools) or, for
+/// What a tool call produces: a structured dict (23 tools) or, for
 /// `take_screenshot` only, a JPEG image plus its info block (spec §5.10).
 #[derive(Debug, Clone)]
 pub enum ToolOutcome {
@@ -299,8 +299,7 @@ fn schema(props: Value, required: &[&str]) -> Value {
     })
 }
 
-/// All 23 tools (the original 15 in Python registration order, then the
-/// file/process additions), with the JSON schemas
+/// All 24 tools in registration order, with JSON schemas
 /// matching the Python FastMCP-generated schemas for the function signatures
 /// (spec §5). `Optional[X]` parameters render as `anyOf: [X, null]` with a
 /// `null` default, as Pydantic v2 generates them; parameters with a
@@ -556,6 +555,11 @@ pub fn tool_defs() -> Vec<ToolDef> {
             ),
         },
         ToolDef {
+            name: "get_agent_skills",
+            description: "Return the current pcms Agent Skill bundle (pcms/SKILL.md) for this machine, including configuration, CLI, safety posture, and tool-use guidance. The bearer token is never included.",
+            input_schema: schema(serde_json::json!({}), &[]),
+        },
+        ToolDef {
             name: "disk_usage",
             description: "Disk usage per mounted filesystem (mount_point, total/available/used bytes). With path, only the filesystem containing that path.",
             input_schema: schema(
@@ -649,6 +653,7 @@ pub async fn dispatch(
         "move_file" => Some(fs::move_file(args, state).await),
         "delete_file" => Some(fs::delete_file(args, state).await),
         "list_processes" => Some(system::list_processes(args, state).await),
+        "get_agent_skills" => Some(ok_dict(crate::skills::skill_bundle(Some(&state.config)))),
         "disk_usage" => Some(system::disk_usage(args, state).await),
         _ => None,
     })
@@ -659,9 +664,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn twenty_three_tools_in_registration_order() {
+    fn twenty_four_tools_in_registration_order() {
         let defs = tool_defs();
-        assert_eq!(defs.len(), 23);
+        assert_eq!(defs.len(), 24);
         let names: Vec<&str> = defs.iter().map(|d| d.name).collect();
         assert_eq!(names, crate::TOOL_NAMES);
         assert_eq!(
@@ -689,6 +694,7 @@ mod tests {
                 "move_file",
                 "delete_file",
                 "list_processes",
+                "get_agent_skills",
                 "disk_usage",
             ]
         );

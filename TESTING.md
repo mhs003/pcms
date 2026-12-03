@@ -85,7 +85,7 @@ JSON, and mutations of valid requests (truncation, type swaps,
 deep nesting, invalid UTF-8, BOM, empty input, a 1 MiB string) to
 `handle_raw`, asserting a well-formed JSON-RPC 2.0 envelope with
 status 200/202/400 and no panic. Garbage arguments are dispatched
-to all 23 tools under a side-effect whitelist: mutating tools get
+to all 24 tools under a side-effect whitelist: mutating tools get
 only invalid arguments (wrong types, missing/unknown args,
 protected or nonexistent scratch paths, out-of-range UI values, a
 rejected download scheme, an untracked kill PID); the only valid

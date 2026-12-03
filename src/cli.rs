@@ -1,7 +1,8 @@
 //! `pcms` command-line interface (clap derive).
 //!
 //! Subcommands: `init`, `start`, `status`, `logs`, `stop`, `serve`,
-//! `restart`, `rotate-token`, `enable [--now]`, `disable`. No args prints help.
+//! `restart`, `rotate-token`, `enable [--now]`, `disable`, `skills`.
+//! No args prints help.
 //!
 //! Configuration comes from a single TOML file in the platform config
 //! dir (Linux `$XDG_CONFIG_HOME/pcms/conf.toml`, else
@@ -91,6 +92,16 @@ pub enum Commands {
     /// Stop and disable start-on-login (the systemd unit file is left
     /// in place on Linux; the Task Scheduler task is deleted on Windows).
     Disable,
+    /// Print the Agent Skill for using pcms on this machine.
+    Skills {
+        /// Print the machine-readable Agent Skills bundle as JSON.
+        #[arg(long, conflicts_with = "output")]
+        json: bool,
+        /// Write `pcms/SKILL.md` under this directory instead of
+        /// printing it.
+        #[arg(long, value_name = "DIRECTORY")]
+        output: Option<PathBuf>,
+    },
 }
 
 fn die(msg: &str) -> ExitCode {
@@ -1375,6 +1386,54 @@ fn cmd_disable_systemd() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn cmd_skills(json_output: bool, output: Option<PathBuf>) -> ExitCode {
+    // Skills are useful before `pcms init`, so a missing config renders
+    // documented defaults. An existing but invalid config is an error:
+    // silently describing the wrong safety posture would be worse.
+    let cfg = match config::load() {
+        Ok(cfg) => Some(cfg),
+        Err(msg) => {
+            let config_exists = config::config_path()
+                .map(|path| path.exists())
+                .unwrap_or(false);
+            if config_exists {
+                eprintln!("{msg}");
+                return ExitCode::from(1);
+            }
+            None
+        }
+    };
+
+    if json_output {
+        match serde_json::to_string_pretty(&crate::skills::skill_bundle(cfg.as_ref())) {
+            Ok(text) => {
+                println!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => die(&format!("cannot render skills JSON: {e}")),
+        }
+    } else if let Some(output_dir) = output {
+        let skill_dir = output_dir.join(crate::skills::SKILL_NAME);
+        if let Err(e) = fs::create_dir_all(&skill_dir) {
+            return die(&format!(
+                "cannot create skill directory {}: {e}",
+                skill_dir.display()
+            ));
+        }
+        let path = skill_dir.join("SKILL.md");
+        match fs::write(&path, crate::skills::render_skill_markdown(cfg.as_ref())) {
+            Ok(()) => {
+                println!("{}", path.display());
+                ExitCode::SUCCESS
+            }
+            Err(e) => die(&format!("cannot write skill {}: {e}", path.display())),
+        }
+    } else {
+        print!("{}", crate::skills::render_skill_markdown(cfg.as_ref()));
+        ExitCode::SUCCESS
+    }
+}
+
 pub async fn run_cli() -> ExitCode {
     let cli = Cli::parse();
     let Some(command) = cli.command else {
@@ -1390,6 +1449,7 @@ pub async fn run_cli() -> ExitCode {
     match command {
         Commands::Init => cmd_init(),
         Commands::Disable => cmd_disable(),
+        Commands::Skills { json, output } => cmd_skills(json, output),
         Commands::Serve => {
             let cfg = match load_config() {
                 Ok(c) => c,

@@ -7,6 +7,18 @@ This file records releases of `pcms` from 0.7.0 onward.
 
 ## [Unreleased]
 
+## [0.11.0] — 2026-12-03
+
+### Added
+
+- Agent Skills support: the new read-only `get_agent_skills` MCP tool
+  returns a current-machine `pcms/SKILL.md` bundle covering visible
+  tools, safety posture, configuration, CLI commands, and operating
+  rules without including the bearer token.
+- `pcms skills` prints the same skill locally, `--json` prints the
+  machine-readable bundle, and `--output <directory>` writes
+  `pcms/SKILL.md` under that directory.
+
 ## [0.10.3] — 2026-12-03
 
 ### Changed

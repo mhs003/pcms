@@ -17,6 +17,7 @@ pub mod redact;
 pub mod safety;
 pub mod screen;
 pub mod server;
+pub mod skills;
 pub mod tools;
 
 /// MCP server name, also the `/health` `server` field.
@@ -24,7 +25,7 @@ pub const SERVER_NAME: &str = "pcms";
 /// Server version, reported by `/health` and `system_info`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The 23 tool names in registration order. Kept here (not in
+/// The 24 tool names in registration order. Kept here (not in
 /// `tools`) so `config` can validate `[safety.tools]` names at load
 /// without depending on the tools module; a `tools` test pins this
 /// list to `tool_defs()`.
@@ -51,5 +52,6 @@ pub const TOOL_NAMES: &[&str] = &[
     "move_file",
     "delete_file",
     "list_processes",
+    "get_agent_skills",
     "disk_usage",
 ];

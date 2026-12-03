@@ -1,9 +1,9 @@
 # ARCHITECTURE.md
 
-Design record for `pcms` 0.10.3: a single Rust binary, `pcms`,
+Design record for `pcms` 0.11.0: a single Rust binary, `pcms`,
 that exposes one PC's capabilities — shell, filesystem, background
 processes, system stats, screenshots, UI control, and file transfer —
-as 23 MCP tools over streamable HTTP, plus a `/health` endpoint.
+as 24 MCP tools over streamable HTTP, plus a `/health` endpoint.
 
 > Living doc: update this file (and AGENTS.md) whenever a design decision
 > changes. Where this doc and the code disagree, the code wins — fix the
@@ -29,7 +29,7 @@ Dependency direction: `main` → `cli` → `server` → `mcp` → `tools` →
 | Module | Owns | Must NOT depend on |
 |---|---|---|
 | `main` | Binary entry point only; calls `cli::run_cli` | Anything except `cli` |
-| `lib` | Module list; `SERVER_NAME` (`pcms`) and `VERSION` (`0.10.3`) constants | — |
+| `lib` | Module list; `SERVER_NAME` (`pcms`) and `VERSION` (`0.11.0`) constants | — |
 | `config` | `conf.toml` (TOML) loading, defaults, platform config/state-dir resolution (`dirs` crate), token generation, the `init` template, in-place token replacement (`rotate_token_in_file`); `config_path()` / `procs_file()` / `log_file()` paths | `server`, `cli`, `tools` |
 | `auth` | Pure auth decision: bearer-token check, Host allowlist, `/health` exemption | Everything (pure function over path + headers + token + allowlist) |
 | `redact` | Sanitiser: home → `~`, server dir (state dir) → `<server-dir>`, token → `<token>`, 500-char cap; also the live token store (`token()` / `set_token()`, swapped on SIGHUP) | Everything |
@@ -41,8 +41,9 @@ Dependency direction: `main` → `cli` → `server` → `mcp` → `tools` →
 | `process_registry` | `<state dir>/procs.json` persistence, atomic save, startup GC, liveness via `/proc` (Unix) | `server`, `tools`, `cli` |
 | `mcp` | JSON-RPC 2.0 dispatch for `POST /mcp`: `initialize`, `tools/list`, `tools/call`, `ping`, notifications; argument validation; result/error rendering | `cli` |
 | `server` | axum app (`GET /health`, `POST /mcp`), auth middleware (live token from the redactor), shared `AppState` (config, redactor, UI lock, registry), listener rebind loop, graceful shutdown, token reload (SIGHUP on Unix, config-file mtime watch on every platform) | `cli` |
-| `cli` | `pcms` subcommands: `init`, `start`, `status`, `logs`, `stop`, `serve`, `restart`, `rotate-token`, `enable [--now]`, `disable`; PID-ownership guard; systemd user unit / Task Scheduler task | `mcp`, `tools` (except through `server`) |
-| `tools/mod` | Tool registry: the 23 `ToolDef`s (name, description, input schema), `required_args`, `dispatch`, shared arg helpers and error formatting | `cli`, `mcp` |
+| `cli` | `pcms` subcommands: `init`, `start`, `status`, `logs`, `stop`, `serve`, `restart`, `rotate-token`, `enable [--now]`, `disable`, `skills [--json|--output <directory>]`; PID-ownership guard; systemd user unit / Task Scheduler task | `mcp`, `tools` (except through `server`) |
+| `skills` | Current-machine Agent Skills renderer shared by `get_agent_skills` and `pcms skills`; includes safety posture and configuration guidance, never the token | `cli`, `mcp`, `tools` |
+| `tools/mod` | Tool registry: the 24 `ToolDef`s (name, description, input schema), `required_args`, `dispatch`, shared arg helpers and error formatting | `cli`, `mcp` |
 | `tools/shell` | `shell_exec`; shared blocking shell runner used by screenshot capture | `cli`, `mcp` |
 | `tools/fs` | `read_file`, `write_file`, `list_directory`, `search_files`, `edit_file`, `file_stat`, `copy_file`, `move_file`, `delete_file` | `cli`, `mcp` |
 | `tools/process` | `start_process`, `get_process_output`, `kill_process`; in-memory child-handle map; descendant walk + tree kills | `cli`, `mcp` |
@@ -51,15 +52,15 @@ Dependency direction: `main` → `cli` → `server` → `mcp` → `tools` →
 | `tools/input` | `type_text`, `press_key`; wires `keys` builders to the platform sender | `cli`, `mcp` |
 | `tools/system` | `system_info` (OS / CPU / RAM / GPU), `list_processes`, `disk_usage` | `cli`, `mcp` |
 
-The 23 tools, in registration order: `shell_exec`, `read_file`,
+The 24 tools, in registration order: `shell_exec`, `read_file`,
 `write_file`, `list_directory`, `system_info`, `start_process`,
 `get_process_output`, `kill_process`, `download_file`,
 `take_screenshot`, `click`, `move_mouse`, `type_text`, `press_key`,
 `scroll`, `search_files`, `edit_file`, `file_stat`, `copy_file`,
-`move_file`, `delete_file`, `list_processes`, `disk_usage`. The last
-eight are additions after the original fifteen; `search_files`,
-`file_stat`, `list_processes` and `disk_usage` join the read-only set
-(8 read tools), while `edit_file`/`copy_file`/`move_file`/
+`move_file`, `delete_file`, `list_processes`, `get_agent_skills`,
+`disk_usage`. `search_files`, `file_stat`, `list_processes`,
+`get_agent_skills` and `disk_usage` join the read-only set
+(9 read tools), while `edit_file`/`copy_file`/`move_file`/
 `delete_file` are mutating (audit intent entry, fail-closed).
 `copy_file`/`move_file` are regular-files-only in v1 (directories
 refused, overwrite only with `overwrite=true`); `edit_file` requires
@@ -115,8 +116,8 @@ Wire contract (as implemented in `mcp.rs`):
 
 - `initialize` echoes the client's `protocolVersion` when present,
   else `2024-11-05`; capabilities are `{"tools": {}}`; `serverInfo`
-  is `{name: "pcms", version: "0.10.3"}`.
-- `tools/list` returns the 23 tool definitions from `tools/mod.rs`.
+  is `{name: "pcms", version: "0.11.0"}`.
+- `tools/list` returns the 24 tool definitions from `tools/mod.rs`.
 - `tools/call` validates required arguments first: unknown tool →
   `-32602 Unknown tool: <name>`; missing/invalid required argument →
   `-32602 Invalid params: missing or invalid argument '<name>'`.
@@ -528,7 +529,7 @@ What the server does protect:
   directly to the public internet.
 - **`/health` is unauthenticated by design:** it answers liveness
   only (`{"status": "ok", "server": "pcms", "version":
-  "0.10.3"}`) and reveals nothing else.
+  "0.11.0"}`) and reveals nothing else.
 - **Logging discipline:** `server.log` rotates at 10 MiB × 5 backups
   and never contains the token (redaction); command text is logged
   raw, truncated to 200 chars — never put a secret in a command.
@@ -612,7 +613,7 @@ used).
 
 Verified (implementation work, counts confirmed from the source):
 
-- **222 tests pass: 135 unit + 18 property + 7 garbage + 58
+- **227 tests pass: 138 unit + 18 property + 7 garbage + 60
   integration + 4 stress** (plus 1 ignored manual real-binary
   soak; see TESTING.md). Clippy reports zero warnings
   (`-D warnings`); `cargo fmt --check` is clean. CI runs the same
@@ -621,7 +622,7 @@ Verified (implementation work, counts confirmed from the source):
   threshold gate.
 - **Live verification with a real MCP client on port 18765** (the
   production port 8765 was never used for testing).
-- **All 23 tools** are implemented and listed by `tools/list`;
+- **All 24 tools** are implemented and listed by `tools/list`;
   integration tests cover auth, host allowlist, shell/files/process/
   download/system tools, registry survival across restart,
   concurrency (`/health` stays fast), the `pcms
