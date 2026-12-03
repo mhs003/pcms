@@ -11,6 +11,7 @@ pub mod cli;
 pub mod config;
 pub mod keys;
 pub mod logging;
+pub mod manager;
 pub mod mcp;
 pub mod process_registry;
 pub mod redact;

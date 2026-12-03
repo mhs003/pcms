@@ -1,41 +1,46 @@
 # Power Control MCP Server
 
-`pcms` is a single-binary MCP server that gives an MCP client controlled access to one computer: shell commands, files, background processes, system information, downloads, screenshots, and desktop input.
+`pcms` is an MCP server that gives an MCP client controlled access to one computer: shell commands, files, background processes, system information, downloads, screenshots, and desktop input. The `pcms` command is the CLI/server; the separate `pcms-gui` command opens a graphical manager for it.
 
 It serves Streamable HTTP at `/mcp`, requires a bearer token for every MCP request, and exposes an unauthenticated `/health` endpoint for local checks.
 
-Current version: **0.11.1**
+Current version: **0.12.0**
 
 ## Features
 
-- One binary. No installer, daemon binary, or shell wrapper.
+- Two binaries: `pcms` for the CLI/server and `pcms-gui` for the graphical manager. No installer, daemon binary, or shell wrapper.
 - 24 MCP tools for shell, files, processes, system state, desktop control, and agent guidance.
 - Token authentication with live token rotation.
 - Safety controls for shell execution, tools, paths, downloads, process kills, and read-only operation.
 - Resource caps for output, files, downloads, processes, requests, and screenshots.
 - Redacted JSONL audit log for tool calls.
 - Built-in Agent Skill for the current machine, available through MCP or the CLI.
-- Linux, Windows, and macOS release builds.
+- Linux, Windows, and macOS release builds for both binaries.
 
 ## Install
 
-Download the binary for your platform from the [latest release](https://github.com/mhs003/pcms/releases/latest), verify its `.sha256` file, and put it somewhere on your `PATH`.
+Download the `pcms` and `pcms-gui` binaries for your platform from the [latest release](https://github.com/mhs003/pcms/releases/latest), verify their `.sha256` files, and put both in the same directory on your `PATH`. Keeping them side by side lets the manager find the CLI immediately; it also searches `PATH`.
 
 Linux x86_64 example:
 
 ```bash
-chmod +x pcms-linux-x86_64
+chmod +x pcms-linux-x86_64 pcms-gui-linux-x86_64
 mkdir -p ~/.local/bin
 mv pcms-linux-x86_64 ~/.local/bin/pcms
+mv pcms-gui-linux-x86_64 ~/.local/bin/pcms-gui
 pcms --version
 ```
 
 Release assets:
 
 - `pcms-linux-x86_64`
+- `pcms-gui-linux-x86_64`
 - `pcms-linux-aarch64`
+- `pcms-gui-linux-aarch64`
 - `pcms-windows-x86_64.exe`
+- `pcms-gui-windows-x86_64.exe`
 - `pcms-macos-aarch64`
+- `pcms-gui-macos-aarch64`
 
 Each asset has a matching `.sha256` checksum file.
 
@@ -46,6 +51,7 @@ git clone https://github.com/mhs003/pcms.git
 cd pcms
 cargo build --release
 ./target/release/pcms --version
+./target/release/pcms-gui
 ```
 
 ## Quick start
@@ -77,7 +83,7 @@ curl http://127.0.0.1:8765/health
 Expected health response:
 
 ```json
-{"server":"pcms","status":"ok","version":"0.11.1"}
+{"server":"pcms","status":"ok","version":"0.12.0"}
 ```
 
 Stop it with:
@@ -133,7 +139,29 @@ Client configuration formats differ. Keep the URL and bearer header, and adapt t
 | `pcms disable` | Stop and disable start-on-login. |
 | `pcms skills` | Print the Agent Skill for using pcms on this machine. |
 
-Running `pcms` with no command prints help.
+Running `pcms` with no command prints help. The GUI is not a `pcms`
+subcommand; it is the separate `pcms-gui` binary described below.
+
+## Graphical manager
+
+Run:
+
+```bash
+pcms-gui
+```
+
+The manager window shows live server status, endpoint and MCP URL,
+process and health version, start-at-login state, safety posture,
+configuration/state paths, and a live log tail. Its medium buttons can
+create the config when missing, start, stop, restart, enable or disable
+start-on-login, refresh status, open the config file, and open the
+state/log folder. There are no text inputs or textareas; config editing
+stays in your editor.
+
+`pcms-gui` delegates server actions to the sibling `pcms` CLI, or to a
+`pcms` found on `PATH`, so the CLI behaviour is unchanged. On macOS,
+the manager's start-on-login buttons install or remove a LaunchAgent
+that runs `pcms serve`.
 
 ### Agent Skill
 
@@ -356,7 +384,7 @@ Config lives at `%APPDATA%\pcms\conf.toml`. State lives at `%LOCALAPPDATA%\pcms`
 
 ### macOS
 
-Release builds target Apple Silicon. Desktop input and screenshot behaviour depend on macOS privacy permissions for the terminal or service running `pcms`.
+Release builds target Apple Silicon. Desktop input and screenshot behaviour depend on macOS privacy permissions for the terminal or service running `pcms`. The graphical manager uses a LaunchAgent for start-on-login.
 
 ## Troubleshooting
 

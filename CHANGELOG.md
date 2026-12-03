@@ -7,6 +7,28 @@ This file records releases of `pcms` from 0.7.0 onward.
 
 ## [Unreleased]
 
+## [0.12.0] — 2026-12-03
+
+### Added
+
+- Separate `pcms-gui` GPUI manager binary for Linux, Windows, and
+  macOS. Running `pcms-gui` opens a manager window with live status,
+  endpoint/MCP URL, process and health version, start-at-login state,
+  safety posture, config/state paths, and a live log tail.
+- Medium manager buttons for creating the config when missing,
+  starting, stopping, restarting, enabling or disabling
+  start-on-login, refreshing, opening the config file, and opening
+  the state/log folder. The manager has no text inputs or textareas.
+- Release assets now include both `pcms` and `pcms-gui` for each
+  platform, each with a SHA256 checksum file.
+
+### Changed
+
+- The `pcms` CLI is unchanged and gains no `gui` subcommand. The
+  manager delegates lifecycle actions to the sibling `pcms` CLI, or
+  one found on `PATH`; on macOS its start-on-login buttons manage a
+  LaunchAgent running `pcms serve`.
+
 ## [0.11.1] — 2026-12-03
 
 ### Fixed

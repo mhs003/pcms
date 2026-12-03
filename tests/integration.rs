@@ -2824,3 +2824,28 @@ async fn read_only_mode_allows_new_reads_blocks_new_writes() {
     assert!(!dir.join("b.txt").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn gui_is_a_separate_binary_and_cli_help_is_unchanged() {
+    let gui = Path::new(env!("CARGO_BIN_EXE_pcms-gui"));
+    assert!(
+        gui.is_file(),
+        "pcms-gui binary should be built: {}",
+        gui.display()
+    );
+    assert_ne!(gui, Path::new(bin()));
+
+    let output = Command::new(bin())
+        .arg("--help")
+        .output()
+        .expect("run pcms --help");
+    assert!(output.status.success());
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("start"), "CLI help should keep start: {help}");
+    assert!(
+        !help
+            .lines()
+            .any(|line| line.trim_start().starts_with("gui")),
+        "pcms CLI must not gain a gui subcommand: {help}"
+    );
+}

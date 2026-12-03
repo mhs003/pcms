@@ -26,6 +26,13 @@ step per kind, plus clippy/fmt (Linux and Windows), `cargo audit`
 | Soak (in-process) | `tests/stress.rs` | (same command) | yes | 100 warmup + 1000 mixed calls; fd/RSS/state-file stability on Linux |
 | Soak (real binary) | `tests/stress.rs` | manual, see below | no (`#[ignore]`) | 1000 sequential pings against a spawned scratch server |
 
+The integration suite also asserts that the separate `pcms-gui`
+binary is built and that `pcms --help` has no `gui` subcommand. The
+manager backend's health parsing, file-URL escaping, and macOS
+LaunchAgent plist generation are unit-tested. Opening the actual GPUI
+window is a bounded manual smoke check against scratch XDG dirs, not
+part of the automated suite.
+
 Shared harness for the garbage/stress targets lives in
 `tests/common/mod.rs` (in-process `AppState` builder + real-binary
 server on a free loopback port with temp XDG homes).
@@ -141,7 +148,7 @@ not a promise about any other tree.
 
 ## Windows test gap
 
-CI builds and clippy-checks the Windows target
+CI builds and clippy-checks both binaries for the Windows target
 (`x86_64-pc-windows-msvc` on `windows-latest`) on every change,
 and the pure builders behind the Windows paths are unit-tested on
 Linux. The full test suite is **not** run on Windows: the

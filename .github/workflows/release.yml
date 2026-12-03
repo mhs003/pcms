@@ -27,8 +27,9 @@ name: Release
 #   GitHub-hosted runner) and the automatic GITHUB_TOKEN, instead of a
 #   third-party release action: fewer moving parts, no action version to
 #   pin or audit, and the exact command is visible in this file.
-# - Artifacts are named `pcms-<os>-<arch>` (Windows keeps its `.exe`)
-#   and each ships with a SHA256 checksum file (`<name>.sha256`).
+# - Artifacts are named `pcms-<os>-<arch>` for the CLI/server and
+#   `pcms-gui-<os>-<arch>` for the separate manager (Windows keeps its
+#   `.exe`); each ships with a SHA256 checksum file (`<name>.sha256`).
 #
 
 on:
@@ -131,6 +132,12 @@ jobs:
           echo "Release notes for $VERSION:"
           cat release-notes.md
 
+      - name: Install GPUI system libraries
+        if: steps.version.outputs.should_release == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libvulkan-dev libfontconfig-dev libfreetype-dev
+
       - name: Install Rust toolchain
         if: steps.version.outputs.should_release == 'true'
         run: rustup toolchain install stable --profile minimal
@@ -158,25 +165,34 @@ jobs:
       - name: Check out
         uses: actions/checkout@v4
 
+      - name: Install GPUI system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libvulkan-dev libfontconfig-dev libfreetype-dev
+
       - name: Install Rust toolchain
         run: rustup toolchain install stable --profile minimal
 
-      - name: Build release binary
+      - name: Build release binaries
         run: cargo build --release --target x86_64-unknown-linux-gnu
 
-      - name: Package artifact + checksum
+      - name: Package artifacts + checksums
         run: |
           cp target/x86_64-unknown-linux-gnu/release/pcms pcms-linux-x86_64
+          cp target/x86_64-unknown-linux-gnu/release/pcms-gui pcms-gui-linux-x86_64
           sha256sum pcms-linux-x86_64 > pcms-linux-x86_64.sha256
-          cat pcms-linux-x86_64.sha256
+          sha256sum pcms-gui-linux-x86_64 > pcms-gui-linux-x86_64.sha256
+          cat pcms-linux-x86_64.sha256 pcms-gui-linux-x86_64.sha256
 
-      - name: Upload artifact
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: pcms-linux-x86_64
           path: |
             pcms-linux-x86_64
             pcms-linux-x86_64.sha256
+            pcms-gui-linux-x86_64
+            pcms-gui-linux-x86_64.sha256
           if-no-files-found: error
 
   build-windows:
@@ -196,22 +212,26 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup target add x86_64-pc-windows-msvc
 
-      - name: Build release binary
+      - name: Build release binaries
         run: cargo build --release --target x86_64-pc-windows-msvc
 
-      - name: Package artifact + checksum
+      - name: Package artifacts + checksums
         run: |
           cp target/x86_64-pc-windows-msvc/release/pcms.exe pcms-windows-x86_64.exe
+          cp target/x86_64-pc-windows-msvc/release/pcms-gui.exe pcms-gui-windows-x86_64.exe
           sha256sum pcms-windows-x86_64.exe > pcms-windows-x86_64.exe.sha256
-          cat pcms-windows-x86_64.exe.sha256
+          sha256sum pcms-gui-windows-x86_64.exe > pcms-gui-windows-x86_64.exe.sha256
+          cat pcms-windows-x86_64.exe.sha256 pcms-gui-windows-x86_64.exe.sha256
 
-      - name: Upload artifact
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: pcms-windows-x86_64
           path: |
             pcms-windows-x86_64.exe
             pcms-windows-x86_64.exe.sha256
+            pcms-gui-windows-x86_64.exe
+            pcms-gui-windows-x86_64.exe.sha256
           if-no-files-found: error
 
   build-macos-arm:
@@ -227,22 +247,26 @@ jobs:
       - name: Install Rust toolchain
         run: rustup toolchain install stable --profile minimal
 
-      - name: Build release binary
+      - name: Build release binaries
         run: cargo build --release --target aarch64-apple-darwin
 
-      - name: Package artifact + checksum
+      - name: Package artifacts + checksums
         run: |
           cp target/aarch64-apple-darwin/release/pcms pcms-macos-aarch64
+          cp target/aarch64-apple-darwin/release/pcms-gui pcms-gui-macos-aarch64
           shasum -a 256 pcms-macos-aarch64 > pcms-macos-aarch64.sha256
-          cat pcms-macos-aarch64.sha256
+          shasum -a 256 pcms-gui-macos-aarch64 > pcms-gui-macos-aarch64.sha256
+          cat pcms-macos-aarch64.sha256 pcms-gui-macos-aarch64.sha256
 
-      - name: Upload artifact
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: pcms-macos-aarch64
           path: |
             pcms-macos-aarch64
             pcms-macos-aarch64.sha256
+            pcms-gui-macos-aarch64
+            pcms-gui-macos-aarch64.sha256
           if-no-files-found: error
 
   build-linux-arm:
@@ -254,34 +278,43 @@ jobs:
     env:
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
       CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+      PKG_CONFIG_ALLOW_CROSS: "1"
+      PKG_CONFIG_PATH: /usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
     steps:
       - name: Check out
         uses: actions/checkout@v4
 
-      - name: Install cross linker
-        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Install cross linker + GPUI system libraries
+        run: |
+          sudo dpkg --add-architecture arm64
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu libxkbcommon-dev:arm64 libxkbcommon-x11-dev:arm64 libxcb1-dev:arm64 libwayland-dev:arm64 libvulkan-dev:arm64 libfontconfig-dev:arm64 libfreetype-dev:arm64
 
       - name: Install Rust toolchain + aarch64 target
         run: |
           rustup toolchain install stable --profile minimal
           rustup target add aarch64-unknown-linux-gnu
 
-      - name: Build release binary
+      - name: Build release binaries
         run: cargo build --release --target aarch64-unknown-linux-gnu
 
-      - name: Package artifact + checksum
+      - name: Package artifacts + checksums
         run: |
           cp target/aarch64-unknown-linux-gnu/release/pcms pcms-linux-aarch64
+          cp target/aarch64-unknown-linux-gnu/release/pcms-gui pcms-gui-linux-aarch64
           sha256sum pcms-linux-aarch64 > pcms-linux-aarch64.sha256
-          cat pcms-linux-aarch64.sha256
+          sha256sum pcms-gui-linux-aarch64 > pcms-gui-linux-aarch64.sha256
+          cat pcms-linux-aarch64.sha256 pcms-gui-linux-aarch64.sha256
 
-      - name: Upload artifact
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: pcms-linux-aarch64
           path: |
             pcms-linux-aarch64
             pcms-linux-aarch64.sha256
+            pcms-gui-linux-aarch64
+            pcms-gui-linux-aarch64.sha256
           if-no-files-found: error
 
   release:
@@ -308,14 +341,14 @@ jobs:
       - name: Report which platform artifacts are present
         run: |
           ls -l
-          for f in pcms-linux-aarch64 pcms-macos-aarch64; do
+          for f in pcms-linux-aarch64 pcms-gui-linux-aarch64 pcms-macos-aarch64 pcms-gui-macos-aarch64; do
             if [ -f "$f" ]; then
               echo "present: $f"
             else
               echo "::warning::missing best-effort artifact: $f (its build job failed — see its log; the release proceeds with the artifacts that built)"
             fi
           done
-          for f in pcms-linux-x86_64 pcms-windows-x86_64.exe; do
+          for f in pcms-linux-x86_64 pcms-gui-linux-x86_64 pcms-windows-x86_64.exe pcms-gui-windows-x86_64.exe; do
             if [ -f "$f" ]; then
               echo "present: $f"
             else

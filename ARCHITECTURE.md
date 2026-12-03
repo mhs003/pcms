@@ -1,9 +1,11 @@
 # ARCHITECTURE.md
 
-Design record for `pcms` 0.11.1: a single Rust binary, `pcms`,
-that exposes one PC's capabilities — shell, filesystem, background
-processes, system stats, screenshots, UI control, and file transfer —
-as 24 MCP tools over streamable HTTP, plus a `/health` endpoint.
+Design record for `pcms` 0.12.0: two Rust binaries from one crate.
+`pcms` is the CLI/server that exposes one PC's capabilities — shell,
+filesystem, background processes, system stats, screenshots, UI
+control, and file transfer — as 24 MCP tools over streamable HTTP,
+plus a `/health` endpoint. `pcms-gui` is a separate GPUI manager
+window for that CLI; it is not a `pcms` subcommand.
 
 > Living doc: update this file (and AGENTS.md) whenever a design decision
 > changes. Where this doc and the code disagree, the code wins — fix the
@@ -11,9 +13,9 @@ as 24 MCP tools over streamable HTTP, plus a `/health` endpoint.
 
 ## Tech stack (minimal)
 
-- Rust, single binary crate (`pcms`, library + thin `main.rs`).
+- Rust, one crate with two binaries (`pcms` and `pcms-gui`, shared library + thin entry points).
 - tokio (async runtime) + axum (HTTP routing) for the server.
-- clap (derive) for the `pcms` CLI.
+- clap (derive) for the `pcms` CLI; GPUI for the separate `pcms-gui` manager.
 - serde / serde_json for the JSON-RPC wire format.
 - toml for the `conf.toml` configuration file; rand for `pcms init`'s
   token generation (32 random bytes, hex-encoded).
@@ -29,7 +31,7 @@ Dependency direction: `main` → `cli` → `server` → `mcp` → `tools` →
 | Module | Owns | Must NOT depend on |
 |---|---|---|
 | `main` | Binary entry point only; calls `cli::run_cli` | Anything except `cli` |
-| `lib` | Module list; `SERVER_NAME` (`pcms`) and `VERSION` (`0.11.1`) constants | — |
+| `lib` | Module list; `SERVER_NAME` (`pcms`) and `VERSION` (`0.12.0`) constants | — |
 | `config` | `conf.toml` (TOML) loading, defaults, platform config/state-dir resolution (`dirs` crate), token generation, the `init` template, in-place token replacement (`rotate_token_in_file`); `config_path()` / `procs_file()` / `log_file()` paths | `server`, `cli`, `tools` |
 | `auth` | Pure auth decision: bearer-token check, Host allowlist, `/health` exemption | Everything (pure function over path + headers + token + allowlist) |
 | `redact` | Sanitiser: home → `~`, server dir (state dir) → `<server-dir>`, token → `<token>`, 500-char cap; also the live token store (`token()` / `set_token()`, swapped on SIGHUP) | Everything |
@@ -42,6 +44,8 @@ Dependency direction: `main` → `cli` → `server` → `mcp` → `tools` →
 | `mcp` | JSON-RPC 2.0 dispatch for `POST /mcp`: `initialize`, `tools/list`, `tools/call`, `ping`, notifications; argument validation; result/error rendering | `cli` |
 | `server` | axum app (`GET /health`, `POST /mcp`), auth middleware (live token from the redactor), shared `AppState` (config, redactor, UI lock, registry), listener rebind loop, graceful shutdown, token reload (SIGHUP on Unix, config-file mtime watch on every platform) | `cli` |
 | `cli` | `pcms` subcommands: `init`, `start`, `status`, `logs`, `stop`, `serve`, `restart`, `rotate-token`, `enable [--now]`, `disable`, `skills [--json|--output <directory>]`; PID-ownership guard; systemd user unit / Task Scheduler task | `mcp`, `tools` (except through `server`) |
+| `manager` | GUI backend: bounded live snapshot (config/state paths, posture, PID, `/health`, autostart, log tail), sibling/`PATH` CLI discovery, delegated actions, macOS LaunchAgent enable/disable; never exposes the token | `cli`, `mcp`, `tools` |
+| `gui` | GPUI manager window used only by `pcms-gui`: Overview/Logs tabs, live status, medium buttons, read-only log tail, open config/state actions; no text inputs or textareas | `cli`, `mcp`, `tools` |
 | `skills` | Current-machine Agent Skills renderer shared by `get_agent_skills` and `pcms skills`; includes safety posture and configuration guidance, never the token | `cli`, `mcp`, `tools` |
 | `tools/mod` | Tool registry: the 24 `ToolDef`s (name, description, input schema), `required_args`, `dispatch`, shared arg helpers and error formatting | `cli`, `mcp` |
 | `tools/shell` | `shell_exec`; shared blocking shell runner used by screenshot capture | `cli`, `mcp` |
@@ -75,25 +79,29 @@ filesystem root, and needs `recursive=true` for directories.
 Each decision states the rationale on its own merits and the alternative
 that was rejected.
 
-### 1. Single binary with subcommands — no separate supervisor, no shell launcher
+### 1. Separate CLI/server and GUI binaries — no separate supervisor, no shell launcher
 
-`pcms` is one binary that is both the server and its own launcher:
-`serve` runs the server in the foreground, `start` spawns `serve`
-detached, and the rest of the CLI manages that process. There is no
+`pcms` is both the server and its own launcher: `serve` runs the
+server in the foreground, `start` spawns `serve` detached, and the
+rest of the CLI manages that process. `pcms-gui` is a separate GPUI
+manager binary; running it opens the manager window. It does not add
+a `gui` subcommand or change `pcms` CLI behaviour. There is no
 daemon/supervisor process and no shell-script launcher.
 
-- Why: one artifact to build, install, and reason about; process
-  management is explicit (`start`/`stop`/`status`, PID file +
-  ownership guard) instead of hidden inside a watchdog; a crash does
-  not restart anything silently, so a failure is visible in the logs
-  instead of looping.
-- Rejected: a separate supervisor process — an extra process to
-  install, monitor, and debug, for a server whose only restart
-  requirement is opt-in start-on-login (handled by systemd on Linux /
-  Task Scheduler on Windows, see §7);
-  and a shell launcher — shell is fragile for PID tracking, health
-  polling, and signal handling, and would be a second thing to ship
-  alongside the binary.
+- Why: the CLI stays small and scriptable, while the GUI can carry the
+  GPUI dependency and present live status, controls, logs, and config
+  actions. The manager delegates start/stop/restart/init and, on Linux
+  and Windows, enable/disable to the sibling `pcms` executable (or one
+  on `PATH`), so there is one implementation of server lifecycle
+  behaviour. On macOS its enable/disable buttons manage a LaunchAgent
+  running `pcms serve`, because the CLI's non-Windows enable path is
+  systemd-based.
+- Rejected: a `pcms gui` subcommand — it would couple the CLI binary
+  to the GUI stack and change the established command surface; a
+  separate supervisor process — an extra process to install, monitor,
+  and debug, for a server whose only restart requirement is opt-in
+  start-on-login; and a shell launcher — shell is fragile for PID
+  tracking, health polling, and signal handling.
 
 ### 2. Hand-rolled JSON-RPC 2.0 on axum — no MCP framework crate
 
@@ -116,7 +124,7 @@ Wire contract (as implemented in `mcp.rs`):
 
 - `initialize` echoes the client's `protocolVersion` when present,
   else `2024-11-05`; capabilities are `{"tools": {}}`; `serverInfo`
-  is `{name: "pcms", version: "0.11.1"}`.
+  is `{name: "pcms", version: "0.12.0"}`.
 - `tools/list` returns the 24 tool definitions from `tools/mod.rs`.
 - `tools/call` validates required arguments first: unknown tool →
   `-32602 Unknown tool: <name>`; missing/invalid required argument →
@@ -529,7 +537,7 @@ What the server does protect:
   directly to the public internet.
 - **`/health` is unauthenticated by design:** it answers liveness
   only (`{"status": "ok", "server": "pcms", "version":
-  "0.11.1"}`) and reveals nothing else.
+  "0.12.0"}`) and reveals nothing else.
 - **Logging discipline:** `server.log` rotates at 10 MiB × 5 backups
   and never contains the token (redaction); command text is logged
   raw, truncated to 200 chars — never put a secret in a command.
@@ -613,7 +621,7 @@ used).
 
 Verified (implementation work, counts confirmed from the source):
 
-- **227 tests pass: 138 unit + 18 property + 7 garbage + 60
+- **231 tests pass: 141 unit + 18 property + 7 garbage + 61
   integration + 4 stress** (plus 1 ignored manual real-binary
   soak; see TESTING.md). Clippy reports zero warnings
   (`-D warnings`); `cargo fmt --check` is clean. CI runs the same
@@ -630,6 +638,10 @@ Verified (implementation work, counts confirmed from the source):
   (old token 401, new token works, pre-rotation background job still
   tracked, server PID unchanged), and the config-watch reload (token
   swapped with no SIGHUP sent, as on Windows).
+- **`pcms-gui` opened on Linux X11** against a scratch config/state
+  instance and stayed alive with no startup error; the scratch server
+  reported version 0.12.0 on `/health`, and the existing side-by-side
+  and production health endpoints remained healthy afterwards.
 - Screenshot and input tools are covered only for behaviour that
   needs no display: the exact no-tool error, key-validation errors,
   empty text, and out-of-range coordinates.
@@ -648,6 +660,10 @@ Explicitly unverified — do not claim otherwise:
   `%APPDATA%`/`%LOCALAPPDATA%` path resolution at runtime are intended
   behaviours recorded from the implementation, not verified results,
   until exercised on a real Windows machine.
+- **macOS GUI runtime and LaunchAgent firing are unverified.** The
+  manager and LaunchAgent plist builder compile in the macOS release
+  job and the plist generation is unit-tested, but no Mac run has been
+  done.
 - **Screenshot capture/resize never exercised live.** No capture tool
   (`scrot`, `gnome-screenshot`, `import`) is installed on the build
   host, so only the no-tool error path has been tested; the capture
