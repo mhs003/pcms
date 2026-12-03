@@ -7,6 +7,14 @@ This file records releases of `pcms` from 0.7.0 onward.
 
 ## [Unreleased]
 
+## [0.10.3] — 2026-12-03
+
+### Changed
+
+- README rewritten from scratch: shorter install and quick-start flow,
+  grouped tool reference, current configuration and safety guidance,
+  remote-access notes, platform notes, and troubleshooting.
+
 ## [0.10.2] — 2026-12-03
 
 ### Fixed
