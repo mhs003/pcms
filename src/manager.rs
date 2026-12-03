@@ -620,22 +620,103 @@ pub fn perform(action: ManagerAction) -> ActionResult {
     run_cli_action(action)
 }
 
-/// Convert a local path to a `file://` URL for GPUI's platform opener.
-pub fn file_url(path: &Path) -> String {
-    let text = path.to_string_lossy().replace('\\', "/");
-    let mut url = String::from("file://");
-    if !text.starts_with('/') {
-        url.push('/');
+fn open_command(path: &Path) -> Command {
+    #[cfg(windows)]
+    {
+        let mut command = Command::new("cmd");
+        command.args(["/C", "start", ""]).arg(path);
+        command
     }
-    for byte in text.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b':' | b'-' | b'_' | b'.' | b'~' => {
-                url.push(byte as char)
-            }
-            _ => url.push_str(&format!("%{byte:02X}")),
+    #[cfg(target_os = "macos")]
+    {
+        let mut command = Command::new("open");
+        command.arg(path);
+        command
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut command = Command::new("xdg-open");
+        command.arg(path);
+        command
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let mut command = Command::new("xdg-open");
+        command.arg(path);
+        command
+    }
+}
+
+/// Open a file or folder with the platform's default application.
+///
+/// This intentionally does not use a `file://` URL: on Linux that can
+/// be swallowed by the desktop portal without opening anything. The
+/// opener is spawned directly (`xdg-open`, `open`, or Windows `start`)
+/// and a short bounded wait surfaces immediate failures to the GUI.
+pub fn open_path(path: &Path) -> ActionResult {
+    if !path.exists() {
+        let looks_like_file = path.extension().is_some();
+        if looks_like_file {
+            return ActionResult {
+                success: false,
+                message: format!("{} does not exist.", path.display()),
+            };
+        }
+        if let Err(error) = fs::create_dir_all(path) {
+            return ActionResult {
+                success: false,
+                message: format!("Cannot create {}: {error}", path.display()),
+            };
         }
     }
-    url
+
+    let mut child = match open_command(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            return ActionResult {
+                success: false,
+                message: format!("Could not open {}: {error}", path.display()),
+            };
+        }
+    };
+
+    for _ in 0..60 {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let output = child.wait_with_output();
+                if status.success() {
+                    return ActionResult {
+                        success: true,
+                        message: format!("Opened {}.", path.display()),
+                    };
+                }
+                let detail = output
+                    .map(|output| output_message(&output))
+                    .unwrap_or_else(|_| format!("opener exited with {status}"));
+                return ActionResult {
+                    success: false,
+                    message: format!("Could not open {}: {detail}", path.display()),
+                };
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(error) => {
+                return ActionResult {
+                    success: false,
+                    message: format!("Could not open {}: {error}", path.display()),
+                };
+            }
+        }
+    }
+
+    ActionResult {
+        success: true,
+        message: format!("Opening {}…", path.display()),
+    }
 }
 
 #[cfg(test)]
@@ -653,11 +734,13 @@ mod tests {
     }
 
     #[test]
-    fn file_url_escapes_spaces() {
-        assert_eq!(
-            file_url(Path::new("/tmp/pcms config/conf.toml")),
-            "file:///tmp/pcms%20config/conf.toml"
-        );
+    fn open_command_targets_the_path() {
+        let command = open_command(Path::new("/tmp/pcms config/conf.toml"));
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().any(|arg| arg == "/tmp/pcms config/conf.toml"));
     }
 
     #[test]

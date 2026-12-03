@@ -7,6 +7,22 @@ This file records releases of `pcms` from 0.7.0 onward.
 
 ## [Unreleased]
 
+## [0.12.1] — 2026-12-03
+
+### Changed
+
+- The `pcms-gui` window title and in-window heading now read
+  **Power Control Manager**.
+- `pcms-gui` now uses embedded Fira Code for all manager text,
+  including labels, buttons, paths, and logs, on every platform.
+
+### Fixed
+
+- `pcms-gui` **Open config file**, **Open state folder**, and
+  **Open log folder** buttons now open through the platform opener
+  directly and report failures in the manager instead of silently
+  doing nothing.
+
 ## [0.12.0] — 2026-12-03
 
 ### Added

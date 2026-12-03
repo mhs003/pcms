@@ -6,8 +6,8 @@
 
 use gpui::{rgb, rgba, Rgba};
 
-pub const UI_FONT: &str = "Noto Sans";
-pub const MONO_FONT: &str = "DejaVu Sans Mono";
+pub const UI_FONT: &str = "Fira Code";
+pub const MONO_FONT: &str = "Fira Code";
 
 pub fn background() -> Rgba {
     rgb(0x3b414d)

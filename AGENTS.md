@@ -160,9 +160,10 @@ cargo run -- serve
 
 ## Repo layout
 
-- `Cargo.toml` — crate `pcms` 0.12.0, two binaries (`pcms`, `pcms-gui`) + library.
+- `Cargo.toml` — crate `pcms` 0.12.1, two binaries (`pcms`, `pcms-gui`) + library.
 - `src/main.rs` — thin `pcms` CLI/server binary; behaviour lives in the library.
 - `src/bin/pcms-gui.rs` — thin `pcms-gui` binary; running it opens the GPUI manager window. The GUI is never a `pcms` subcommand.
+- `assets/fonts/` — embedded Fira Code weights + OFL license for `pcms-gui`.
 - `src/gui/` — GPUI manager window and only the necessary UI components (medium buttons, labels, status display, tabs, theme); no text inputs or textareas.
 - `src/manager.rs` — GUI backend snapshots/actions; delegates lifecycle actions to the sibling/`PATH` `pcms` CLI and never exposes the token.
 - `src/lib.rs` — module list, `SERVER_NAME` / `VERSION` constants.

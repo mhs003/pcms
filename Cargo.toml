@@ -1,6 +1,6 @@
 [package]
 name = "pcms"
-version = "0.12.0"
+version = "0.12.1"
 edition = "2021"
 description = "Expose a PC's capabilities as MCP tools over streamable HTTP"
 license = "MIT"

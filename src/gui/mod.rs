@@ -10,7 +10,7 @@ use gpui::{
     KeyBinding, Render, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use pcms::manager::{
-    file_url, perform, snapshot, AutostartState, ManagerAction, ManagerSnapshot, ServerState,
+    open_path, perform, snapshot, AutostartState, ManagerAction, ManagerSnapshot, ServerState,
 };
 use std::time::Duration;
 use ui::button::{Button, ButtonSize, ButtonVariant};
@@ -131,19 +131,39 @@ impl ManagerApp {
 
     fn open_button(
         &self,
+        cx: &mut Context<Self>,
         id: &'static str,
         label: &'static str,
         path: std::path::PathBuf,
         disabled: bool,
     ) -> Button {
-        let url = file_url(&path);
         Button::new(id, label)
             .size(ButtonSize::Medium)
             .variant(ButtonVariant::Outlined)
-            .disabled(disabled)
-            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                cx.open_url(&url);
-            })
+            .disabled(disabled || self.busy.is_some())
+            .on_click(
+                cx.listener(move |this, _: &ClickEvent, _: &mut Window, cx| {
+                    if this.busy.is_some() {
+                        return;
+                    }
+                    this.busy = Some(format!("Opening {}…", path.display()));
+                    this.message = None;
+                    cx.notify();
+                    let path = path.clone();
+                    cx.spawn(async move |this, cx| {
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move { open_path(&path) })
+                            .await;
+                        let _ = this.update(cx, |app, cx| {
+                            app.busy = None;
+                            app.message = Some((result.success, result.message));
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }),
+            )
     }
 
     fn status_color(&self) -> LabelColor {
@@ -325,12 +345,14 @@ impl ManagerApp {
                             .flex_wrap()
                             .gap(px(8.))
                             .child(self.open_button(
+                                cx,
                                 "open-config",
                                 "Open config file",
                                 snapshot.config_path.clone(),
                                 !snapshot.config_exists,
                             ))
                             .child(self.open_button(
+                                cx,
                                 "open-state",
                                 "Open state folder",
                                 snapshot.state_dir.clone(),
@@ -385,6 +407,7 @@ impl ManagerApp {
                     .child(Chip::new("live tail"))
                     .child(div().flex_1())
                     .child(self.open_button(
+                        cx,
                         "open-log-folder",
                         "Open log folder",
                         snapshot.state_dir.clone(),
@@ -458,7 +481,7 @@ impl Render for ManagerApp {
                     .border_color(theme::border())
                     .child(Indicator::dot(self.status_color()).size(px(10.)))
                     .child(
-                        Label::new("pcms Manager")
+                        Label::new("Power Control Manager")
                             .size(LabelSize::Large)
                             .weight(FontWeight::SEMIBOLD),
                     )
@@ -557,6 +580,22 @@ fn detail_row(label: &'static str, value: String) -> impl IntoElement {
 /// Open the pcms manager window and run until it is closed.
 pub fn run() {
     Application::new().run(|cx: &mut App| {
+        cx.text_system()
+            .add_fonts(vec![
+                std::borrow::Cow::Borrowed(
+                    include_bytes!("../../assets/fonts/FiraCode-Regular.ttf").as_slice(),
+                ),
+                std::borrow::Cow::Borrowed(
+                    include_bytes!("../../assets/fonts/FiraCode-Medium.ttf").as_slice(),
+                ),
+                std::borrow::Cow::Borrowed(
+                    include_bytes!("../../assets/fonts/FiraCode-SemiBold.ttf").as_slice(),
+                ),
+                std::borrow::Cow::Borrowed(
+                    include_bytes!("../../assets/fonts/FiraCode-Bold.ttf").as_slice(),
+                ),
+            ])
+            .expect("failed to load embedded Fira Code fonts");
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("ctrl-q", Quit, None),
@@ -569,7 +608,7 @@ pub fn run() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(720.), px(560.))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("pcms Manager".into()),
+                    title: Some("Power Control Manager".into()),
                     appears_transparent: false,
                     traffic_light_position: None,
                 }),
