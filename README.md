@@ -4,11 +4,11 @@
 
 It serves Streamable HTTP at `/mcp`, requires a bearer token for every MCP request, and exposes an unauthenticated `/health` endpoint for local checks.
 
-Current version: **0.12.2**
+Current version: **0.13.0**
 
 ## Features
 
-- Two binaries: `pcms` for the CLI/server and `pcms-gui` for the graphical manager. No installer, daemon binary, or shell wrapper.
+- Two binaries: `pcms` for the CLI/server and `pcms-gui` for the graphical manager, plus user-space install scripts. No daemon binary or shell wrapper.
 - 24 MCP tools for shell, files, processes, system state, desktop control, and agent guidance.
 - Token authentication with live token rotation.
 - Safety controls for shell execution, tools, paths, downloads, process kills, and read-only operation.
@@ -19,17 +19,33 @@ Current version: **0.12.2**
 
 ## Install
 
-Download the `pcms` and `pcms-gui` binaries for your platform from the [latest release](https://github.com/mhs003/pcms/releases/latest), verify their `.sha256` files, and put both in the same directory on your `PATH`. Keeping them side by side lets the manager find the CLI immediately; it also searches `PATH`.
+The install scripts download the latest release, verify the
+`.sha256` checksums, and install both binaries into your own user
+space — no sudo or administrator rights.
 
-Linux x86_64 example:
+Linux and macOS:
 
 ```bash
-chmod +x pcms-linux-x86_64 pcms-gui-linux-x86_64
-mkdir -p ~/.local/bin
-mv pcms-linux-x86_64 ~/.local/bin/pcms
-mv pcms-gui-linux-x86_64 ~/.local/bin/pcms-gui
-pcms --version
+curl -fsSL https://raw.githubusercontent.com/mhs003/pcms/master/install.sh | sh
 ```
+
+This installs `pcms` and `pcms-gui` into `~/.local/bin`. Set
+`PCMS_INSTALL_DIR` to choose another directory, or `PCMS_VERSION`
+to install a specific release instead of the latest.
+
+Windows: download `install.bat` from this repository and run it.
+It installs both binaries into `%LOCALAPPDATA%\pcms\bin` and adds
+that directory to your user `PATH`. The same `PCMS_INSTALL_DIR`
+and `PCMS_VERSION` overrides apply.
+
+Keeping the two binaries side by side lets the manager find the CLI
+immediately; it also searches `PATH`.
+
+Manual install: download the `pcms` and `pcms-gui` binaries for
+your platform from the
+[latest release](https://github.com/mhs003/pcms/releases/latest),
+verify their `.sha256` files, and put both in the same directory
+on your `PATH`.
 
 Release assets:
 
@@ -83,7 +99,7 @@ curl http://127.0.0.1:8765/health
 Expected health response:
 
 ```json
-{"server":"pcms","status":"ok","version":"0.12.2"}
+{"server":"pcms","status":"ok","version":"0.13.0"}
 ```
 
 Stop it with:

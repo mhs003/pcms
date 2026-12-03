@@ -7,6 +7,18 @@ This file records releases of `pcms` from 0.7.0 onward.
 
 ## [Unreleased]
 
+## [0.13.0] — 2026-12-04
+
+### Added
+
+- `install.sh` (Linux/macOS) and `install.bat` (Windows) install
+  scripts. Running one downloads the latest GitHub release,
+  verifies the `.sha256` checksums, and installs `pcms` and
+  `pcms-gui` into the user's own space (`~/.local/bin`, or
+  `%LOCALAPPDATA%\pcms\bin` on Windows, which is also added to the
+  user `PATH`). `PCMS_INSTALL_DIR` and `PCMS_VERSION` override the
+  destination and release.
+
 ## [0.12.2] — 2026-12-04
 
 ### Changed
