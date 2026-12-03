@@ -1,15 +1,18 @@
 name: Release
 
-# Creates a GitHub release ONLY when a version tag `vX.Y.Z` is pushed.
-# Pushing to master (or any branch) never creates a release.
+# Creates a GitHub release automatically when the Cargo package version
+# is bumped on master. A pushed `vX.Y.Z` tag or a manual workflow run
+# can also create or repair that version's release.
 #
 # Design:
-# - The `validate` job is the single gate: the tag must exactly match the
-#   version in Cargo.toml (the single source of truth — no version number
-#   is hardcoded anywhere in this file; `src/lib.rs` VERSION is derived
-#   from `CARGO_PKG_VERSION`, so there is no second copy to check) and
-#   CHANGELOG.md must contain a `## [X.Y.Z]` section. Either check failing
-#   aborts the whole release.
+# - The `validate` job is the single gate: Cargo.toml is the single
+#   source of truth for the version (no version number is hardcoded in
+#   this file; `src/lib.rs` VERSION is derived from
+#   `CARGO_PKG_VERSION`). On master it compares the package version with
+#   the push's previous commit and releases only when that version
+#   changed. A tag push must match Cargo.toml exactly. CHANGELOG.md
+#   must contain a `## [X.Y.Z]` section. Either check failing aborts
+#   the whole release.
 # - One build job per platform. Linux x86_64 AND Windows x86_64 are the
 #   required jobs: the release is created only if both succeed. macOS
 #   aarch64 and Linux aarch64 are best-effort (`continue-on-error: true`):
@@ -27,15 +30,19 @@ name: Release
 # - Artifacts are named `pcms-<os>-<arch>` (Windows keeps its `.exe`)
 #   and each ships with a SHA256 checksum file (`<name>.sha256`).
 #
-# NOTE: the first real tag push is the first live run of this workflow —
-# it has only been validated statically (actionlint) plus local
-# simulation of the version / changelog steps. The cross-platform builds
-# in particular are unproven until that run.
 
 on:
   push:
+    branches:
+      - master
     tags:
       - 'v*.*.*'
+  workflow_dispatch:
+
+# Never let two release runs race to create the same tag/release.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 # Least privilege: read-only everywhere except the release job,
 # which alone gets contents: write for `gh release create/upload`.
@@ -44,32 +51,70 @@ permissions:
 
 jobs:
   validate:
-    name: validate tag vs Cargo.toml + CHANGELOG
+    name: validate version bump + CHANGELOG
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      should_release: ${{ steps.version.outputs.should_release }}
     steps:
       - name: Check out
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Check tag matches Cargo.toml version
+      - name: Decide whether this version should release
         id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
           VERSION="$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)"
           if [ -z "$VERSION" ]; then
             echo "::error::could not read version from Cargo.toml"
             exit 1
           fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          if [ "v$VERSION" != "$TAG" ]; then
-            echo "::error::Tag $TAG does not match Cargo.toml version $VERSION — bump Cargo.toml first, then tag v$VERSION"
-            exit 1
+          TAG="v$VERSION"
+          SHOULD_RELEASE=true
+
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            if [ "$TAG" != "$GITHUB_REF_NAME" ]; then
+              echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $VERSION"
+              exit 1
+            fi
+          elif [ "$EVENT_NAME" = "push" ]; then
+            PREVIOUS_VERSION=""
+            if [ -n "${BEFORE_SHA:-}" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+              PREVIOUS_VERSION="$(git show "$BEFORE_SHA:Cargo.toml" 2>/dev/null | awk -F'"' '/^version = / {print $2; exit}' || true)"
+            fi
+            if [ "$PREVIOUS_VERSION" = "$VERSION" ]; then
+              SHOULD_RELEASE=false
+              echo "Cargo.toml changed but package version stayed $VERSION; no release."
+            else
+              echo "Package version changed ${PREVIOUS_VERSION:-unknown} -> $VERSION; releasing $TAG."
+            fi
+          elif gh release view "$TAG" >/dev/null 2>&1; then
+            SHOULD_RELEASE=false
+            echo "Release $TAG already exists; nothing to do."
           fi
-          echo "Tag $TAG matches Cargo.toml version $VERSION"
+
+          if [ "$SHOULD_RELEASE" = "true" ] && git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            TAG_SHA="$(git rev-list -n 1 "$TAG")"
+            if [ "$TAG_SHA" != "$GITHUB_SHA" ]; then
+              echo "::error::Tag $TAG already points at $TAG_SHA, not $GITHUB_SHA; refusing to move it"
+              exit 1
+            fi
+          fi
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "should_release=$SHOULD_RELEASE" >> "$GITHUB_OUTPUT"
 
       - name: Extract release notes from CHANGELOG.md
+        if: steps.version.outputs.should_release == 'true'
         run: |
           set -euo pipefail
           VERSION="$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)"
@@ -80,21 +125,24 @@ jobs:
             found { print }
           ' CHANGELOG.md > release-notes.md
           if ! grep -q '[^[:space:]]' release-notes.md; then
-            echo "::error::No '## [$VERSION]' section found in CHANGELOG.md — add the release section before tagging"
+            echo "::error::No '## [$VERSION]' section found in CHANGELOG.md — add the release section with the version bump"
             exit 1
           fi
           echo "Release notes for $VERSION:"
           cat release-notes.md
 
       - name: Install Rust toolchain
+        if: steps.version.outputs.should_release == 'true'
         run: rustup toolchain install stable --profile minimal
 
       # A tag must not ship a red tree: the full suite gates the
       # release exactly as it gates master in CI.
       - name: Run full test suite (release)
+        if: steps.version.outputs.should_release == 'true'
         run: cargo test --release
 
       - name: Upload release notes
+        if: steps.version.outputs.should_release == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: release-notes
@@ -102,6 +150,7 @@ jobs:
           if-no-files-found: error
 
   build-linux:
+    if: needs.validate.outputs.should_release == 'true'
     name: build Linux x86_64 (required)
     runs-on: ubuntu-latest
     needs: validate
@@ -131,6 +180,7 @@ jobs:
           if-no-files-found: error
 
   build-windows:
+    if: needs.validate.outputs.should_release == 'true'
     name: build Windows x86_64 (required)
     runs-on: windows-latest
     needs: validate
@@ -165,6 +215,7 @@ jobs:
           if-no-files-found: error
 
   build-macos-arm:
+    if: needs.validate.outputs.should_release == 'true'
     name: build macOS aarch64 (best-effort)
     runs-on: macos-15 # Apple Silicon runner: aarch64 target builds natively
     needs: validate
@@ -195,6 +246,7 @@ jobs:
           if-no-files-found: error
 
   build-linux-arm:
+    if: needs.validate.outputs.should_release == 'true'
     name: build Linux aarch64 (best-effort, cross)
     runs-on: ubuntu-latest
     needs: validate
@@ -238,7 +290,7 @@ jobs:
     needs: [validate, build-linux, build-windows, build-macos-arm, build-linux-arm]
     # Runs even if a best-effort build failed, but only when validation
     # and both required builds (Linux x86_64, Windows x86_64) succeeded.
-    if: always() && needs.validate.result == 'success' && needs.build-linux.result == 'success' && needs.build-windows.result == 'success'
+    if: always() && needs.validate.result == 'success' && needs.validate.outputs.should_release == 'true' && needs.build-linux.result == 'success' && needs.build-windows.result == 'success'
     permissions:
       contents: write # only this job may create/upload the release
     steps:
@@ -272,20 +324,27 @@ jobs:
             fi
           done
 
-      # Idempotent: re-running the workflow for an existing release
-      # re-uploads the artifacts (--clobber) instead of failing;
-      # --verify-tag refuses to create a release for a missing tag.
+      # Idempotent: re-running for an existing release re-uploads the
+      # artifacts (--clobber). A version-bump push creates the tag at
+      # the exact pushed commit; an existing tag is never moved.
       - name: Create or update GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
         run: |
-          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" pcms-* --clobber
-          else
-            gh release create "${GITHUB_REF_NAME}" \
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" pcms-* --clobber
+          elif gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
               --verify-tag \
-              --title "${GITHUB_REF_NAME}" \
+              --title "$RELEASE_TAG" \
+              --notes-file release-notes.md \
+              pcms-*
+          else
+            gh release create "$RELEASE_TAG" \
+              --target "$GITHUB_SHA" \
+              --title "$RELEASE_TAG" \
               --notes-file release-notes.md \
               pcms-*
           fi

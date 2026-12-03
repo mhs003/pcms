@@ -7,6 +7,16 @@ This file records releases of `pcms` from 0.7.0 onward.
 
 ## [Unreleased]
 
+## [0.11.1] — 2026-12-03
+
+### Fixed
+
+- GitHub releases are now created automatically when the Cargo
+  package version is bumped on master. The workflow creates the
+  matching tag at the pushed commit, builds the platform binaries,
+  and publishes them with SHA256 checksum files; tag pushes and
+  manual workflow runs remain available for repairs.
+
 ## [0.11.0] — 2026-12-03
 
 ### Added

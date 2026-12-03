@@ -160,7 +160,7 @@ cargo run -- serve
 
 ## Repo layout
 
-- `Cargo.toml` — crate `pcms` 0.11.0, single binary + library.
+- `Cargo.toml` — crate `pcms` 0.11.1, single binary + library.
 - `src/main.rs` — thin binary; all behaviour lives in the library.
 - `src/lib.rs` — module list, `SERVER_NAME` / `VERSION` constants.
 - `src/config.rs` — `conf.toml` (TOML) loading, defaults, XDG config/state-dir resolution, token generation, the `init` template, in-place token replacement (`rotate_token_in_file`).
@@ -255,8 +255,9 @@ cargo run -- serve
 
 ## Release gate checklist
 
-- No tag without the user's explicit go-ahead. Tagging is the
-  user's call.
+- A Cargo package version bump pushed to master automatically
+  creates the matching tag and GitHub release. Do not create a
+  manual tag for a version that was not bumped in that push.
 - Before any release: full gate green locally (build, test,
   clippy, fmt), CI green on master, `Cargo.toml` version is the
   release version, CHANGELOG.md has a `## [X.Y.Z]` section for it
@@ -264,13 +265,13 @@ cargo run -- serve
   without it), README/ARCHITECTURE/SECURITY/TESTING consistent
   with the code.
 - The release workflow (`.github/workflows/release.yml`) runs on
-  `vX.Y.Z` tags only: validate (tag == Cargo version, changelog
-  section, full test suite), build Linux + Windows x86_64
-  (required) and macOS aarch64 + Linux aarch64 (best-effort),
-  then create-or-update the GitHub release with SHA256 files.
-  Only the release job has `contents: write`.
-- macOS/aarch64 release builds are unproven until the first tag
-  exercises them; say so, do not claim them.
+  master pushes, `vX.Y.Z` tags, and manual dispatch. On master it
+  releases only when the Cargo package version changed from the
+  push's previous commit. It validates the changelog section and
+  full test suite, builds Linux + Windows x86_64 (required) and
+  macOS aarch64 + Linux aarch64 (best-effort), then creates the
+  tag and GitHub release with SHA256 files. Only the release job
+  has `contents: write`.
 
 ## Docs
 
