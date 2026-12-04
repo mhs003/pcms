@@ -48,67 +48,116 @@ pub(crate) enum GatedCommand {
 }
 
 /// Apply `[safety.shell]` to a user-supplied command (`shell_exec` /
-/// `start_process`). Internal commands never pass through here.
+/// `start_process` — both share this gate). Internal commands never
+/// pass through here.
 pub(crate) fn gate_command(command: &str, cfg: &ShellSafetyConfig) -> Result<GatedCommand, String> {
+    if let Some(gated) = gate_mode_shortcut(command, cfg) {
+        return gated;
+    }
+    check_allowed_argv(tokenize(command)?, cfg, cfg!(windows))
+}
+
+/// [`gate_command`] with the platform passed in, so Windows path
+/// handling is unit-testable on any OS. `windows_paths` selects
+/// Windows tokenizing/basename rules (backslash is a path separator,
+/// `.exe` is stripped, names match case-insensitively).
+#[cfg(test)]
+fn gate_command_with(
+    command: &str,
+    cfg: &ShellSafetyConfig,
+    windows_paths: bool,
+) -> Result<GatedCommand, String> {
+    if let Some(gated) = gate_mode_shortcut(command, cfg) {
+        return gated;
+    }
+    check_allowed_argv(tokenize_with(command, windows_paths)?, cfg, windows_paths)
+}
+
+/// The `deny`/`unrestricted` outcomes, shared by both gate entry
+/// points; `None` means allowlist mode still has to tokenize/check.
+fn gate_mode_shortcut(
+    command: &str,
+    cfg: &ShellSafetyConfig,
+) -> Option<Result<GatedCommand, String>> {
     match cfg.mode {
-        ShellMode::Deny => {
-            Err("shell execution is disabled by [safety.shell] mode = \"deny\"".to_string())
-        }
-        ShellMode::Unrestricted => Ok(GatedCommand::Shell(command.to_string())),
-        ShellMode::Allowlist => {
-            let argv = tokenize(command)?;
-            let Some(argv0) = argv.first() else {
-                return Err("empty command".to_string());
-            };
-            let base = command_basename(argv0);
-            let allowed = cfg
-                .allowed_commands
-                .iter()
-                .any(|entry| command_names_equal(&command_basename(entry), &base));
-            if !allowed {
-                return Err(format!(
-                    "command '{base}' is not in [safety.shell] allowed_commands"
-                ));
-            }
-            Ok(GatedCommand::Argv(argv))
-        }
+        ShellMode::Deny => Some(Err(
+            "shell execution is disabled by [safety.shell] mode = \"deny\"".to_string(),
+        )),
+        ShellMode::Unrestricted => Some(Ok(GatedCommand::Shell(command.to_string()))),
+        ShellMode::Allowlist => None,
     }
 }
 
-/// Basename of a command path (`/bin/echo` → `echo`); on Windows a
-/// trailing `.exe` is stripped for matching.
-fn command_basename(command: &str) -> String {
+/// Allowlist check on already-tokenized argv: argv[0]'s basename
+/// must be in `allowed_commands`.
+fn check_allowed_argv(
+    argv: Vec<String>,
+    cfg: &ShellSafetyConfig,
+    windows_paths: bool,
+) -> Result<GatedCommand, String> {
+    let Some(argv0) = argv.first() else {
+        return Err("empty command".to_string());
+    };
+    let base = command_basename_with(argv0, windows_paths);
+    let allowed = cfg.allowed_commands.iter().any(|entry| {
+        command_names_equal(
+            &command_basename_with(entry, windows_paths),
+            &base,
+            windows_paths,
+        )
+    });
+    if !allowed {
+        return Err(format!(
+            "command '{base}' is not in [safety.shell] allowed_commands"
+        ));
+    }
+    Ok(GatedCommand::Argv(argv))
+}
+
+/// Basename of a command path (`/bin/echo` → `echo`,
+/// `C:\Windows\System32\ping.exe` → `ping` in Windows mode,
+/// where a trailing `.exe` is stripped for matching).
+fn command_basename_with(command: &str, windows_paths: bool) -> String {
     let base = command
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(command)
         .to_string();
-    #[cfg(windows)]
-    {
-        if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
-            return base[..base.len() - 4].to_string();
-        }
+    if windows_paths && base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
+        return base[..base.len() - 4].to_string();
     }
     base
 }
 
-fn command_names_equal(a: &str, b: &str) -> bool {
-    #[cfg(windows)]
-    {
+fn command_names_equal(a: &str, b: &str, windows_paths: bool) -> bool {
+    if windows_paths {
         a.eq_ignore_ascii_case(b)
-    }
-    #[cfg(not(windows))]
-    {
+    } else {
         a == b
     }
 }
 
-/// Tokenize a command line for allowlist mode. Single/double quotes and
-/// backslash escapes are honoured; shell metacharacters outside quotes
+/// Tokenize a command line for allowlist mode on this platform.
+/// See [`tokenize_with`].
+pub(crate) fn tokenize(command: &str) -> Result<Vec<String>, String> {
+    tokenize_with(command, cfg!(windows))
+}
+
+/// Tokenize a command line for allowlist mode. Single/double quotes
+/// are honoured; shell metacharacters outside quotes
 /// (`; & | > < \` $ ( ) { } [ ] * ? ~ #` and newlines/control chars)
 /// are rejected — when in doubt, reject. The result is exec'd directly
 /// as argv, never through a shell, so quoted metacharacters are inert.
-pub(crate) fn tokenize(command: &str) -> Result<Vec<String>, String> {
+///
+/// Backslash handling is platform-specific. On Unix it is an escape
+/// character (inside double quotes it escapes only `"`, `\`, `$`,
+/// and `` ` ``). In Windows mode (`windows_paths`) a backslash is a
+/// literal path separator — `C:\Windows\System32\ping.exe`
+/// tokenizes intact — except inside double quotes, where it escapes
+/// only `"` and `\` (so a quoted path ending in a backslash is
+/// written `"C:\dir\"`). Single quotes keep their Unix meaning
+/// in both modes: everything literal until the closing quote.
+fn tokenize_with(command: &str, windows_paths: bool) -> Result<Vec<String>, String> {
     let mut argv: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut started = false;
@@ -137,7 +186,11 @@ pub(crate) fn tokenize(command: &str) -> Result<Vec<String>, String> {
                     match chars.next() {
                         Some('"') => break,
                         Some('\\') => match chars.next() {
-                            Some(escaped @ ('"' | '\\' | '$' | '`')) => current.push(escaped),
+                            // Windows mode: only " and \ are escapes;
+                            // any other backslash is a path separator
+                            // and is kept verbatim (fallthrough below).
+                            Some(escaped @ ('"' | '\\')) => current.push(escaped),
+                            Some(escaped @ ('$' | '`')) if !windows_paths => current.push(escaped),
                             Some(other) => {
                                 current.push('\\');
                                 current.push(other);
@@ -148,6 +201,12 @@ pub(crate) fn tokenize(command: &str) -> Result<Vec<String>, String> {
                         None => return Err("unterminated double quote in command".to_string()),
                     }
                 }
+            }
+            '\\' if windows_paths => {
+                // Windows path separator, never an escape: keep it
+                // (a trailing one is a directory path, not an error).
+                started = true;
+                current.push('\\');
             }
             '\\' => {
                 started = true;
@@ -522,25 +581,70 @@ mod tests {
     }
 
     fn allowlist_cfg() -> ShellSafetyConfig {
-        ShellSafetyConfig::default()
+        // Explicit list, not the platform default: the Windows
+        // default set has no `echo` (not a Windows executable).
+        ShellSafetyConfig {
+            mode: ShellMode::Allowlist,
+            allowed_commands: vec!["echo".to_string()],
+        }
     }
 
     #[test]
     fn tokenize_quotes_and_escapes() {
+        // Unix mode (windows_paths = false): backslash is an escape.
+        let unix = |cmd: &str| tokenize_with(cmd, false);
         assert_eq!(
-            tokenize("echo hello world").unwrap(),
+            unix("echo hello world").unwrap(),
             vec!["echo", "hello", "world"]
         );
         assert_eq!(
-            tokenize("grep -r 'a;b|c' \"x $y\"").unwrap(),
+            unix("grep -r 'a;b|c' \"x $y\"").unwrap(),
             vec!["grep", "-r", "a;b|c", "x $y"]
         );
-        assert_eq!(tokenize("echo a\\ b").unwrap(), vec!["echo", "a b"]);
-        assert_eq!(tokenize("echo '' \"\"").unwrap(), vec!["echo", "", ""]);
-        assert_eq!(tokenize("  ls   -la  ").unwrap(), vec!["ls", "-la"]);
-        assert!(tokenize("echo 'unterminated").is_err());
-        assert!(tokenize("echo \"unterminated").is_err());
-        assert!(tokenize("echo trailing\\").is_err());
+        assert_eq!(unix("echo a\\ b").unwrap(), vec!["echo", "a b"]);
+        assert_eq!(unix("echo '' \"\"").unwrap(), vec!["echo", "", ""]);
+        assert_eq!(unix("  ls   -la  ").unwrap(), vec!["ls", "-la"]);
+        assert!(unix("echo 'unterminated").is_err());
+        assert!(unix("echo \"unterminated").is_err());
+        assert!(unix("echo trailing\\").is_err());
+    }
+
+    #[test]
+    fn tokenize_windows_paths_keep_backslashes() {
+        // Windows mode: backslash is a path separator, never an
+        // escape outside double quotes.
+        let win = |cmd: &str| tokenize_with(cmd, true);
+        assert_eq!(
+            win(r"C:\Windows\System32\ping.exe -n 1 127.0.0.1").unwrap(),
+            vec![r"C:\Windows\System32\ping.exe", "-n", "1", "127.0.0.1"]
+        );
+        // Quoted path with spaces.
+        assert_eq!(
+            win(r#""C:\Program Files\Tools\ping.exe" -n 1"#).unwrap(),
+            vec![r"C:\Program Files\Tools\ping.exe", "-n", "1"]
+        );
+        // Backslash path arguments stay intact.
+        assert_eq!(
+            win(r"findstr hello C:\a\b.txt").unwrap(),
+            vec!["findstr", "hello", r"C:\a\b.txt"]
+        );
+        // Trailing backslash is a directory path, not an error.
+        assert_eq!(win(r"tree C:\dir\").unwrap(), vec!["tree", r"C:\dir\"]);
+        // Inside double quotes only \" and \\ escape; \W etc. are
+        // kept verbatim, and a quoted trailing backslash is doubled.
+        assert_eq!(
+            win(r#""C:\Windows\ping.exe""#).unwrap(),
+            vec![r"C:\Windows\ping.exe"]
+        );
+        assert_eq!(win(r#""C:\dir\\""#).unwrap(), vec![r"C:\dir\"]);
+        assert_eq!(win(r#"echo "a\"b""#).unwrap(), vec!["echo", r#"a"b"#]);
+        // Single quotes keep their literal meaning.
+        assert_eq!(
+            win(r"findstr 'a;b' C:\a.txt").unwrap(),
+            vec!["findstr", "a;b", r"C:\a.txt"]
+        );
+        assert!(win("echo 'unterminated").is_err());
+        assert!(win("echo \"unterminated").is_err());
     }
 
     #[test]
@@ -560,8 +664,55 @@ mod tests {
             "(echo hi)",
             "echo {a,b}",
         ] {
-            assert!(tokenize(cmd).is_err(), "{cmd:?} should be rejected");
+            assert!(
+                tokenize_with(cmd, false).is_err(),
+                "{cmd:?} should be rejected (unix)"
+            );
+            assert!(
+                tokenize_with(cmd, true).is_err(),
+                "{cmd:?} should be rejected (windows)"
+            );
         }
+        // Windows paths do not smuggle metacharacters past the gate.
+        for cmd in [
+            r"C:\Windows\System32\ping.exe -n 1 127.0.0.1 & calc",
+            r"ping 127.0.0.1 | findstr Reply",
+            r"findstr x C:\a.txt > C:\b.txt",
+            "ping $(hostname)",
+        ] {
+            assert!(
+                tokenize_with(cmd, true).is_err(),
+                "{cmd:?} should be rejected (windows)"
+            );
+        }
+    }
+
+    #[test]
+    fn gate_windows_full_path_basename_match() {
+        let cfg = ShellSafetyConfig {
+            mode: ShellMode::Allowlist,
+            allowed_commands: vec!["ping".to_string(), "findstr".to_string()],
+        };
+        // Full .exe path matches by basename (case-insensitive).
+        assert_eq!(
+            gate_command_with(r"C:\Windows\System32\ping.exe -n 1 127.0.0.1", &cfg, true).unwrap(),
+            GatedCommand::Argv(vec![
+                r"C:\Windows\System32\ping.exe".to_string(),
+                "-n".to_string(),
+                "1".to_string(),
+                "127.0.0.1".to_string(),
+            ])
+        );
+        assert!(gate_command_with(r"C:\Windows\System32\PING.EXE -n 1", &cfg, true).is_ok());
+        assert!(gate_command_with(r#""C:\Program Files\Tools\ping.exe" -n 1"#, &cfg, true).is_ok());
+        assert_eq!(
+            command_basename_with(r"C:\Windows\System32\ping.exe", true),
+            "ping"
+        );
+        // Non-listed Windows programs and cmd built-ins stay rejected.
+        assert!(gate_command_with("notepad C:\\a.txt", &cfg, true).is_err());
+        assert!(gate_command_with("cmd /C dir", &cfg, true).is_err());
+        assert!(gate_command_with("echo hi", &cfg, true).is_err());
     }
 
     #[test]

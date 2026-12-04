@@ -1277,13 +1277,35 @@ async fn download_ssrf_blocked_by_default() {
 
 #[tokio::test]
 async fn shell_allowlist_default_gates_commands() {
-    // Default config: allowlist mode.
+    // Default config: allowlist mode. The default list is
+    // platform-native (Unix tools vs Windows System32 .exe tools),
+    // so the allowed-command probe differs per platform.
     let mut s = Server::spawn_raw(&[]);
     s.wait_health().await;
     // Allowed command works.
-    let r = s.call("shell_exec", json!({"command": "echo hello"})).await;
-    assert_eq!(sc(&r)["stdout"], "hello\n", "echo: {r}");
-    assert_eq!(sc(&r)["exit_code"], 0);
+    #[cfg(not(windows))]
+    {
+        let r = s.call("shell_exec", json!({"command": "echo hello"})).await;
+        assert_eq!(sc(&r)["stdout"], "hello\n", "echo: {r}");
+        assert_eq!(sc(&r)["exit_code"], 0);
+    }
+    #[cfg(windows)]
+    {
+        let r = s.call("shell_exec", json!({"command": "hostname"})).await;
+        assert_eq!(sc(&r)["exit_code"], 0, "hostname: {r}");
+        assert!(!sc(&r)["stdout"].as_str().unwrap_or("").is_empty());
+        // Full .exe path matches by basename; backslashes survive.
+        let r = s
+            .call(
+                "shell_exec",
+                json!({"command": r"C:\Windows\System32\hostname.exe"}),
+            )
+            .await;
+        assert_eq!(sc(&r)["exit_code"], 0, "hostname.exe path: {r}");
+        // cmd.exe built-ins are not executables and are not defaulted.
+        let r = s.call("shell_exec", json!({"command": "echo hello"})).await;
+        assert!(sc(&r)["error"].as_str().is_some(), "echo builtin: {r}");
+    }
     // Pipe / metacharacters rejected.
     for cmd in ["echo hi | cat", "echo hi; echo bye", "echo $(id)"] {
         let r = s.call("shell_exec", json!({"command": cmd})).await;
@@ -1302,8 +1324,12 @@ async fn shell_allowlist_default_gates_commands() {
         sc(&r)["error"].as_str().is_some(),
         "start_process pipe: {r}"
     );
-    let r = s.call("start_process", json!({"command": "sleep 1"})).await;
-    assert!(sc(&r)["pid"].as_u64().is_some(), "start_process sleep: {r}");
+    #[cfg(not(windows))]
+    let start_cmd = "sleep 1";
+    #[cfg(windows)]
+    let start_cmd = "ping -n 2 127.0.0.1";
+    let r = s.call("start_process", json!({"command": start_cmd})).await;
+    assert!(sc(&r)["pid"].as_u64().is_some(), "start_process: {r}");
 }
 
 #[tokio::test]

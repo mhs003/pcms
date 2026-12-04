@@ -4,7 +4,7 @@
 
 It serves Streamable HTTP at `/mcp`, requires a bearer token for every MCP request, and exposes an unauthenticated `/health` endpoint for local checks.
 
-Current version: **0.13.1**
+Current version: **0.14.0**
 
 ## Features
 
@@ -99,7 +99,7 @@ curl http://127.0.0.1:8765/health
 Expected health response:
 
 ```json
-{"server":"pcms","status":"ok","version":"0.13.1"}
+{"server":"pcms","status":"ok","version":"0.14.0"}
 ```
 
 Stop it with:
@@ -302,10 +302,12 @@ Recommended setup:
 
 Default mode is `allowlist`. Commands run directly without a shell, shell metacharacters are rejected, and the command name must be in `allowed_commands`.
 
+The default `allowed_commands` are platform-native. On Unix they are a read-mostly set of Unix tools (`ls`, `cat`, `grep`, `echo`, `hostname`, `ping`, ...). On Windows they are native `System32` executables: `hostname`, `whoami`, `systeminfo`, `tasklist`, `quser`, `driverquery`, `getmac`, `ipconfig`, `netstat`, `ping`, `where`, `findstr`, `find`, `sort`, `fc`, `tree`. Unix names do not work on Windows — most have no `.exe`, and `echo`, `dir`, `type`, `copy`, `del`, and `ver` are `cmd.exe` built-ins, not executables, so allowlist mode cannot run them. Windows `find`/`sort` are `find.exe`/`sort.exe`, whose syntax differs from the Unix tools. Shells (`cmd`, `powershell`), GUI apps (`notepad`), mutating tools (`taskkill`, `robocopy`, `xcopy`), interactive pagers (`more`), and network fetchers (`curl`) are deliberately not defaulted on either platform. Full paths match by basename — `C:\Windows\System32\ping.exe` matches `ping` on Windows; quote paths containing spaces. An explicit `allowed_commands` in your `conf.toml` always overrides the default and is unaffected by platform default changes.
+
 ```toml
 [safety.shell]
 mode = "allowlist"
-allowed_commands = ["ls", "cat", "echo"]
+allowed_commands = ["ls", "cat", "echo"]  # Unix example; on Windows use e.g. ["hostname", "whoami", "ping"]
 ```
 
 Other modes:

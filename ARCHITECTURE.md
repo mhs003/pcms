@@ -1,6 +1,6 @@
 # ARCHITECTURE.md
 
-Design record for `pcms` 0.13.1: two Rust binaries from one crate.
+Design record for `pcms` 0.14.0: two Rust binaries from one crate.
 `pcms` is the CLI/server that exposes one PC's capabilities — shell,
 filesystem, background processes, system stats, screenshots, UI
 control, and file transfer — as 24 MCP tools over streamable HTTP,
@@ -31,7 +31,7 @@ Dependency direction: `main` → `cli` → `server` → `mcp` → `tools` →
 | Module | Owns | Must NOT depend on |
 |---|---|---|
 | `main` | Binary entry point only; calls `cli::run_cli` | Anything except `cli` |
-| `lib` | Module list; `SERVER_NAME` (`pcms`) and `VERSION` (`0.13.1`) constants | — |
+| `lib` | Module list; `SERVER_NAME` (`pcms`) and `VERSION` (`0.14.0`) constants | — |
 | `config` | `conf.toml` (TOML) loading, defaults, platform config/state-dir resolution (`dirs` crate), token generation, the `init` template, in-place token replacement (`rotate_token_in_file`); `config_path()` / `procs_file()` / `log_file()` paths | `server`, `cli`, `tools` |
 | `auth` | Pure auth decision: bearer-token check, Host allowlist, `/health` exemption | Everything (pure function over path + headers + token + allowlist) |
 | `redact` | Sanitiser: home → `~`, server dir (state dir) → `<server-dir>`, token → `<token>`, 500-char cap; also the live token store (`token()` / `set_token()`, swapped on SIGHUP) | Everything |
@@ -124,7 +124,7 @@ Wire contract (as implemented in `mcp.rs`):
 
 - `initialize` echoes the client's `protocolVersion` when present,
   else `2024-11-05`; capabilities are `{"tools": {}}`; `serverInfo`
-  is `{name: "pcms", version: "0.13.1"}`.
+  is `{name: "pcms", version: "0.14.0"}`.
 - `tools/list` returns the 24 tool definitions from `tools/mod.rs`.
 - `tools/call` validates required arguments first: unknown tool →
   `-32602 Unknown tool: <name>`; missing/invalid required argument →
@@ -440,16 +440,23 @@ general sandbox or per-tool permission model beyond these controls.
 What the server does protect:
 
 - **Shell allowlist (default):** `[safety.shell] mode = "allowlist"`
-  tokenizes `shell_exec` / `start_process` commands (quotes/escapes
-  honoured), rejects shell metacharacters outside quotes, requires
-  argv[0]'s basename in `allowed_commands` (default read-mostly list;
-  no curl/wget, interpreters/shells, or git), and execs argv directly
-  with the same timeout/output-cap/tree-kill machinery. `deny` fails
-  both tools; `unrestricted` is the old full-shell behaviour.
-  Internal screenshot capture bypasses the user gate via direct argv
-  exec. On Windows allowlist mode also execs argv directly (no
-  `cmd.exe`), matching basenames case-insensitively with `.exe`
-  stripped.
+  tokenizes `shell_exec` / `start_process` commands (quotes honoured;
+  backslash is an escape on Unix but a literal path separator on
+  Windows, escaping only `"` and `\` inside double quotes), rejects
+  shell metacharacters outside quotes, requires argv[0]'s basename
+  in `allowed_commands`, and execs argv directly with the same
+  timeout/output-cap/tree-kill machinery. `deny` fails both tools;
+  `unrestricted` is the old full-shell behaviour. Internal screenshot
+  capture bypasses the user gate via direct argv exec. The default
+  `allowed_commands` are platform-native (`default_allowed_commands`
+  in `config`): a read-mostly Unix tool list on Unix, and on Windows
+  only native `System32` executables (`hostname`, `whoami`, `systeminfo`, `tasklist`, `quser`, `driverquery`, `getmac`, `ipconfig`, `netstat`, `ping`, `where`, `findstr`, `find`, `sort`, `fc`, `tree`) — Unix names and
+  `cmd.exe` built-ins (`echo`/`dir`/`type`/`copy`/`del`/`ver`) are
+  not executables and cannot run in allowlist mode there. On Windows
+  basenames match case-insensitively with `.exe` stripped, so
+  `C:\Windows\System32\ping.exe` matches `ping`. An explicit
+  `allowed_commands` in `conf.toml` overrides the default on both
+  platforms.
 - **Tool gating (`safety` module):** `[safety.tools]` deny > allow >
   `[safety] read_only` (read tools: `read_file`, `list_directory`,
   `system_info`, `get_process_output`, `search_files`, `file_stat`,
@@ -537,7 +544,7 @@ What the server does protect:
   directly to the public internet.
 - **`/health` is unauthenticated by design:** it answers liveness
   only (`{"status": "ok", "server": "pcms", "version":
-  "0.13.1"}`) and reveals nothing else.
+  "0.14.0"}`) and reveals nothing else.
 - **Logging discipline:** `server.log` rotates at 10 MiB × 5 backups
   and never contains the token (redaction); command text is logged
   raw, truncated to 200 chars — never put a secret in a command.
@@ -566,9 +573,16 @@ What the server deliberately does NOT protect against:
 - **Shell allowlist is the default, with a read-mostly list.**
   `mode = "allowlist"` tokenizes and execs directly; the default
   `allowed_commands` excludes network fetchers (SSRF bypass),
-  interpreters/shells, and git (hook/config code execution).
-  `unrestricted` (full shell, root-equivalent token) and `deny`
-  are explicit opt-ins.
+  interpreters/shells, and git (hook/config code execution). The
+  defaults are platform-native: shipping the Unix list on Windows
+  made allowlist mode effectively broken there (no such `.exe`s,
+  `cmd.exe` built-ins are not executables, and the tokenizer ate
+  backslashes in paths), so Windows defaults to native `System32`
+  tools and Windows tokenizing treats backslash as a path
+  separator. GUI apps (`notepad`), mutating tools (`taskkill`,
+  `robocopy`, `xcopy`, `route`, `arp`), and interactive pagers
+  (`more`) stay excluded. `unrestricted` (full shell,
+  root-equivalent token) and `deny` are explicit opt-ins.
 - **Safety config structure:** one `[safety]` umbrella in
   `conf.toml` (`read_only` plus `network`, `download`, `shell`,
   `kill`, `process`, `tools`, `paths`, `audit` sub-tables),

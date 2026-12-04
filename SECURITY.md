@@ -18,9 +18,10 @@ it anywhere.
   as the server user). It is an explicit opt-in, never the default.
   `mode = "deny"` disables the shell tools entirely.
 - **The default shell allowlist is not a sandbox.** Allowlisted
-  commands such as `cp`, `mv`, or `find` can still touch user
-  files, and shell argv paths are not path-checked (only an
-  explicit `working_dir` is). For a hard boundary combine
+  commands such as `cp`, `mv`, or `find` on Unix (or `ipconfig` /
+  `sort` on Windows, which have mutating options) can still touch
+  user files and system state, and shell argv paths are not
+  path-checked (only an explicit `working_dir` is). For a hard boundary combine
   `[safety] read_only`, `[safety.tools]` deny lists,
   `[safety.paths]` roots, or shell `deny`.
 - **Network posture:** the server speaks plain HTTP with no TLS.
@@ -50,9 +51,15 @@ it anywhere.
 
 - **Shell allowlist by default:** commands are tokenized, shell
   metacharacters outside quotes are rejected, argv[0]'s basename
-  must be in `[safety.shell] allowed_commands` (a read-mostly
-  default list; no curl/wget, interpreters/shells, or git), and
-  argv is exec'd directly.
+  must be in `[safety.shell] allowed_commands`, and argv is exec'd
+  directly. The default list is platform-native and read-mostly:
+  Unix tools on Unix, native `System32` executables on Windows
+  (Unix names and `cmd.exe` built-ins such as `echo`/`dir`/`type`
+  are not executables and cannot run in allowlist mode on Windows;
+  full paths match by basename). No curl/wget, interpreters/shells,
+  GUI apps, or mutating tools (`taskkill`, `robocopy`) are
+  defaulted. `unrestricted` remains an explicit, root-equivalent
+  opt-in.
 - **SSRF guard on `download_file`:** http/https only, no URL
   credentials, optional `[safety.download] allowed_hosts`, and
   every resolved address must be public (loopback, private,

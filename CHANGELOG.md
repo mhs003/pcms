@@ -7,6 +7,38 @@ This file records releases of `pcms` from 0.7.0 onward.
 
 ## [Unreleased]
 
+## [0.14.0] — 2026-12-04
+
+### Changed
+
+- The default `[safety.shell] allowed_commands` are now
+  platform-native. On Windows the default is native `System32`
+  executables only: `hostname`, `whoami`, `systeminfo`, `tasklist`, `quser`, `driverquery`, `getmac`, `ipconfig`, `netstat`, `ping`, `where`, `findstr`, `find`, `sort`, `fc`, `tree`. Previously the Unix list was used on
+  Windows too, where most names have no `.exe` and `echo`/`dir`/
+  `type`/`copy`/`del`/`ver` are `cmd.exe` built-ins, not
+  executables, so allowlist mode was effectively broken there.
+  Shells (`cmd`, `powershell`), GUI apps (`notepad`), mutating
+  tools (`taskkill`, `robocopy`, `xcopy`), interactive pagers
+  (`more`), and network fetchers (`curl`) are deliberately not
+  defaulted. Windows `find`/`sort` are `find.exe`/`sort.exe`, whose
+  syntax differs from the Unix tools. The Unix default list is
+  unchanged, and an explicit `allowed_commands` in an existing
+  `conf.toml` is unaffected — only the defaults changed. The
+  generated `conf.toml` template and the Agent Skill bundle now show
+  the current platform's names. `unrestricted` remains an explicit,
+  root-equivalent opt-in.
+
+### Fixed
+
+- Allowlist tokenizing on Windows no longer eats backslashes:
+  `C:\Windows\System32\ping.exe` tokenizes intact and matches
+  `ping` by basename (case-insensitive, `.exe` stripped), quoted
+  paths with spaces work, and backslash path arguments are kept
+  verbatim. Inside double quotes on Windows a backslash escapes
+  only `"` and `\`. Shell metacharacters outside quotes are still
+  rejected, and Unix escape semantics are unchanged. This applies
+  to both `shell_exec` and `start_process`, which share the gate.
+
 ## [0.13.1] — 2026-12-04
 
 ### Fixed

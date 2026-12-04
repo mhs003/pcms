@@ -94,6 +94,27 @@ fn shell_mode(mode: ShellMode) -> &'static str {
     }
 }
 
+/// Allowlist-mode guidance for the skill bundle. Pure (platform
+/// passed in) so the Windows wording is unit-testable anywhere.
+fn allowlist_guidance(allowed_commands: &[String], windows: bool) -> String {
+    let mut guidance = format!(
+        "Shell mode is `allowlist`: commands run directly without a shell, \
+         metacharacters such as pipes, redirects, `;`, and command substitution are \
+         rejected, and the command basename must be in this list: {}.",
+        code_list(allowed_commands)
+    );
+    if windows {
+        guidance.push_str(
+            " On Windows the defaults are native System32 `.exe` tools; Unix names \
+             and `cmd.exe` built-ins (`echo`, `dir`, `type`, `copy`, `del`, `ver`) \
+             are not executables and cannot run in allowlist mode. Full paths match \
+             by basename, e.g. `C:\\Windows\\System32\\ping.exe` matches `ping`; \
+             quote paths containing spaces.",
+        );
+    }
+    guidance
+}
+
 fn visible_tools(safety: &SafetyConfig) -> Vec<&'static str> {
     crate::TOOL_NAMES
         .iter()
@@ -121,14 +142,12 @@ pub fn render_skill_markdown(config: Option<&Config>) -> String {
         "not created yet; values below are defaults"
     };
     let shell_guidance = match ctx.safety.shell.mode {
-        ShellMode::Allowlist => format!(
-            "Shell mode is `allowlist`: commands run directly without a shell, \
-             metacharacters such as pipes, redirects, `;`, and command substitution are \
-             rejected, and the command basename must be in this list: {}.",
-            code_list(&ctx.safety.shell.allowed_commands)
-        ),
+        ShellMode::Allowlist => {
+            allowlist_guidance(&ctx.safety.shell.allowed_commands, cfg!(windows))
+        }
         ShellMode::Unrestricted => {
-            "Shell mode is `unrestricted`: `shell_exec` and `start_process` run through the \
+            "Shell mode is `unrestricted` (explicit opt-in, root-equivalent for anyone \
+             holding the token): `shell_exec` and `start_process` run through the \
              platform shell. Treat every command as a direct change to this machine and keep \
              it narrow, bounded, and reversible where possible."
                 .to_string()
@@ -138,6 +157,12 @@ pub fn render_skill_markdown(config: Option<&Config>) -> String {
              dedicated file, process, system, and desktop tools instead."
                 .to_string()
         }
+    };
+
+    let example_allowed_commands = if cfg!(windows) {
+        r#"["hostname", "whoami", "ping"]"#
+    } else {
+        r#"["ls", "cat", "echo"]"#
     };
 
     format!(
@@ -231,7 +256,7 @@ read_only = false
 
 [safety.shell]
 mode = "allowlist"
-allowed_commands = ["ls", "cat", "echo"]
+allowed_commands = {example_allowed_commands}
 
 [safety.tools]
 allow = []
@@ -357,6 +382,21 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("get_agent_skills"));
+    }
+
+    #[test]
+    fn allowlist_guidance_names_windows_native_defaults() {
+        let allowed = vec!["hostname".to_string(), "ping".to_string()];
+        let windows = allowlist_guidance(&allowed, true);
+        assert!(windows.contains("native System32"), "{windows}");
+        assert!(windows.contains("built-ins"), "{windows}");
+        assert!(
+            windows.contains(r"C:\Windows\System32\ping.exe"),
+            "{windows}"
+        );
+        let unix = allowlist_guidance(&allowed, false);
+        assert!(!unix.contains("System32"), "{unix}");
+        assert!(unix.contains("`hostname`, `ping`"), "{unix}");
     }
 
     #[test]

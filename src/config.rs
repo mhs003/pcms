@@ -185,16 +185,59 @@ pub enum ShellMode {
     Deny,
 }
 
-/// Default `[safety.shell] allowed_commands`: a generous read-mostly
-/// set. Deliberately excludes network fetchers (curl/wget — SSRF
-/// bypass), interpreters and shells (sh/bash/python/perl/ruby/node),
-/// and git (hooks/config can execute code).
+/// Default `[safety.shell] allowed_commands` on Unix: a generous
+/// read-mostly set. Deliberately excludes network fetchers (curl/wget
+/// — SSRF bypass), interpreters and shells (sh/bash/python/perl/ruby/
+/// node), and git (hooks/config can execute code).
 pub const DEFAULT_ALLOWED_COMMANDS: &[&str] = &[
     "ls", "cat", "head", "tail", "grep", "rg", "find", "echo", "pwd", "whoami", "date", "df", "du",
     "ps", "uname", "hostname", "wc", "sort", "uniq", "cut", "tr", "stat", "file", "which", "mkdir",
     "touch", "cp", "mv", "seq", "sleep", "true", "false", "test", "basename", "dirname",
     "realpath", "readlink", "id", "uptime", "free", "lsblk", "ip", "ping",
 ];
+
+/// Default `[safety.shell] allowed_commands` on Windows: native
+/// `System32` executables only, read-mostly. The Unix names above do
+/// not work on Windows — most have no `.exe`, and `echo`/`dir`/`type`/
+/// `copy`/`del`/`ver` are `cmd.exe` built-ins, not executables, so
+/// allowlist mode (which execs argv directly, no shell) cannot run
+/// them. Deliberately excluded: shells and interpreters (`cmd`,
+/// `powershell`), GUI apps (`notepad` — `shell_exec` would wait on
+/// the window), mutating/destructive tools (`taskkill`, `robocopy`,
+/// `xcopy`, `route`, `arp`), interactive pagers (`more`), and network
+/// fetchers (`curl` — SSRF bypass). `find`/`sort` are the Windows
+/// `find.exe`/`sort.exe`: real executables, but their syntax differs
+/// from the Unix tools of the same name.
+pub const WINDOWS_DEFAULT_ALLOWED_COMMANDS: &[&str] = &[
+    "hostname",
+    "whoami",
+    "systeminfo",
+    "tasklist",
+    "quser",
+    "driverquery",
+    "getmac",
+    "ipconfig",
+    "netstat",
+    "ping",
+    "where",
+    "findstr",
+    "find",
+    "sort",
+    "fc",
+    "tree",
+];
+
+/// The default `[safety.shell] allowed_commands` for a platform.
+/// Pure (platform passed in) so both sets are unit-testable anywhere;
+/// the running server passes `cfg!(windows)`. An explicit
+/// `allowed_commands` in `conf.toml` always overrides this default.
+pub fn default_allowed_commands(windows: bool) -> &'static [&'static str] {
+    if windows {
+        WINDOWS_DEFAULT_ALLOWED_COMMANDS
+    } else {
+        DEFAULT_ALLOWED_COMMANDS
+    }
+}
 
 /// `[safety.shell]`: shell execution controls.
 #[derive(Debug, Clone, Deserialize)]
@@ -210,7 +253,7 @@ impl Default for ShellSafetyConfig {
     fn default() -> Self {
         Self {
             mode: ShellMode::Allowlist,
-            allowed_commands: DEFAULT_ALLOWED_COMMANDS
+            allowed_commands: default_allowed_commands(cfg!(windows))
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
@@ -420,6 +463,13 @@ pub fn generate_token() -> String {
 /// at its default, commented out, except `token`, which holds the
 /// freshly generated token. It must parse back to the defaults.
 pub fn default_conf_toml(token: &str) -> String {
+    // The commented example shows this platform's default list, so a
+    // Windows template never suggests Unix names that cannot run there.
+    let allowed_commands = default_allowed_commands(cfg!(windows))
+        .iter()
+        .map(|c| format!("\"{c}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
         r#"# pcms configuration file.
 # Location: the pcms config dir (Linux: $XDG_CONFIG_HOME/pcms or
@@ -484,6 +534,11 @@ token = "{token}"
 # Shell execution for shell_exec / start_process. Default "allowlist":
 # no shell, metacharacters (pipes, redirects, ;, $(), ...) rejected,
 # argv[0] must be in allowed_commands, exec'd directly.
+# The default allowed_commands are platform-native: Unix tools on
+# Unix, System32 .exe tools on Windows (Unix names and cmd.exe
+# built-ins like echo/dir/type are not executables and cannot run
+# in allowlist mode on Windows). Full paths match by basename, e.g.
+# C:\Windows\System32\ping.exe matches "ping" on Windows.
 # "unrestricted" = full sh -c / cmd.exe /C (root-equivalent opt-in).
 # "deny" = shell tools always fail.
 # kill_process may only kill jobs started via start_process (verified
@@ -530,7 +585,7 @@ token = "{token}"
 #
 # [safety.shell]
 # mode = "allowlist"
-# allowed_commands = ["ls", "cat", "head", "tail", "grep", "rg", "find", "echo", "pwd", "whoami", "date", "df", "du", "ps", "uname", "hostname", "wc", "sort", "uniq", "cut", "tr", "stat", "file", "which", "mkdir", "touch", "cp", "mv", "seq", "sleep", "true", "false", "test", "basename", "dirname", "realpath", "readlink", "id", "uptime", "free", "lsblk", "ip", "ping"]
+# allowed_commands = [{allowed_commands}]
 "#
     )
 }
@@ -1246,12 +1301,14 @@ mod tests {
         assert!(cfg.safety.download.allowed_hosts.is_empty());
         assert!(!cfg.safety.kill.allow_untracked);
         assert_eq!(cfg.safety.shell.mode, ShellMode::Allowlist);
+        // `hostname` is in both platform default sets; `echo` is not
+        // a Windows executable, so it is Unix-default only.
         assert!(cfg
             .safety
             .shell
             .allowed_commands
             .iter()
-            .any(|c| c == "echo"));
+            .any(|c| c == "hostname"));
         assert!(!cfg
             .safety
             .shell
@@ -1262,6 +1319,41 @@ mod tests {
         assert_eq!(cfg.procs_file(), dir.join("state").join("procs.json"));
         assert_eq!(cfg.log_file(), dir.join("state").join("server.log"));
         let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_allowed_commands_are_platform_native() {
+        let windows = default_allowed_commands(true);
+        for expected in ["hostname", "whoami", "ping", "findstr", "where", "tasklist"] {
+            assert!(windows.contains(&expected), "windows default: {expected}");
+        }
+        // Unix names and cmd.exe built-ins are not Windows executables;
+        // shells/GUI apps/mutating tools stay excluded.
+        for excluded in [
+            "ls",
+            "cat",
+            "echo",
+            "dir",
+            "type",
+            "cmd",
+            "powershell",
+            "notepad",
+            "taskkill",
+            "robocopy",
+            "xcopy",
+            "curl",
+        ] {
+            assert!(!windows.contains(&excluded), "windows default: {excluded}");
+        }
+        // The Unix set is unchanged.
+        let unix = default_allowed_commands(false);
+        assert_eq!(unix, DEFAULT_ALLOWED_COMMANDS);
+        for expected in ["ls", "cat", "echo", "grep", "hostname", "ping"] {
+            assert!(unix.contains(&expected), "unix default: {expected}");
+        }
+        for excluded in ["cmd", "powershell", "notepad", "curl", "sh"] {
+            assert!(!unix.contains(&excluded), "unix default: {excluded}");
+        }
     }
 
     #[test]

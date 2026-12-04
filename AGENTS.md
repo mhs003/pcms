@@ -160,7 +160,7 @@ cargo run -- serve
 
 ## Repo layout
 
-- `Cargo.toml` — crate `pcms` 0.13.1, two binaries (`pcms`, `pcms-gui`) + library.
+- `Cargo.toml` — crate `pcms` 0.14.0, two binaries (`pcms`, `pcms-gui`) + library.
 - `src/main.rs` — thin `pcms` CLI/server binary; behaviour lives in the library.
 - `src/bin/pcms-gui.rs` — thin `pcms-gui` binary; running it opens the GPUI manager window. The GUI is never a `pcms` subcommand.
 - `install.sh` / `install.bat` — user-space installers that download the latest GitHub release, verify checksums, and install both binaries.
