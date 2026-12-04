@@ -54,7 +54,7 @@ impl SkillContext {
             config_loaded: false,
             config_path: config_dir.join(crate::config::CONFIG_FILE_NAME),
             state_dir: crate::config::state_dir(&home),
-            host: "0.0.0.0".to_string(),
+            host: "127.0.0.1".to_string(),
             port: 8765,
             safety: SafetyConfig::default(),
             max_shell_timeout: 600,
@@ -271,7 +271,7 @@ Configuration rules:
 
 - Run `pcms init` to create the config with a fresh token. It refuses to overwrite an existing config.
 - Restart pcms after changing settings other than the token: `pcms restart`.
-- Prefer binding to `127.0.0.1` and reaching pcms through a trusted tunnel, VPN, or private network.
+- The default bind is `127.0.0.1` (loopback only). Keep it and reach pcms through a trusted tunnel, VPN, or private network; `host = "0.0.0.0"` (all interfaces, LAN-reachable) is an explicit opt-in for networks you control only.
 - Tool deny rules win over allow rules. Denied tools are hidden from `tools/list` and fail like unknown tools.
 - Read-only mode exposes read-class tools unless an explicit tool allow list says otherwise.
 - `unrestricted` shell mode is root-equivalent for anyone holding the token. Enable it only when that access level is intended.
@@ -283,11 +283,11 @@ Configuration rules:
 - `pcms start` starts the server in the background.
 - `pcms status` reports whether the server is running and prints the safety posture.
 - `pcms logs` prints recent logs and follows new output.
-- `pcms stop` stops the running server.
-- `pcms restart` stops, then starts.
+- `pcms stop` stops the running server. If a server is responding but this CLI cannot identify it as its own (no verified pid file for this config/state home), `stop` refuses with exit 1 rather than killing by port; stop it from where it was started, or re-run with the same `XDG_CONFIG_HOME`/`XDG_STATE_HOME` it was started with.
+- `pcms restart` stops, then starts. In that same unidentified-server state it refuses (exit 1) before starting a second instance.
 - `pcms serve` runs in the foreground.
 - `pcms rotate-token` replaces the token, reloads it, verifies the old token is rejected, and prints the new token once.
-- `pcms enable --now` enables start-on-login and starts now.
+- `pcms enable --now` enables start-on-login and starts now. On Windows, registering the Task Scheduler task may require an elevated terminal (Run as administrator); a `schtasks` "Access is denied" failure means no login service was installed.
 - `pcms disable` stops and disables start-on-login.
 - `pcms skills` prints this skill. Use `pcms skills --json` for the machine-readable bundle or `pcms skills --output <directory>` to write `pcms/SKILL.md` under that directory.
 

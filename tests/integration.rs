@@ -1768,6 +1768,78 @@ async fn cli_start_status_stop_cycle() {
     let _ = std::fs::remove_dir_all(&state_home);
 }
 
+#[tokio::test]
+async fn cli_stop_restart_refuse_unidentified_responding_server() {
+    // A server started under one XDG home, addressed from another:
+    // /health responds, but no pid file / verified PID exists for the
+    // second home. stop/restart must refuse (exit 1) without killing
+    // by port or starting a second instance; status reports it with
+    // config/state context. The original server keeps running.
+    let mut s = Server::spawn_raw(&[]);
+    s.wait_health().await;
+    let config_home = unique_dir("foreign-xdg-config");
+    let state_home = unique_dir("foreign-xdg-state");
+    let config_dir = config_home.join("pcms");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(state_home.join("pcms")).unwrap();
+    let conf_path = config_dir.join("conf.toml");
+    std::fs::write(
+        &conf_path,
+        format!(
+            "token = \"{}\"\nhost = \"127.0.0.1\"\nport = {}\n",
+            s.token, s.port
+        ),
+    )
+    .unwrap();
+    let env = cli_env(&config_home, &state_home);
+
+    let (ok, stdout, stderr) = run_cli_with_env(&["status"], &env);
+    assert!(
+        ok,
+        "status should exit 0 for a responding server: {stdout} {stderr}"
+    );
+    assert!(stdout.contains("not started by this CLI"), "{stdout}");
+    assert!(
+        stdout.contains(&conf_path.display().to_string()),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&state_home.join("pcms").display().to_string()),
+        "{stdout}"
+    );
+
+    for cmd in ["stop", "restart"] {
+        let mut c = Command::new(bin());
+        c.arg(cmd);
+        for (k, v) in &env {
+            c.env(k, v);
+        }
+        let out = c.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{cmd} must exit 1: {stdout} {stderr}"
+        );
+        assert!(stderr.contains("cannot identify it"), "{cmd}: {stderr}");
+        assert!(stderr.contains("will not kill"), "{cmd}: {stderr}");
+        assert!(stderr.contains("XDG_CONFIG_HOME"), "{cmd}: {stderr}");
+        assert!(!stdout.contains("already stopped"), "{cmd}: {stdout}");
+        if cmd == "restart" {
+            assert!(stderr.contains("No second instance"), "{stderr}");
+        }
+    }
+    // Untouched: still answering health.
+    let resp = s.client().get(s.url("/health")).send().await.unwrap();
+    assert!(
+        resp.status().is_success(),
+        "foreign server must keep running"
+    );
+    let _ = std::fs::remove_dir_all(&config_home);
+    let _ = std::fs::remove_dir_all(&state_home);
+}
+
 /// The `New token: ...` line printed by `pcms rotate-token`.
 fn new_token_from_stdout(stdout: &str) -> String {
     stdout

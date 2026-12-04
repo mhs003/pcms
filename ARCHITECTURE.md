@@ -1,6 +1,6 @@
 # ARCHITECTURE.md
 
-Design record for `pcms` 0.14.0: two Rust binaries from one crate.
+Design record for `pcms` 0.15.0: two Rust binaries from one crate.
 `pcms` is the CLI/server that exposes one PC's capabilities — shell,
 filesystem, background processes, system stats, screenshots, UI
 control, and file transfer — as 24 MCP tools over streamable HTTP,
@@ -31,7 +31,7 @@ Dependency direction: `main` → `cli` → `server` → `mcp` → `tools` →
 | Module | Owns | Must NOT depend on |
 |---|---|---|
 | `main` | Binary entry point only; calls `cli::run_cli` | Anything except `cli` |
-| `lib` | Module list; `SERVER_NAME` (`pcms`) and `VERSION` (`0.14.0`) constants | — |
+| `lib` | Module list; `SERVER_NAME` (`pcms`) and `VERSION` (`0.15.0`) constants | — |
 | `config` | `conf.toml` (TOML) loading, defaults, platform config/state-dir resolution (`dirs` crate), token generation, the `init` template, in-place token replacement (`rotate_token_in_file`); `config_path()` / `procs_file()` / `log_file()` paths | `server`, `cli`, `tools` |
 | `auth` | Pure auth decision: bearer-token check, Host allowlist, `/health` exemption | Everything (pure function over path + headers + token + allowlist) |
 | `redact` | Sanitiser: home → `~`, server dir (state dir) → `<server-dir>`, token → `<token>`, 500-char cap; also the live token store (`token()` / `set_token()`, swapped on SIGHUP) | Everything |
@@ -124,7 +124,7 @@ Wire contract (as implemented in `mcp.rs`):
 
 - `initialize` echoes the client's `protocolVersion` when present,
   else `2024-11-05`; capabilities are `{"tools": {}}`; `serverInfo`
-  is `{name: "pcms", version: "0.14.0"}`.
+  is `{name: "pcms", version: "0.15.0"}`.
 - `tools/list` returns the 24 tool definitions from `tools/mod.rs`.
 - `tools/call` validates required arguments first: unknown tool →
   `-32602 Unknown tool: <name>`; missing/invalid required argument →
@@ -286,7 +286,15 @@ discards partial output. On Windows the tree kill is `taskkill /T`
   responding), 3 (stopped). `logs` prints the last 100 lines of
   `<state dir>/run.log` and `<state dir>/server.log`, then follows new
   output until Ctrl-C. `stop` sends SIGTERM to the process group, waits
-  up to 10 s, then SIGKILLs stragglers. `restart` is `stop` then `start`.
+  up to 10 s, then SIGKILLs stragglers. When `/health` responds but
+  no PID passes the ownership guard for this config/state home,
+  `stop` refuses (exit 1, config/state/pid-file paths and the
+  XDG-consistency hint printed) instead of claiming "already
+  stopped" or killing by port; `restart` refuses the same way
+  before starting a second instance. `status` still exits 0 for
+  that responding server, with the posture caveat plus
+  config/state/pid-file paths. Otherwise `restart` is `stop` then
+  `start`.
 - `rotate-token` generates a fresh token (32 random bytes, hex) and
   rewrites only the `token` line in `conf.toml` in place (comments,
   other settings, and formatting preserved; atomic temp-file +
@@ -323,7 +331,13 @@ discards partial output. On Windows the tree kill is `taskkill /T`
   limit, and `RestartOnFailure` every 1 minute (Task Scheduler's
   minimum interval) up to 999 times — the closest equivalent of
   `Restart=on-failure` / `RestartSec=5s`. `--now` also runs
-  `schtasks /Run`. `disable` runs `/End` (tolerating not-running) then
+  `schtasks /Run`. Before `/Create`, `enable` queries any existing
+  task (`schtasks /Query /TN pcms`, read-only) so a failure can
+  report whether a possibly-protected task already exists; on
+  `/Create` failure it surfaces `schtasks` stdout+stderr plus
+  elevation/policy guidance (Run as administrator, check
+  `/Query`, check Task Scheduler policy) and states that no login
+  service was installed. `disable` runs `/End` (tolerating not-running) then
   `/Delete /F` (tolerating not-registered, verified by `/Query`).
   `start` detaches with `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`;
   `stop` re-verifies each PID (sysinfo: name `pcms.exe`, exe is this
@@ -369,7 +383,7 @@ built-in defaults; unknown keys are rejected so a typo fails loudly
 instead of silently doing nothing. A missing file fails startup with
 an error naming the exact path and pointing at `pcms init`.
 
-Defaults: bind `0.0.0.0`, port `8765`, no Host allowlist (protection
+Defaults: bind `127.0.0.1` (loopback only; `host = "0.0.0.0"` is an explicit all-interfaces opt-in), port `8765`, no Host allowlist (protection
 off), caps as listed in AGENTS.md. A wrong-typed value fails startup
 with a TOML parse error naming the file and exit code 1; a port above
 65535 is rejected explicitly instead of being silently truncated.
@@ -544,7 +558,7 @@ What the server does protect:
   directly to the public internet.
 - **`/health` is unauthenticated by design:** it answers liveness
   only (`{"status": "ok", "server": "pcms", "version":
-  "0.14.0"}`) and reveals nothing else.
+  "0.15.0"}`) and reveals nothing else.
 - **Logging discipline:** `server.log` rotates at 10 MiB × 5 backups
   and never contains the token (redaction); command text is logged
   raw, truncated to 200 chars — never put a secret in a command.
@@ -695,6 +709,7 @@ Explicitly unverified — do not claim otherwise:
   afterwards. The service was never started during the check, so
   start-on-login running behaviour is still only exercised by the unit
   content, not by an observed boot/login.
-- **`pcms logs` and `pcms restart` have no automated test** (the
-  `start`/`status`/`stop` cycle is the only CLI path covered by
+- **`pcms logs` has no automated test** (the
+  `start`/`status`/`stop` cycle and the unidentified-responding-
+  server `stop`/`restart` refusal are the CLI paths covered by
   integration tests).

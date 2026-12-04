@@ -482,8 +482,13 @@ pub fn default_conf_toml(token: &str) -> String {
 # Generate a fresh one with: openssl rand -hex 32
 token = "{token}"
 
-# Bind address. 0.0.0.0 = all interfaces; set a Tailscale/LAN IP to restrict reach.
-# host = "0.0.0.0"
+# Bind address. Default 127.0.0.1 (loopback only: reachable from this
+# machine, e.g. through a trusted tunnel/VPN). Set host = "0.0.0.0"
+# explicitly to listen on all interfaces (LAN-reachable) -- only on a
+# network you control, and keep the token secret: anyone who can reach
+# the port and present the token can control this machine. A specific
+# Tailscale/LAN IP restricts reach to that interface.
+# host = "127.0.0.1"
 
 # Listen port.
 # port = 8765
@@ -621,7 +626,9 @@ fn warn_legacy_env(path: &Path) {
 }
 
 fn default_host() -> String {
-    "0.0.0.0".to_string()
+    // Loopback by default: LAN/all-interfaces exposure is an explicit
+    // opt-in (`host = "0.0.0.0"` in conf.toml), never the default.
+    "127.0.0.1".to_string()
 }
 
 fn default_port() -> u32 {
@@ -1272,7 +1279,7 @@ mod tests {
         let dir = tmp_dir("defaults");
         let cfg = load_toml(&dir, "token = \"sekrit\"\n").unwrap();
         assert_eq!(cfg.token, "sekrit");
-        assert_eq!(cfg.host, "0.0.0.0");
+        assert_eq!(cfg.host, "127.0.0.1");
         assert_eq!(cfg.port, 8765);
         assert!(cfg.allowed_hosts.is_empty());
         assert_eq!(cfg.max_shell_timeout, 600);
@@ -1502,6 +1509,16 @@ mod tests {
     }
 
     #[test]
+    fn explicit_all_interfaces_host_is_preserved() {
+        // N1 changed only the default; an explicit host in an existing
+        // conf.toml keeps binding exactly as configured.
+        let dir = tmp_dir("explicit-host");
+        let cfg = load_toml(&dir, "token = \"sekrit\"\nhost = \"0.0.0.0\"\n").unwrap();
+        assert_eq!(cfg.host, "0.0.0.0");
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn wrong_type_is_a_friendly_parse_error() {
         let dir = tmp_dir("type");
         let err = load_toml(&dir, "token = \"t\"\nport = \"abc\"\n").unwrap_err();
@@ -1533,7 +1550,7 @@ mod tests {
         assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
         let cfg = load_toml(&dir, &default_conf_toml(&token)).unwrap();
         assert_eq!(cfg.token, token);
-        assert_eq!(cfg.host, "0.0.0.0");
+        assert_eq!(cfg.host, "127.0.0.1");
         assert_eq!(cfg.port, 8765);
         let _ = stdfs::remove_dir_all(&dir);
     }

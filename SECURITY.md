@@ -25,9 +25,14 @@ it anywhere.
   `[safety] read_only`, `[safety.tools]` deny lists,
   `[safety.paths]` roots, or shell `deny`.
 - **Network posture:** the server speaks plain HTTP with no TLS.
-  Run it on a private network (a tailnet is strongly recommended;
-  bind to the tailnet IP via `host` in `conf.toml`). Never expose
-  the port directly to the public internet. `allowed_hosts`
+  The default bind is `127.0.0.1` (loopback only);
+  `host = "0.0.0.0"` (all interfaces, LAN-reachable) is an explicit
+  opt-in for networks you control. Run it on a private network (a
+  tailnet is strongly recommended; bind to the tailnet IP via
+  `host` in `conf.toml`). Never expose the port directly to the
+  public internet. On Windows, `pcms enable` (Task Scheduler logon
+  task) may require an elevated terminal; an "Access is denied"
+  failure installs no login service. `allowed_hosts`
   (Host-header allowlist, off by default) is DNS-rebinding
   protection, not a substitute for network isolation.
 - **Token custody is the operator's job.** The token lives only in

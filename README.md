@@ -4,7 +4,7 @@
 
 It serves Streamable HTTP at `/mcp`, requires a bearer token for every MCP request, and exposes an unauthenticated `/health` endpoint for local checks.
 
-Current version: **0.14.0**
+Current version: **0.15.0**
 
 ## Features
 
@@ -99,7 +99,7 @@ curl http://127.0.0.1:8765/health
 Expected health response:
 
 ```json
-{"server":"pcms","status":"ok","version":"0.14.0"}
+{"server":"pcms","status":"ok","version":"0.15.0"}
 ```
 
 Stop it with:
@@ -258,7 +258,7 @@ pcms restart
 
 | Setting | Default | Meaning |
 | --- | ---: | --- |
-| `host` | `0.0.0.0` | Bind address. |
+| `host` | `127.0.0.1` | Bind address (loopback by default; `0.0.0.0` = all interfaces, explicit opt-in). |
 | `port` | `8765` | Listen port. |
 | `allowed_hosts` | `[]` | Optional Host-header allowlist. Empty disables it. |
 | `max_shell_timeout` | `600` | Maximum `shell_exec` timeout in seconds. |
@@ -292,7 +292,7 @@ The state directory holds the server log, audit log, process registry, and track
 
 Recommended setup:
 
-1. Bind to `127.0.0.1`.
+1. Keep the default bind, `127.0.0.1` (loopback only).
 2. Reach it through a trusted tunnel, VPN, or private network.
 3. Keep the default shell allowlist unless you need full shell access.
 4. Use read-only mode or tool deny lists for clients that do not need write access.
@@ -376,7 +376,7 @@ enabled = true
 
 ## Remote access
 
-Do not expose the default bind address directly to the public internet without a deliberate network boundary.
+The default bind is `127.0.0.1` (loopback only). Setting `host = "0.0.0.0"` listens on all interfaces and makes the server LAN-reachable: do that only on a network you control, keep the token secret, and never expose it directly to the public internet without a deliberate network boundary. An explicit `host` in an existing `conf.toml` is unaffected by the default; a config that relied on the old default now binds loopback only.
 
 Safer options:
 
@@ -398,7 +398,7 @@ Screenshot capture uses the first available tool in this order: `scrot`, `gnome-
 
 Config lives at `%APPDATA%\pcms\conf.toml`. State lives at `%LOCALAPPDATA%\pcms`.
 
-`pcms enable` registers a Task Scheduler logon task. `pcms disable` stops the server and deletes that task.
+`pcms enable` registers a Task Scheduler logon task named `pcms`. Registering it may require an elevated terminal (Run as administrator) or be restricted by Task Scheduler policy; if `schtasks` reports "Access is denied", `pcms enable` prints guidance and no login service was installed. `pcms disable` stops the server and deletes that task.
 
 ### macOS
 
@@ -418,6 +418,7 @@ Common problems:
 
 - **Config not found:** run `pcms init`.
 - **Port already in use:** change `port` in `conf.toml`, then run `pcms restart`.
+- **`pcms stop`/`pcms restart` refuse, server responding but not identified:** the server was started under a different config/state home (or service), so this CLI has no verified pid file for it and will not kill by port. Stop it from where it was started, or re-run with the same `XDG_CONFIG_HOME`/`XDG_STATE_HOME` (Windows: `%APPDATA%`/`%LOCALAPPDATA%`) it was started with. `stop` and `restart` exit 1 in this state and `restart` starts no second instance; `pcms status` prints the config/state paths it used.
 - **HTTP 401:** send `Authorization: Bearer <token>` with the exact token from `conf.toml`.
 - **HTTP 429:** too many failed auth attempts from that client IP. Wait for the rate-limit window to pass.
 - **HTTP 503:** the concurrent request cap was reached. Retry after in-flight work finishes.

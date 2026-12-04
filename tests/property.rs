@@ -460,7 +460,7 @@ fn default_conf_template_parses_to_defaults() {
     let cfg = write_and_load(&dir, &default_conf_toml(token)).unwrap();
     assert_eq!(cfg.token, token);
     assert_eq!(cfg.port, 8765);
-    assert_eq!(cfg.host, "0.0.0.0");
+    assert_eq!(cfg.host, "127.0.0.1");
     assert!(!cfg.safety.read_only);
     let _ = std::fs::remove_dir_all(&dir);
 }

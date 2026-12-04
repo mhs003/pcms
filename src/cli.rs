@@ -67,12 +67,14 @@ pub enum Commands {
     /// Print the last 100 lines of the logs, then follow new output.
     Logs,
     /// Stop the running server (SIGTERM then SIGKILL on Unix; taskkill
-    /// tree termination on Windows).
+    /// tree termination on Windows). Refuses (exit 1) when a server is
+    /// responding but cannot be identified as this CLI's own.
     Stop,
     /// Run the MCP server in the foreground (what `start` spawns detached;
     /// not the normal way users start it).
     Serve,
-    /// Stop, then start.
+    /// Stop, then start. Refuses (exit 1, no second instance) when a
+    /// responding server cannot be identified as this CLI's own.
     Restart,
     /// Rotate the bearer token: generate a fresh token, rewrite the
     /// `token` line in conf.toml in place, SIGHUP a running server so
@@ -83,7 +85,8 @@ pub enum Commands {
     /// save it now.
     RotateToken,
     /// Enable start-on-login (systemd user unit on Linux, Task
-    /// Scheduler logon task on Windows).
+    /// Scheduler logon task on Windows; Windows may require an
+    /// elevated terminal).
     Enable {
         /// Also start the service now.
         #[arg(long)]
@@ -548,6 +551,49 @@ fn cmd_init() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Message for the B5 state: a server answers `/health` at `url`, but
+/// no PID passes the ownership guard for this config/state home (no
+/// pid file, or the pid file names an unverified PID). Pure so the
+/// wording is unit-tested; `action` is `stop` or `restart`. Identity
+/// safety first: pcms never kills by port, so both commands refuse
+/// (exit 1) instead of claiming success.
+fn unidentified_server_message(
+    action: &str,
+    url: &str,
+    config_path: &Path,
+    state_dir: &Path,
+    pid_file: &Path,
+    pid_file_pid: Option<u32>,
+) -> String {
+    let pid_note = match pid_file_pid {
+        Some(pid) => format!(
+            "pid file {} names pid {pid}, which is not verified as this CLI's server",
+            pid_file.display()
+        ),
+        None => format!("no pid file at {}", pid_file.display()),
+    };
+    let mut msg = format!(
+        "ERROR: a pcms server is responding at {url}, but this CLI cannot identify it as its own server ({pid_note}), so `pcms {action}` will not stop it.\n  config: {}\n  state dir: {}\n  pcms will not kill a process it cannot identify (it does not kill by port).\n  Stop it from where it was started (the terminal or service that launched it), or re-run with the same XDG_CONFIG_HOME/XDG_STATE_HOME (Windows: %APPDATA%/%LOCALAPPDATA%) it was started with so this CLI finds its pid file, then retry.",
+        config_path.display(),
+        state_dir.display()
+    );
+    if action == "restart" {
+        msg.push_str("\n  No second instance was started.");
+    }
+    msg
+}
+
+fn unidentified_server_error(action: &str, cfg: &Config) -> String {
+    unidentified_server_message(
+        action,
+        &base_url(cfg),
+        &cfg.config_path(),
+        &cfg.state_dir,
+        &pid_file(cfg),
+        read_pid_file(cfg),
+    )
+}
+
 async fn cmd_start(cfg: &Config) -> ExitCode {
     if let Err(code) = check_token(cfg) {
         return code;
@@ -567,7 +613,9 @@ async fn cmd_start(cfg: &Config) -> ExitCode {
     }
     if health_ok(cfg).await {
         println!("A pcms server is already responding at {url}");
-        println!("It was not started by this command (no pid file).");
+        println!("It was not started by this CLI for this config/state home, so `pcms stop`/`pcms restart` will refuse to stop it.");
+        println!("  config: {}", cfg.config_path().display());
+        println!("  state dir: {}", cfg.state_dir.display());
         return ExitCode::SUCCESS;
     }
     if port_in_use(cfg) {
@@ -731,15 +779,19 @@ async fn cmd_status(cfg: &Config) -> ExitCode {
             return ExitCode::from(1);
         }
     }
-    remove_pid_file(cfg);
     if health_ok(cfg).await {
+        // Responding but not ours: keep any pid file for diagnosis.
         println!("A pcms server is responding at {url} (not started by this CLI)");
         println!("  {posture}");
         println!(
             "  note: posture is from this config file; the responding server was not started by this CLI and may use different settings"
         );
+        println!("  config: {}", cfg.config_path().display());
+        println!("  state dir: {}", cfg.state_dir.display());
+        println!("  pid file: {}", pid_file(cfg).display());
         return ExitCode::SUCCESS;
     }
+    remove_pid_file(cfg);
     println!("pcms is stopped");
     println!("  {posture}");
     ExitCode::from(3)
@@ -826,6 +878,13 @@ fn taskkill_args(pid: u32, force: bool) -> Vec<String> {
 async fn cmd_stop(cfg: &Config) -> ExitCode {
     let pids = find_server_pids(cfg);
     if pids.is_empty() {
+        if health_ok(cfg).await {
+            // Responding but unidentified: refusing is the only safe
+            // answer -- never kill by port, never claim "already
+            // stopped" while a server is answering.
+            eprintln!("{}", unidentified_server_error("stop", cfg));
+            return ExitCode::from(1);
+        }
         remove_pid_file(cfg);
         println!("pcms is already stopped");
         return ExitCode::SUCCESS;
@@ -878,6 +937,19 @@ async fn cmd_stop(cfg: &Config) -> ExitCode {
     remove_pid_file(cfg);
     println!("pcms stopped");
     ExitCode::SUCCESS
+}
+
+/// `pcms restart`: stop, then start -- except in the unidentified-
+/// responding state, where it refuses up front (exit 1) instead of
+/// printing "already stopped" and then failing/confusingly succeeding
+/// against the still-running server. No second instance is started.
+async fn cmd_restart(cfg: &Config) -> ExitCode {
+    if find_server_pids(cfg).is_empty() && health_ok(cfg).await {
+        eprintln!("{}", unidentified_server_error("restart", cfg));
+        return ExitCode::from(1);
+    }
+    let _ = cmd_stop(cfg).await;
+    cmd_start(cfg).await
 }
 
 /// Signal ONE process by PID (never the process group): rotation's
@@ -1167,6 +1239,42 @@ fn schtasks_query_args() -> Vec<String> {
     vec!["/Query".into(), "/TN".into(), WINDOWS_TASK_NAME.into()]
 }
 
+/// Guidance for a failed `schtasks /Create` during Windows
+/// `pcms enable` (pure, cfg-independent, unit-tested on Linux; the
+/// registration itself is Windows-only and unverified here).
+/// `existing_task` is the pre-create `/Query` result: `Some(true)` a
+/// task with this name already exists, `Some(false)` none does,
+/// `None` the query itself could not run.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn schtasks_create_failure_guidance(
+    task_name: &str,
+    stdout: &str,
+    stderr: &str,
+    existing_task: Option<bool>,
+) -> String {
+    let mut msg = format!("ERROR: schtasks /Create /TN {task_name} failed:");
+    for part in [stderr.trim(), stdout.trim()] {
+        if !part.is_empty() {
+            msg.push_str(&format!("\n{part}"));
+        }
+    }
+    match existing_task {
+        Some(true) => msg.push_str(&format!(
+            "\nA Task Scheduler task named {task_name} already exists (schtasks /Query /TN {task_name} succeeded); it may be protected or owned by another account."
+        )),
+        Some(false) => msg.push_str(&format!(
+            "\nNo existing Task Scheduler task named {task_name} was found (schtasks /Query /TN {task_name} found none)."
+        )),
+        None => msg.push_str(&format!(
+            "\nCould not query for an existing task (schtasks /Query /TN {task_name} could not run)."
+        )),
+    }
+    msg.push_str(&format!(
+        "\nNo login service was installed. \"Access is denied\" usually means this terminal is not elevated, or Task Scheduler policy restricts creating logon tasks. To fix:\n  1. Open a terminal with Run as administrator, then re-run `pcms enable` (add `--now` to also start it).\n  2. Check the existing task with: schtasks /Query /TN {task_name}\n  3. If it still fails elevated, check Task Scheduler policy restrictions with your administrator."
+    ));
+    msg
+}
+
 #[cfg(windows)]
 fn schtasks(args: &[String]) -> std::io::Result<std::process::Output> {
     std::process::Command::new("schtasks.exe")
@@ -1186,6 +1294,12 @@ fn cmd_enable_windows(cfg: &Config, now: bool) -> ExitCode {
             cfg.state_dir.display()
         ));
     }
+    // Query first so a /Create failure can say whether a (possibly
+    // protected) task already exists; read-only and safe either way.
+    let existing_task = match schtasks(&schtasks_query_args()) {
+        Ok(out) => Some(out.status.success()),
+        Err(_) => None,
+    };
     let binary = own_binary_path();
     let xml_path = cfg.state_dir.join("pcms-task.xml");
     let xml = windows_task_xml(&binary, &cfg.state_dir);
@@ -1197,9 +1311,15 @@ fn cmd_enable_windows(cfg: &Config, now: bool) -> ExitCode {
     match created {
         Ok(out) if out.status.success() => {}
         Ok(out) => {
-            eprintln!("ERROR: schtasks /Create /TN {WINDOWS_TASK_NAME} failed:");
-            eprintln!("{}", String::from_utf8_lossy(&out.stderr));
-            eprintln!("{}", String::from_utf8_lossy(&out.stdout));
+            eprintln!(
+                "{}",
+                schtasks_create_failure_guidance(
+                    WINDOWS_TASK_NAME,
+                    &String::from_utf8_lossy(&out.stdout),
+                    &String::from_utf8_lossy(&out.stderr),
+                    existing_task,
+                )
+            );
             return ExitCode::from(1);
         }
         Err(e) => return die(&format!("cannot run schtasks.exe: {e}")),
@@ -1211,6 +1331,8 @@ fn cmd_enable_windows(cfg: &Config, now: bool) -> ExitCode {
             Ok(out) => {
                 eprintln!("ERROR: schtasks /Run /TN {WINDOWS_TASK_NAME} failed:");
                 eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+                eprintln!("{}", String::from_utf8_lossy(&out.stdout));
+                eprintln!("The logon task {WINDOWS_TASK_NAME} was created but not started. Try `schtasks /Run /TN {WINDOWS_TASK_NAME}` from an elevated terminal (Run as administrator), or start pcms with `pcms start`.");
                 return ExitCode::from(1);
             }
             Err(e) => return die(&format!("cannot run schtasks.exe: {e}")),
@@ -1490,8 +1612,7 @@ pub async fn run_cli() -> ExitCode {
                 Ok(c) => c,
                 Err(code) => return code,
             };
-            let _ = cmd_stop(&cfg).await;
-            cmd_start(&cfg).await
+            cmd_restart(&cfg).await
         }
         Commands::RotateToken => {
             let cfg = match load_config() {
@@ -1670,5 +1791,63 @@ mod tests {
             r"C:\tools\pcms.exe",
             state
         ));
+    }
+
+    #[test]
+    fn unidentified_server_message_stop_and_restart() {
+        let msg = unidentified_server_message(
+            "stop",
+            "http://127.0.0.1:18765",
+            Path::new("/cfg/pcms/conf.toml"),
+            Path::new("/state/pcms"),
+            Path::new("/state/pcms/run.pid"),
+            None,
+        );
+        assert!(
+            msg.contains("responding at http://127.0.0.1:18765"),
+            "{msg}"
+        );
+        assert!(msg.contains("no pid file at /state/pcms/run.pid"), "{msg}");
+        assert!(msg.contains("config: /cfg/pcms/conf.toml"), "{msg}");
+        assert!(msg.contains("state dir: /state/pcms"), "{msg}");
+        assert!(
+            msg.contains("will not kill a process it cannot identify"),
+            "{msg}"
+        );
+        assert!(msg.contains("XDG_CONFIG_HOME/XDG_STATE_HOME"), "{msg}");
+        assert!(!msg.contains("already stopped"), "{msg}");
+        assert!(!msg.contains("No second instance"), "{msg}");
+        let msg = unidentified_server_message(
+            "restart",
+            "http://127.0.0.1:18765",
+            Path::new("/cfg/pcms/conf.toml"),
+            Path::new("/state/pcms"),
+            Path::new("/state/pcms/run.pid"),
+            Some(4242),
+        );
+        assert!(msg.contains("names pid 4242"), "{msg}");
+        assert!(msg.contains("not verified"), "{msg}");
+        assert!(msg.contains("No second instance was started."), "{msg}");
+    }
+
+    #[test]
+    fn schtasks_create_failure_guidance_variants() {
+        let msg =
+            schtasks_create_failure_guidance("pcms", "", "ERROR: Access is denied.", Some(false));
+        assert!(msg.contains("schtasks /Create /TN pcms failed"), "{msg}");
+        assert!(msg.contains("Access is denied"), "{msg}");
+        assert!(
+            msg.contains("No existing Task Scheduler task named pcms"),
+            "{msg}"
+        );
+        assert!(msg.contains("No login service was installed"), "{msg}");
+        assert!(msg.contains("Run as administrator"), "{msg}");
+        assert!(msg.contains("schtasks /Query /TN pcms"), "{msg}");
+        assert!(msg.contains("Task Scheduler policy"), "{msg}");
+        let msg = schtasks_create_failure_guidance("pcms", "out", "", Some(true));
+        assert!(msg.contains("already exists"), "{msg}");
+        assert!(msg.contains("out"), "{msg}");
+        let msg = schtasks_create_failure_guidance("pcms", "", "", None);
+        assert!(msg.contains("Could not query"), "{msg}");
     }
 }

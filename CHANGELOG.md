@@ -7,6 +7,43 @@ This file records releases of `pcms` from 0.7.0 onward.
 
 ## [Unreleased]
 
+## [0.15.0] — 2026-12-04
+
+### Changed
+
+- **Default bind is now loopback.** The default `host` changed from
+  `0.0.0.0` (all interfaces) to `127.0.0.1`. An explicit `host` in an
+  existing `conf.toml` is unaffected; a config that relied on the
+  default now binds loopback only, so LAN clients can no longer
+  reach it until `host = "0.0.0.0"` (or a specific LAN/tailnet IP)
+  is set explicitly. The generated `conf.toml` template and the
+  Agent Skill bundle now say so, with the token warning for
+  all-interfaces exposure.
+
+### Fixed
+
+- `pcms stop` / `pcms restart` when a server is responding but this
+  CLI cannot identify it as its own (no verified pid file for this
+  config/state home, e.g. started under different
+  `XDG_CONFIG_HOME`/`XDG_STATE_HOME`): `stop` no longer prints
+  "already stopped" and `restart` no longer falls through against
+  the still-running server. Both refuse with exit 1, print the
+  responding URL plus config/state/pid-file paths and how to stop
+  it from where it was started, and never kill by port; `restart`
+  starts no second instance. `pcms status` keeps exit 0 for that
+  responding server and now also prints the config/state/pid-file
+  paths. Stopping a verified server, and `stop` with nothing
+  responding ("already stopped", exit 0), are unchanged.
+- Windows `pcms enable`: before `schtasks /Create`, any existing
+  `pcms` task is queried (read-only); on failure the `schtasks`
+  stdout/stderr, the existing-task result, and guidance are printed
+  (likely needs an elevated terminal — Run as administrator — or is
+  blocked by Task Scheduler policy / a protected existing task;
+  check `schtasks /Query /TN pcms`), stating that no login service
+  was installed. A `/Run` failure now also prints stdout and says
+  the task was created but not started. Windows `enable` itself is
+  not verified by this change.
+
 ## [0.14.0] — 2026-12-04
 
 ### Changed
