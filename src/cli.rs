@@ -1,7 +1,8 @@
 //! `pcms` command-line interface (clap derive).
 //!
 //! Subcommands: `init`, `start`, `status`, `logs`, `stop`, `serve`,
-//! `restart`, `rotate-token`, `enable [--now]`, `disable`, `skills`.
+//! `restart`, `rotate-token`, `enable [--now]`, `disable`, `skills`,
+//! `tunnel enable|disable|status`.
 //! No args prints help.
 //!
 //! Configuration comes from a single TOML file in the platform config
@@ -95,6 +96,13 @@ pub enum Commands {
     /// Stop and disable start-on-login (the systemd unit file is left
     /// in place on Linux; the Task Scheduler task is deleted on Windows).
     Disable,
+    /// Manage the optional public tunnel (OpenTunnel): publish this
+    /// server at a stable public HTTPS hostname. Off by default; the
+    /// bearer token is still required for every MCP request.
+    Tunnel {
+        #[command(subcommand)]
+        command: TunnelCommands,
+    },
     /// Print the Agent Skill for using pcms on this machine.
     Skills {
         /// Print the machine-readable Agent Skills bundle as JSON.
@@ -105,6 +113,24 @@ pub enum Commands {
         #[arg(long, value_name = "DIRECTORY")]
         output: Option<PathBuf>,
     },
+}
+
+#[derive(Subcommand)]
+pub enum TunnelCommands {
+    /// Enable the public tunnel: provision the stable public
+    /// hostname if needed, set `[tunnel] enabled = true`, and print
+    /// the public and MCP URLs. Anyone who knows the URL can reach
+    /// this server; the bearer token is still required. Restart pcms
+    /// afterwards if it is already running.
+    Enable,
+    /// Disable the public tunnel (`[tunnel] enabled = false`). The
+    /// provisioned identity is kept, so re-enabling reuses the same
+    /// public address. Restart pcms afterwards if it is running.
+    Disable,
+    /// Show tunnel state: enabled or disabled, the public and MCP
+    /// URLs once provisioned, the relay API in effect, and whether
+    /// the server is running.
+    Status,
 }
 
 fn die(msg: &str) -> ExitCode {
@@ -762,20 +788,40 @@ async fn cmd_start(cfg: &Config) -> ExitCode {
     ExitCode::from(1)
 }
 
+/// One-line tunnel summary for `pcms status`, or `None` when the
+/// tunnel is disabled (the common case stays quiet).
+fn tunnel_status_line(cfg: &Config) -> Option<String> {
+    if !cfg.tunnel.enabled {
+        return None;
+    }
+    let info = crate::tunnel::info(cfg);
+    Some(match &info.mcp_url {
+        Some(mcp_url) => format!("tunnel: enabled, public MCP URL {mcp_url}"),
+        None => "tunnel: enabled, not provisioned yet (see `pcms tunnel status`)".to_string(),
+    })
+}
+
 async fn cmd_status(cfg: &Config) -> ExitCode {
     let url = base_url(cfg);
     // Safety posture from the loaded config, on every branch.
     let posture = crate::safety::posture_summary(cfg);
+    let tunnel_line = tunnel_status_line(cfg);
     if let Some(pid) = read_pid_file(cfg) {
         if is_our_pid(pid, &own_binary_path(), &cfg.state_dir) {
             if health_ok(cfg).await {
                 println!("pcms is running (pid {pid}) at {url}");
                 println!("  {posture}");
+                if let Some(line) = &tunnel_line {
+                    println!("  {line}");
+                }
                 return ExitCode::SUCCESS;
             }
             println!("pcms process {pid} exists but /health is not responding");
             println!("  log: {}", run_log(cfg).display());
             println!("  {posture}");
+            if let Some(line) = &tunnel_line {
+                println!("  {line}");
+            }
             return ExitCode::from(1);
         }
     }
@@ -783,6 +829,9 @@ async fn cmd_status(cfg: &Config) -> ExitCode {
         // Responding but not ours: keep any pid file for diagnosis.
         println!("A pcms server is responding at {url} (not started by this CLI)");
         println!("  {posture}");
+        if let Some(line) = &tunnel_line {
+            println!("  {line}");
+        }
         println!(
             "  note: posture is from this config file; the responding server was not started by this CLI and may use different settings"
         );
@@ -794,7 +843,83 @@ async fn cmd_status(cfg: &Config) -> ExitCode {
     remove_pid_file(cfg);
     println!("pcms is stopped");
     println!("  {posture}");
+    if let Some(line) = &tunnel_line {
+        println!("  {line}");
+    }
     ExitCode::from(3)
+}
+
+async fn cmd_tunnel_enable(cfg: &Config) -> ExitCode {
+    if let Err(code) = check_token(cfg) {
+        return code;
+    }
+    // Provision first: if the relay is unreachable nothing in the
+    // config changes, and re-running resumes provisioning.
+    println!("Provisioning public tunnel (first run creates the stable hostname)...");
+    let hostname = match crate::tunnel::ensure_identity(cfg).await {
+        Ok(hostname) => hostname,
+        Err(message) => return die(&message),
+    };
+    if let Err(message) = config::set_tunnel_enabled_in_file(&cfg.config_path(), true) {
+        return die(&message);
+    }
+    println!("Public tunnel enabled.");
+    println!("  public URL: https://{hostname}");
+    println!("  MCP URL:    https://{hostname}/mcp");
+    println!("Anyone who knows this URL can reach pcms; the bearer token is still required.");
+    if health_ok(cfg).await {
+        println!("pcms is already running: restart it to apply (`pcms restart`).");
+    } else {
+        println!("Start pcms to publish it (`pcms start`).");
+    }
+    ExitCode::SUCCESS
+}
+
+async fn cmd_tunnel_disable(cfg: &Config) -> ExitCode {
+    if let Err(message) = config::set_tunnel_enabled_in_file(&cfg.config_path(), false) {
+        return die(&message);
+    }
+    println!("Public tunnel disabled.");
+    if let Some(mcp_url) = crate::tunnel::info(cfg).mcp_url {
+        println!("  address kept for re-enable: {mcp_url}");
+    }
+    if health_ok(cfg).await {
+        println!("pcms is running: restart it to apply (`pcms restart`).");
+    }
+    ExitCode::SUCCESS
+}
+
+async fn cmd_tunnel_status(cfg: &Config) -> ExitCode {
+    let info = crate::tunnel::info(cfg);
+    println!(
+        "tunnel: {}",
+        if info.enabled { "enabled" } else { "disabled" }
+    );
+    match (&info.public_url, &info.mcp_url) {
+        (Some(public_url), Some(mcp_url)) => {
+            println!("  public URL: {public_url}");
+            println!("  MCP URL:    {mcp_url}");
+        }
+        _ => println!("  public URL: not provisioned yet (run `pcms tunnel enable`)"),
+    }
+    println!(
+        "  relay API:  {}{}",
+        info.api_url,
+        if info.api_is_default {
+            " (hosted default)"
+        } else {
+            " (self-hosted)"
+        }
+    );
+    println!(
+        "  server:     {}",
+        if health_ok(cfg).await {
+            "running"
+        } else {
+            "not running"
+        }
+    );
+    ExitCode::SUCCESS
 }
 
 async fn cmd_logs(cfg: &Config) -> ExitCode {
@@ -1620,6 +1745,17 @@ pub async fn run_cli() -> ExitCode {
                 Err(code) => return code,
             };
             cmd_rotate_token(&cfg).await
+        }
+        Commands::Tunnel { command } => {
+            let cfg = match load_config() {
+                Ok(c) => c,
+                Err(code) => return code,
+            };
+            match command {
+                TunnelCommands::Enable => cmd_tunnel_enable(&cfg).await,
+                TunnelCommands::Disable => cmd_tunnel_disable(&cfg).await,
+                TunnelCommands::Status => cmd_tunnel_status(&cfg).await,
+            }
         }
         Commands::Enable { now } => {
             let cfg = match load_config() {

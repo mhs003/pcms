@@ -160,7 +160,7 @@ cargo run -- serve
 
 ## Repo layout
 
-- `Cargo.toml` — crate `pcms` 0.16.1, two binaries (`pcms`, `pcms-gui`) + library.
+- `Cargo.toml` — crate `pcms` 0.17.0, two binaries (`pcms`, `pcms-gui`) + library.
 - `src/main.rs` — thin `pcms` CLI/server binary; behaviour lives in the library.
 - `src/bin/pcms-gui.rs` — thin `pcms-gui` binary; no args opens the GPUI manager window, `-h`/`--help` and `-V`/`--version` print and exit 0, other args exit 2 with usage (no window). Windows GUI-subsystem binary; only help/version/error paths attach/allocate a console. The GUI is never a `pcms` subcommand.
 - `install.sh` / `install.bat` — user-space installers that download the latest GitHub release, verify checksums, install both binaries, and register the manager launcher (Linux `.desktop` entry / Windows per-user Start Menu shortcut; failure warns, install still succeeds).
@@ -178,7 +178,12 @@ cargo run -- serve
 - `src/mcp.rs` — JSON-RPC 2.0 dispatch for `POST /mcp`.
 - `src/server.rs` — axum app, routes, auth middleware (reads the live token from the redactor), rebind loop, token reload (SIGHUP on Unix, config-file mtime watch on every platform).
 - `src/cli.rs` — `pcms` subcommands (`init`/`start`/`status`/`logs`/`stop`/
-  `serve`/`restart`/`rotate-token`/`enable`/`disable`).
+  `serve`/`restart`/`rotate-token`/`enable`/`disable`/`skills`/
+  `tunnel enable|disable|status`).
+- `src/tunnel.rs` — optional public tunnel (embedded `opentunnel`
+  client crate): identity under `<state dir>/opentunnel`, stable
+  public hostname, failure-isolated serving task, display info.
+  Off by default; never enable it against the real config in tests.
 - `src/tools/` — one module per tool family + `mod.rs` (tool list,
   schemas, dispatch).
 - `tests/integration.rs` — black-box tests against the real release

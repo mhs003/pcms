@@ -7,6 +7,27 @@ This file records releases of `pcms` from 0.7.0 onward.
 
 ## [Unreleased]
 
+## [0.17.0] — 2026-12-05
+
+### Added
+
+- Optional public tunnel (OpenTunnel), off by default. `pcms tunnel
+  enable` provisions a stable public HTTPS hostname
+  (`https://<id>.opentunnel.xyz`, MCP at `.../mcp`) with no account
+  or API key, enables `[tunnel]` in `conf.toml`, and prints the
+  URLs; `pcms tunnel disable` turns it off and keeps the address
+  for re-enable; `pcms tunnel status` shows state, URLs, and the
+  relay API in effect. `pcms status` shows the tunnel line when
+  enabled. TLS terminates inside pcms (blind TLS), so the relay
+  never sees plaintext; the bearer token is still required for
+  every MCP request. A tunnel failure never stops the local server.
+  `[tunnel] api_url` points at a self-hosted relay instead of the
+  hosted default.
+- `pcms-gui` gains a Tunnel tab between Overview and Logs: tunnel
+  state, public/MCP URLs, relay API, enable/disable, and copy-URL
+  buttons. Overview shows tunnel state and the public MCP URL as a
+  quick reference only.
+
 ## [0.16.1] — 2026-12-04
 
 ### Changed

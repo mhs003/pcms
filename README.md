@@ -4,7 +4,7 @@
 
 It serves Streamable HTTP at `/mcp`, requires a bearer token for every MCP request, and exposes an unauthenticated `/health` endpoint for local checks.
 
-Current version: **0.16.1**
+Current version: **0.17.0**
 
 ## Features
 
@@ -15,6 +15,7 @@ Current version: **0.16.1**
 - Resource caps for output, files, downloads, processes, requests, and screenshots.
 - Redacted JSONL audit log for tool calls.
 - Built-in Agent Skill for the current machine, available through MCP or the CLI.
+- Optional public tunnel (OpenTunnel, off by default): a stable public HTTPS hostname with no account or API key, or point it at a self-hosted relay.
 - Linux, Windows, and macOS release builds for both binaries.
 
 ## Install
@@ -108,7 +109,7 @@ curl http://127.0.0.1:8765/health
 Expected health response:
 
 ```json
-{"server":"pcms","status":"ok","version":"0.16.1"}
+{"server":"pcms","status":"ok","version":"0.17.0"}
 ```
 
 Stop it with:
@@ -162,6 +163,9 @@ Client configuration formats differ. Keep the URL and bearer header, and adapt t
 | `pcms rotate-token` | Replace the token, reload it without restarting, and verify the old token is rejected. |
 | `pcms enable --now` | Enable start-on-login and start now. |
 | `pcms disable` | Stop and disable start-on-login. |
+| `pcms tunnel enable` | Provision and enable the public tunnel; print the public and MCP URLs. |
+| `pcms tunnel disable` | Disable the public tunnel (the address is kept for re-enable). |
+| `pcms tunnel status` | Show tunnel state, public/MCP URLs, and the relay API in effect. |
 | `pcms skills` | Print the Agent Skill for using pcms on this machine. |
 
 Running `pcms` with no command prints help. The GUI is not a `pcms`
@@ -175,13 +179,17 @@ Run:
 pcms-gui
 ```
 
-The manager window shows live server status, endpoint and MCP URL,
-process and health version, start-at-login state, safety posture,
-configuration/state paths, and a live log tail. Its medium buttons can
-create the config when missing, start, stop, restart, enable or disable
-start-on-login, refresh status, open the config file, and open the
-state/log folder. There are no text inputs or textareas; config editing
-stays in your editor.
+The manager window has Overview, Tunnel, and Logs tabs. Overview shows
+live server status, endpoint and MCP URL, process and health version,
+start-at-login state, tunnel state and public MCP URL as a quick
+reference, safety posture, and configuration/state paths. The Tunnel
+tab is where tunnel work happens: state, public and MCP URLs, the
+relay API in effect, enable/disable, and copy-URL buttons. Logs shows
+a live log tail. Its medium buttons can create the config when
+missing, start, stop, restart, enable or disable start-on-login,
+refresh status, open the config file, and open the state/log folder.
+There are no text inputs or textareas; config editing stays in your
+editor.
 
 `pcms-gui` delegates server actions to the sibling `pcms` CLI, or to a
 `pcms` found on `PATH`, so the CLI behaviour is unchanged. On macOS,
@@ -289,6 +297,8 @@ pcms restart
 | `screen_max_pixels` | `1150000` | Maximum screenshot pixels. `0` disables this limit. |
 | `max_list_entries` | `10000` | Maximum directory or search entries before truncation. |
 | `max_list_depth` | `32` | Maximum recursive listing depth. |
+| `tunnel.enabled` | `false` | Publish through the public tunnel when serving. |
+| `tunnel.api_url` | hosted relay | Self-hosted relay API URL override. |
 
 The generated config file documents every setting at its default value.
 
@@ -300,7 +310,7 @@ State locations:
 - Windows: `%LOCALAPPDATA%\pcms`
 - macOS: `~/.local/state/pcms`
 
-The state directory holds the server log, audit log, process registry, and tracked process output.
+The state directory holds the server log, audit log, process registry, tracked process output, and — once provisioned — the public-tunnel identity under `opentunnel/` (that identity is what makes the public address stable; treat it like a credential).
 
 ## Safety
 
@@ -309,7 +319,7 @@ The state directory holds the server log, audit log, process registry, and track
 Recommended setup:
 
 1. Keep the default bind, `127.0.0.1` (loopback only).
-2. Reach it through a trusted tunnel, VPN, or private network.
+2. Reach it through a trusted tunnel (the built-in public tunnel below, another tunnel you control), a VPN, or a private network.
 3. Keep the default shell allowlist unless you need full shell access.
 4. Use read-only mode or tool deny lists for clients that do not need write access.
 5. Rotate the token immediately if it may have leaked.
@@ -399,6 +409,37 @@ Safer options:
 - Bind to `127.0.0.1` and publish only that port through a trusted tunnel.
 - Bind to a VPN or tailnet address and allow only trusted devices.
 - Bind to a LAN address only on a network you control.
+
+### Built-in public tunnel
+
+pcms embeds an [OpenTunnel](https://opentunnel.xyz) client. It is off
+by default and needs no account, API key, or configuration:
+
+```bash
+pcms tunnel enable    # provisions a stable public hostname, prints the URLs
+pcms restart          # if pcms is already running
+pcms tunnel status
+pcms tunnel disable   # address is kept; re-enabling reuses it
+```
+
+Enabling publishes the server at `https://<id>.opentunnel.xyz`
+(MCP at `https://<id>.opentunnel.xyz/mcp`). The identity is persisted
+in the state directory, so the address is stable across restarts.
+TLS terminates inside pcms: the relay routes by SNI and never sees
+plaintext or the certificate private key. Anyone who knows the URL
+can reach the server, and the bearer token is still required for
+every MCP request (`/health` stays unauthenticated, as locally).
+The GUI's Tunnel tab does the same enable/disable and shows the URLs
+with copy buttons. A tunnel failure never stops the local server;
+it is logged and retried.
+
+To use a self-hosted relay instead of the hosted service, set:
+
+```toml
+[tunnel]
+enabled = true
+api_url = "https://relay.example.com"
+```
 
 When a tunnel presents every client as one source IP, failed-auth rate limiting also shares one bucket across those clients.
 

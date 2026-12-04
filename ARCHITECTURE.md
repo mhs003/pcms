@@ -1,6 +1,6 @@
 # ARCHITECTURE.md
 
-Design record for `pcms` 0.16.1: two Rust binaries from one crate.
+Design record for `pcms` 0.17.0: two Rust binaries from one crate.
 `pcms` is the CLI/server that exposes one PC's capabilities — shell,
 filesystem, background processes, system stats, screenshots, UI
 control, and file transfer — as 24 MCP tools over streamable HTTP,
@@ -17,6 +17,8 @@ window for that CLI; it is not a `pcms` subcommand.
 - tokio (async runtime) + axum (HTTP routing) for the server.
 - clap (derive) for the `pcms` CLI; GPUI for the separate `pcms-gui` manager.
 - serde / serde_json for the JSON-RPC wire format.
+- `opentunnel` client crate for the optional public tunnel (blind TLS;
+  see decision 10).
 - toml for the `conf.toml` configuration file; rand for `pcms init`'s
   token generation (32 random bytes, hex-encoded).
 - No MCP framework crate: the JSON-RPC layer is hand-rolled (see
@@ -31,8 +33,8 @@ Dependency direction: `main` → `cli` → `server` → `mcp` → `tools` →
 | Module | Owns | Must NOT depend on |
 |---|---|---|
 | `main` | Binary entry point only; calls `cli::run_cli` | Anything except `cli` |
-| `lib` | Module list; `SERVER_NAME` (`pcms`) and `VERSION` (`0.16.1`) constants | — |
-| `config` | `conf.toml` (TOML) loading, defaults, platform config/state-dir resolution (`dirs` crate), token generation, the `init` template, in-place token replacement (`rotate_token_in_file`); `config_path()` / `procs_file()` / `log_file()` paths | `server`, `cli`, `tools` |
+| `lib` | Module list; `SERVER_NAME` (`pcms`) and `VERSION` (`0.17.0`) constants | — |
+| `config` | `conf.toml` (TOML) loading, defaults, platform config/state-dir resolution (`dirs` crate), token generation, the `init` template, in-place token replacement (`rotate_token_in_file`) and in-place `[tunnel] enabled` rewrite (`set_tunnel_enabled_in_file`); `config_path()` / `procs_file()` / `log_file()` paths | `server`, `cli`, `tools` |
 | `auth` | Pure auth decision: bearer-token check, Host allowlist, `/health` exemption | Everything (pure function over path + headers + token + allowlist) |
 | `redact` | Sanitiser: home → `~`, server dir (state dir) → `<server-dir>`, token → `<token>`, 500-char cap; also the live token store (`token()` / `set_token()`, swapped on SIGHUP) | Everything |
 | `safety` | Tool gate, path policy, posture summary | `cli`, `mcp` |
@@ -43,9 +45,10 @@ Dependency direction: `main` → `cli` → `server` → `mcp` → `tools` →
 | `process_registry` | `<state dir>/procs.json` persistence, atomic save, startup GC, liveness via `/proc` (Unix) | `server`, `tools`, `cli` |
 | `mcp` | JSON-RPC 2.0 dispatch for `POST /mcp`: `initialize`, `tools/list`, `tools/call`, `ping`, notifications; argument validation; result/error rendering | `cli` |
 | `server` | axum app (`GET /health`, `POST /mcp`), auth middleware (live token from the redactor), shared `AppState` (config, redactor, UI lock, registry), listener rebind loop, graceful shutdown, token reload (SIGHUP on Unix, config-file mtime watch on every platform) | `cli` |
-| `cli` | `pcms` subcommands: `init`, `start`, `status`, `logs`, `stop`, `serve`, `restart`, `rotate-token`, `enable [--now]`, `disable`, `skills [--json|--output <directory>]`; PID-ownership guard; systemd user unit / Task Scheduler task | `mcp`, `tools` (except through `server`) |
-| `manager` | GUI backend: bounded live snapshot (config/state paths, posture, PID, `/health`, autostart, log tail), sibling/`PATH` CLI discovery, delegated actions, macOS LaunchAgent enable/disable; never exposes the token | `cli`, `mcp`, `tools` |
-| `gui` | GPUI manager window used only by `pcms-gui`: Overview/Logs tabs, live status, medium buttons, read-only log tail, open config/state actions; no text inputs or textareas | `cli`, `mcp`, `tools` |
+| `cli` | `pcms` subcommands: `init`, `start`, `status`, `logs`, `stop`, `serve`, `restart`, `rotate-token`, `enable [--now]`, `disable`, `skills [--json|--output <directory>]`, `tunnel enable|disable|status`; PID-ownership guard; systemd user unit / Task Scheduler task | `mcp`, `tools` (except through `server`) |
+| `tunnel` | Optional public tunnel (OpenTunnel client crate): identity under `<state dir>/opentunnel`, stable public hostname, root route to the local port, failure-isolated retry task, display info (never credentials), Host-allowlist extension | `cli`, `mcp`, `tools` |
+| `manager` | GUI backend: bounded live snapshot (config/state paths, posture, PID, `/health`, autostart, log tail, tunnel info), sibling/`PATH` CLI discovery, delegated actions (including tunnel enable/disable), macOS LaunchAgent enable/disable; never exposes the token | `cli`, `mcp`, `tools` |
+| `gui` | GPUI manager window used only by `pcms-gui`: Overview/Tunnel/Logs tabs, live status, tunnel state + enable/disable + copy URL on the Tunnel tab (Overview shows tunnel state/public MCP URL as quick reference only), medium buttons, read-only log tail, open config/state actions; no text inputs or textareas | `cli`, `mcp`, `tools` |
 | `skills` | Current-machine Agent Skills renderer shared by `get_agent_skills` and `pcms skills`; includes safety posture and configuration guidance, never the token | `cli`, `mcp`, `tools` |
 | `tools/mod` | Tool registry: the 24 `ToolDef`s (name, description, input schema), `required_args`, `dispatch`, shared arg helpers and error formatting | `cli`, `mcp` |
 | `tools/shell` | `shell_exec`; shared blocking shell runner used by screenshot capture | `cli`, `mcp` |
@@ -146,7 +149,7 @@ Wire contract (as implemented in `mcp.rs`):
 
 - `initialize` echoes the client's `protocolVersion` when present,
   else `2024-11-05`; capabilities are `{"tools": {}}`; `serverInfo`
-  is `{name: "pcms", version: "0.16.1"}`.
+  is `{name: "pcms", version: "0.17.0"}`.
 - `tools/list` returns the 24 tool definitions from `tools/mod.rs`.
 - `tools/call` validates required arguments first: unknown tool →
   `-32602 Unknown tool: <name>`; missing/invalid required argument →
@@ -458,6 +461,48 @@ this binary.
   the second reload swaps in the same token. A file that disappears
   is skipped silently until it reappears with a new mtime.
 
+### 10. Optional public tunnel: embedded OpenTunnel client, opt-in
+
+- Remote access needs a stable public address with zero configuration
+  after installation, on every platform including Windows. The
+  `opentunnel` Rust client crate is embedded as a normal dependency
+  (no vendoring, no separate tunnel binary to install or supervise):
+  provisioning creates a tunnel identity, and the persisted identity
+  under `<state dir>/opentunnel` is what makes
+  `https://<id>.opentunnel.xyz` stable across restarts. Explicit
+  storage root (not the crate's XDG defaults) keeps the identity on
+  the correct per-platform state path on Windows.
+- Blind TLS: the relay routes by SNI; TLS terminates inside pcms, so
+  the relay never sees plaintext or the certificate private key. The
+  bearer token is still required for every MCP request; `/health`
+  stays unauthenticated exactly as locally.
+- Off by default (`[tunnel] enabled = false`). `pcms tunnel enable`
+  provisions first (relay unreachable = config untouched, re-running
+  resumes), then flips `enabled` in place preserving the rest of
+  `conf.toml`; `disable` flips it back and keeps the identity, so
+  re-enabling reuses the same address. The GUI Tunnel tab delegates
+  to the same CLI commands. Restart is required to apply either way;
+  the commands say so when a server is running.
+- Serving: `serve` spawns a detached tunnel task (root route `@` to
+  the configured local port, all-interfaces binds mapped to
+  loopback). Provisioning/connect failures log and retry with
+  backoff; the local listener is never blocked or taken down by a
+  tunnel failure. Bridge reconnects are handled inside the crate.
+- Host allowlist: when a list is configured and the tunnel is
+  enabled, the provisioned tunnel hostname is added to the effective
+  list (seeded from the persisted identity at startup, refreshed
+  after provisioning — this is the `AppState.tunnel_hostname` slot).
+  An empty configured list still means protection off; enabling the
+  tunnel never turns the allowlist on by itself.
+- Self-host escape hatch: `[tunnel] api_url` points the client at a
+  self-hosted relay instead of the hosted default. It is validated
+  at config load (http/https, host present, no credentials, query,
+  or fragment) because it is printed by `tunnel status` and shown in
+  the GUI.
+- Display surfaces (`tunnel status`, `pcms status`, manager
+  snapshot, skills bundle) read only the identity metadata hostname,
+  never the relay token or private key beside it.
+
 ## Safety model
 
 **Threat model: the bearer token is powerful; how powerful is
@@ -580,7 +625,7 @@ What the server does protect:
   directly to the public internet.
 - **`/health` is unauthenticated by design:** it answers liveness
   only (`{"status": "ok", "server": "pcms", "version":
-  "0.16.1"}`) and reveals nothing else.
+  "0.17.0"}`) and reveals nothing else.
 - **Logging discipline:** `server.log` rotates at 10 MiB × 5 backups
   and never contains the token (redaction); command text is logged
   raw, truncated to 200 chars — never put a secret in a command.
@@ -666,14 +711,15 @@ used).
 | `<state dir>/procs.tmp` | Transient atomic-write temp file |
 | `<state dir>/run.pid` | PID file written by `pcms start` (not the server) |
 | `<state dir>/run.log` | Launcher log: the server process's stdout/stderr |
+| `<state dir>/opentunnel/<profile>/` | Public-tunnel identity (hostname, certificate, private key, relay token) once provisioned; credential-equivalent |
 
 ## What is verified vs explicitly unverified
 
 Verified (implementation work, counts confirmed from the source):
 
-- **231 tests pass: 141 unit + 18 property + 7 garbage + 61
-  integration + 4 stress** (plus 1 ignored manual real-binary
-  soak; see TESTING.md). Clippy reports zero warnings
+- **262 tests pass: 163 unit + 6 GUI-binary + 18 property + 7
+  garbage + 64 integration + 4 stress** (plus 1 ignored manual
+  real-binary soak; see TESTING.md). Clippy reports zero warnings
   (`-D warnings`); `cargo fmt --check` is clean. CI runs the same
   suite split per kind, plus Windows build/clippy/fmt,
   `cargo audit` + `cargo deny`, and a coverage report with no

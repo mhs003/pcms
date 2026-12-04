@@ -67,6 +67,8 @@ pub struct Config {
     pub max_list_depth: usize,
     /// Safety controls (`[safety.*]` tables in conf.toml).
     pub safety: SafetyConfig,
+    /// Public tunnel controls (`[tunnel]` table in conf.toml).
+    pub tunnel: TunnelConfig,
     /// Directory holding `conf.toml` (Linux `$XDG_CONFIG_HOME/pcms` or
     /// `~/.config/pcms`; Windows `%APPDATA%\pcms`).
     pub config_dir: PathBuf,
@@ -75,6 +77,25 @@ pub struct Config {
     pub state_dir: PathBuf,
     /// User's home directory, used for redaction.
     pub home_dir: PathBuf,
+}
+
+/// `[tunnel]`: optional public tunnel (OpenTunnel). Disabled by
+/// default: enabling it publishes this server at a stable public
+/// HTTPS hostname (identity persisted under `<state dir>/opentunnel`),
+/// reachable by anyone who knows the URL. The bearer token is still
+/// required for every MCP request; `/health` stays unauthenticated.
+/// TLS terminates inside pcms, so the relay never sees plaintext or
+/// the certificate private key. `api_url` points at a self-hosted
+/// relay instead of the hosted default.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TunnelConfig {
+    /// Publish the server through the public tunnel when serving.
+    pub enabled: bool,
+    /// Relay API base URL (self-hosted). `None` uses the hosted
+    /// default (`https://opentunnel.xyz`). Must be http/https with a
+    /// host and no credentials, query, or fragment.
+    pub api_url: Option<String>,
 }
 
 /// Safety controls, grouped under the `[safety]` umbrella in conf.toml:
@@ -525,6 +546,16 @@ token = "{token}"
 # max_list_entries = 10000
 # max_list_depth = 32
 
+# Public tunnel (OpenTunnel), off by default. `pcms tunnel enable`
+# turns this on and provisions a stable public HTTPS hostname;
+# anyone who knows the URL can reach this server, and the bearer
+# token is still required for every MCP request. TLS terminates
+# inside pcms, so the relay never sees plaintext. Set api_url to
+# use a self-hosted relay instead of the hosted default.
+# [tunnel]
+# enabled = false
+# api_url = "https://opentunnel.xyz"
+
 # Safety: download_file is SSRF-guarded by default (public addresses
 # only, http/https, no URL credentials, every redirect re-checked).
 # Uncomment to allow downloads from loopback/private addresses:
@@ -750,6 +781,8 @@ struct FileConfig {
     max_list_depth: usize,
     #[serde(default)]
     safety: SafetyConfig,
+    #[serde(default)]
+    tunnel: TunnelConfig,
 }
 
 /// Load configuration from the resolved config path.
@@ -819,6 +852,7 @@ pub fn load_from(
         max_list_entries: file.max_list_entries,
         max_list_depth: file.max_list_depth,
         safety: file.safety,
+        tunnel: file.tunnel,
         config_dir: cfg_dir.to_path_buf(),
         state_dir: st_dir.to_path_buf(),
         home_dir: home.to_path_buf(),
@@ -981,6 +1015,14 @@ fn validate(file: &FileConfig, path: &Path) -> Result<(), String> {
             ));
         }
     }
+    if let Some(api_url) = &file.tunnel.api_url {
+        if let Err(reason) = validate_tunnel_api_url(api_url) {
+            return Err(format!(
+                "ERROR: tunnel.api_url is invalid in {}: {api_url:?} ({reason})",
+                path.display()
+            ));
+        }
+    }
     for host in &file.allowed_hosts {
         if crate::auth::parse_host(host).is_none() {
             return Err(format!(
@@ -988,6 +1030,27 @@ fn validate(file: &FileConfig, path: &Path) -> Result<(), String> {
                 path.display()
             ));
         }
+    }
+    Ok(())
+}
+
+/// Validate a `[tunnel] api_url` value: an http/https URL with a
+/// host and no credentials, query, or fragment (credentials would
+/// otherwise be printed by `pcms tunnel status` and shown in the
+/// GUI). Pure so it is unit-testable.
+pub fn validate_tunnel_api_url(value: &str) -> Result<(), String> {
+    let url = url::Url::parse(value.trim()).map_err(|e| format!("not a valid URL: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("scheme must be http or https".to_string());
+    }
+    if url.host_str().is_none() {
+        return Err("URL must have a host".to_string());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("URL must not contain credentials".to_string());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("URL must not contain a query or fragment".to_string());
     }
     Ok(())
 }
@@ -1000,35 +1063,42 @@ fn validate(file: &FileConfig, path: &Path) -> Result<(), String> {
 /// parsing it back, and the write is atomic (temp file in the same
 /// directory + rename) with mode 0600. The token is never logged.
 pub fn rotate_token_in_file(path: &Path, new_token: &str) -> Result<(), String> {
-    let content = match fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Err(format!(
-                "ERROR: config file not found: {}. Run `pcms init` to create it.",
-                path.display()
-            ));
-        }
-        Err(e) => {
-            return Err(format!(
-                "ERROR: cannot read config file {}: {e}",
-                path.display()
-            ));
-        }
-    };
+    let content = read_config_file(path)?;
     let new_content = replace_token_line(path, &content, new_token)?;
+    atomic_write_config(path, &new_content, "rotate")
+}
+
+/// Read the config file for an in-place rewrite, with the same
+/// missing-file guidance as the loader.
+fn read_config_file(path: &Path) -> Result<String, String> {
+    match fs::read_to_string(path) {
+        Ok(c) => Ok(c),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(format!(
+            "ERROR: config file not found: {}. Run `pcms init` to create it.",
+            path.display()
+        )),
+        Err(e) => Err(format!(
+            "ERROR: cannot read config file {}: {e}",
+            path.display()
+        )),
+    }
+}
+
+/// Atomically replace the config file at `path` with `content`:
+/// unique temp file in the same directory (mode 0600) + rename, so a
+/// crash cannot publish a half-written config. `tag` names the
+/// operation in the temp file name.
+fn atomic_write_config(path: &Path, content: &str, tag: &str) -> Result<(), String> {
     let dir = path.parent().unwrap_or(Path::new("."));
-    // Unique temp name in the same directory (same filesystem, so the
-    // rename is atomic); retried in case a stale temp file is lying
-    // around from an interrupted earlier rotation.
     let mut attempt = 0;
     let tmp_path = loop {
         let name = if attempt == 0 {
-            format!(".conf.toml.rotate-{}", std::process::id())
+            format!(".conf.toml.{tag}-{}", std::process::id())
         } else {
-            format!(".conf.toml.rotate-{}-{attempt}", std::process::id())
+            format!(".conf.toml.{tag}-{}-{attempt}", std::process::id())
         };
         let candidate = dir.join(name);
-        match create_token_temp(&candidate, &new_content) {
+        match create_token_temp(&candidate, content) {
             Ok(()) => break candidate,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 100 => {
                 attempt += 1;
@@ -1256,6 +1326,203 @@ fn replace_token_line(path: &Path, content: &str, new_token: &str) -> Result<Str
     Ok(out)
 }
 
+/// Set `[tunnel] enabled` in the config file at `path`, IN PLACE:
+/// every other line — settings, comments, formatting — is preserved,
+/// and a file with no `[tunnel]` table gets one appended. Handles the
+/// `[tunnel]` table, a top-level inline `tunnel = { ... }` table, and
+/// dotted `tunnel.enabled` / `tunnel.api_url` keys. The file is first
+/// parsed (a malformed file is an error and is left untouched), the
+/// result is validated by parsing it back (enabled flag flipped,
+/// `api_url` and token unchanged), and the write is atomic with
+/// mode 0600, exactly like [`rotate_token_in_file`].
+pub fn set_tunnel_enabled_in_file(path: &Path, enabled: bool) -> Result<(), String> {
+    let content = read_config_file(path)?;
+    let new_content = replace_tunnel_enabled(path, &content, enabled)?;
+    atomic_write_config(path, &new_content, "tunnel")
+}
+
+/// The section name of a TOML table header line (`[tunnel]`,
+/// `[ safety.shell ] # comment`), or `None` for any other line.
+fn table_header(body: &str) -> Option<String> {
+    let trimmed = body.trim_start();
+    if trimmed.starts_with('#') || !trimmed.starts_with('[') || trimmed.starts_with("[[") {
+        return None;
+    }
+    let close = trimmed.find(']')?;
+    let name: String = trimmed[1..close]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+/// If `body` is an uncommented `key = ...` assignment for `want`,
+/// return (indent, trailing comment) so the caller can rewrite the
+/// value while preserving both.
+fn assignment_parts<'a>(body: &'a str, want: &str) -> Option<(&'a str, &'a str)> {
+    if body.trim_start().starts_with('#') {
+        return None;
+    }
+    let eq = body.find('=')?;
+    if body[..eq].trim() != want {
+        return None;
+    }
+    let indent_len = body.len() - body.trim_start().len();
+    let trailing = match body[eq + 1..].find('#') {
+        Some(i) => &body[eq + 1 + i..],
+        None => "",
+    };
+    Some((&body[..indent_len], trailing))
+}
+
+fn replace_tunnel_enabled(path: &Path, content: &str, enabled: bool) -> Result<String, String> {
+    let before: FileConfig = toml::from_str(content)
+        .map_err(|e| format!("ERROR: cannot parse config file {}: {e}", path.display()))?;
+
+    // Split into (body, terminator) lines, preserving terminators.
+    let mut lines: Vec<(String, String)> = Vec::new();
+    for chunk in content.split_inclusive('\n') {
+        let (body, term) = match chunk.strip_suffix("\r\n") {
+            Some(b) => (b, "\r\n"),
+            None => match chunk.strip_suffix('\n') {
+                Some(b) => (b, "\n"),
+                None => (chunk, ""),
+            },
+        };
+        lines.push((body.to_string(), term.to_string()));
+    }
+
+    let mut section: Option<String> = None;
+    let mut tunnel_header: Option<usize> = None;
+    let mut last_dotted_tunnel: Option<usize> = None;
+    let mut done = false;
+    for (i, line) in lines.iter_mut().enumerate() {
+        let body = line.0.clone();
+        if let Some(name) = table_header(&body) {
+            if name == "tunnel" && tunnel_header.is_none() {
+                tunnel_header = Some(i);
+            }
+            section = Some(name);
+            continue;
+        }
+        match section.as_deref() {
+            None => {
+                // Top level: dotted key or inline table.
+                if let Some((indent, trailing)) = assignment_parts(&body, "tunnel.enabled") {
+                    let trailing = if trailing.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {trailing}")
+                    };
+                    line.0 = format!("{indent}tunnel.enabled = {enabled}{trailing}");
+                    done = true;
+                    break;
+                }
+                if assignment_parts(&body, "tunnel.api_url").is_some() {
+                    last_dotted_tunnel = Some(i);
+                    continue;
+                }
+                if let Some((indent, trailing)) = assignment_parts(&body, "tunnel") {
+                    if !body.contains('}') {
+                        return Err(format!(
+                            "ERROR: refusing to rewrite {}: multi-line inline [tunnel] table; set enabled manually",
+                            path.display()
+                        ));
+                    }
+                    let trailing = if trailing.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {trailing}")
+                    };
+                    let api = match &before.tunnel.api_url {
+                        Some(api_url) => format!(
+                            ", api_url = \"{}\"",
+                            api_url.replace('\\', "\\\\").replace('"', "\\\"")
+                        ),
+                        None => String::new(),
+                    };
+                    line.0 = format!("{indent}tunnel = {{ enabled = {enabled}{api} }}{trailing}");
+                    done = true;
+                    break;
+                }
+            }
+            Some("tunnel") => {
+                if let Some((indent, trailing)) = assignment_parts(&body, "enabled") {
+                    let trailing = if trailing.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {trailing}")
+                    };
+                    line.0 = format!("{indent}enabled = {enabled}{trailing}");
+                    done = true;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !done {
+        if let Some(header) = tunnel_header {
+            // [tunnel] exists but has no enabled key: insert one.
+            let term = if lines[header].1.is_empty() {
+                "\n".to_string()
+            } else {
+                lines[header].1.clone()
+            };
+            if lines[header].1.is_empty() {
+                lines[header].1 = term.clone();
+            }
+            lines.insert(header + 1, (format!("enabled = {enabled}"), term));
+        } else if let Some(dotted) = last_dotted_tunnel {
+            // Dotted tunnel.* keys already created the table; a later
+            // [tunnel] header would be a duplicate definition.
+            let term = if lines[dotted].1.is_empty() {
+                "\n".to_string()
+            } else {
+                lines[dotted].1.clone()
+            };
+            if lines[dotted].1.is_empty() {
+                lines[dotted].1 = term.clone();
+            }
+            lines.insert(dotted + 1, (format!("tunnel.enabled = {enabled}"), term));
+        } else {
+            if let Some(last) = lines.last_mut() {
+                if last.1.is_empty() {
+                    last.1 = "\n".to_string();
+                }
+            }
+            lines.push(("[tunnel]".to_string(), "\n".to_string()));
+            lines.push((format!("enabled = {enabled}"), "\n".to_string()));
+        }
+    }
+
+    let out: String = lines
+        .iter()
+        .map(|(body, term)| format!("{body}{term}"))
+        .collect();
+    let after: FileConfig = toml::from_str(&out).map_err(|e| {
+        format!(
+            "ERROR: refusing to write {}: replacement did not parse: {e}",
+            path.display()
+        )
+    })?;
+    if after.tunnel.enabled != enabled
+        || after.tunnel.api_url != before.tunnel.api_url
+        || after.token != before.token
+    {
+        return Err(format!(
+            "ERROR: refusing to write {}: replacement did not take effect",
+            path.display()
+        ));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1300,6 +1567,8 @@ mod tests {
         assert_eq!(cfg.safety.process.max_processes, 32);
         assert_eq!(cfg.safety.process.output_disk_cap_bytes, 10 * 1024 * 1024);
         assert_eq!(cfg.safety.process.ttl_secs, 86_400);
+        assert!(!cfg.tunnel.enabled);
+        assert_eq!(cfg.tunnel.api_url, None);
         assert!(!cfg.safety.read_only);
         assert!(cfg.safety.tools.allow.is_empty() && cfg.safety.tools.deny.is_empty());
         assert!(cfg.safety.paths.allow.is_empty() && cfg.safety.paths.deny.is_empty());
@@ -1420,6 +1689,166 @@ mod tests {
         assert!(err.contains("unknown tool name"), "error: {err}");
         let err = load_toml(&dir, "token = \"t\"\n[safety.bogus]\nx = 1\n").unwrap_err();
         assert!(err.contains("unknown field"), "error: {err}");
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tunnel_table_parses_and_validates_api_url() {
+        let dir = tmp_dir("tunnel");
+        let cfg = load_toml(
+            &dir,
+            "token = \"t\"\n[tunnel]\nenabled = true\napi_url = \"https://relay.example.com\"\n",
+        )
+        .unwrap();
+        assert!(cfg.tunnel.enabled);
+        assert_eq!(
+            cfg.tunnel.api_url.as_deref(),
+            Some("https://relay.example.com")
+        );
+        // Self-hosted http (e.g. a LAN relay) is allowed.
+        let cfg = load_toml(
+            &dir,
+            "token = \"t\"\n[tunnel]\napi_url = \"http://127.0.0.1:8080\"\n",
+        )
+        .unwrap();
+        assert!(!cfg.tunnel.enabled);
+        for bad in [
+            "not a url",
+            "ftp://relay.example.com",
+            "https://user:pass@relay.example.com",
+            "https://relay.example.com/?x=1",
+            "https://relay.example.com/#frag",
+            "https://",
+        ] {
+            let err = load_toml(
+                &dir,
+                &format!("token = \"t\"\n[tunnel]\napi_url = \"{bad}\"\n"),
+            )
+            .unwrap_err();
+            assert!(err.contains("tunnel.api_url"), "{bad}: {err}");
+        }
+        let err = load_toml(&dir, "token = \"t\"\n[tunnel]\nenabeld = true\n").unwrap_err();
+        assert!(err.contains("unknown field"), "error: {err}");
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_tunnel_enabled_preserves_rest_of_file() {
+        let dir = tmp_dir("tunnel-set");
+        let path = dir.join("conf.toml");
+        // No [tunnel] table: one is appended, everything else intact.
+        stdfs::write(
+            &path,
+            "# mine\ntoken = \"sekrit\" # keep\nport = 18765\n\n[safety.shell]\nmode = \"deny\"\n",
+        )
+        .unwrap();
+        set_tunnel_enabled_in_file(&path, true).unwrap();
+        let text = stdfs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("# mine\ntoken = \"sekrit\" # keep\n"),
+            "{text}"
+        );
+        assert!(text.contains("[safety.shell]\nmode = \"deny\"\n"), "{text}");
+        assert!(text.ends_with("[tunnel]\nenabled = true\n"), "{text}");
+        let cfg = load_from(
+            &path,
+            &dir,
+            &dir.join("state"),
+            &PathBuf::from("/home/test"),
+        )
+        .unwrap();
+        assert!(cfg.tunnel.enabled);
+        assert_eq!(cfg.token, "sekrit");
+
+        // Existing [tunnel] with api_url and a comment: only the
+        // enabled value flips.
+        stdfs::write(
+            &path,
+            "token = \"sekrit\"\n[tunnel]\nenabled = true # public!\napi_url = \"https://relay.example.com\"\n",
+        )
+        .unwrap();
+        set_tunnel_enabled_in_file(&path, false).unwrap();
+        let text = stdfs::read_to_string(&path).unwrap();
+        assert!(text.contains("enabled = false # public!"), "{text}");
+        assert!(
+            text.contains("api_url = \"https://relay.example.com\""),
+            "{text}"
+        );
+
+        // [tunnel] without enabled: key inserted under the header.
+        stdfs::write(
+            &path,
+            "token = \"sekrit\"\n[tunnel]\napi_url = \"https://relay.example.com\"\n",
+        )
+        .unwrap();
+        set_tunnel_enabled_in_file(&path, true).unwrap();
+        let cfg = load_from(
+            &path,
+            &dir,
+            &dir.join("state"),
+            &PathBuf::from("/home/test"),
+        )
+        .unwrap();
+        assert!(cfg.tunnel.enabled);
+        assert_eq!(
+            cfg.tunnel.api_url.as_deref(),
+            Some("https://relay.example.com")
+        );
+
+        // Inline table and dotted keys keep api_url.
+        stdfs::write(
+            &path,
+            "token = \"sekrit\"\ntunnel = { enabled = false, api_url = \"https://relay.example.com\" }\n",
+        )
+        .unwrap();
+        set_tunnel_enabled_in_file(&path, true).unwrap();
+        let cfg = load_from(
+            &path,
+            &dir,
+            &dir.join("state"),
+            &PathBuf::from("/home/test"),
+        )
+        .unwrap();
+        assert!(cfg.tunnel.enabled);
+        assert_eq!(
+            cfg.tunnel.api_url.as_deref(),
+            Some("https://relay.example.com")
+        );
+
+        stdfs::write(
+            &path,
+            "token = \"sekrit\"\ntunnel.api_url = \"https://relay.example.com\"\n",
+        )
+        .unwrap();
+        set_tunnel_enabled_in_file(&path, true).unwrap();
+        let cfg = load_from(
+            &path,
+            &dir,
+            &dir.join("state"),
+            &PathBuf::from("/home/test"),
+        )
+        .unwrap();
+        assert!(cfg.tunnel.enabled);
+        assert_eq!(
+            cfg.tunnel.api_url.as_deref(),
+            Some("https://relay.example.com")
+        );
+
+        // An `enabled` key in another table is never touched.
+        stdfs::write(
+            &path,
+            "token = \"sekrit\"\n[safety.audit]\nenabled = true\n",
+        )
+        .unwrap();
+        set_tunnel_enabled_in_file(&path, true).unwrap();
+        let text = stdfs::read_to_string(&path).unwrap();
+        assert!(text.contains("[safety.audit]\nenabled = true\n"), "{text}");
+        assert!(text.ends_with("[tunnel]\nenabled = true\n"), "{text}");
+
+        // Malformed file: error, untouched.
+        stdfs::write(&path, "token = [\n").unwrap();
+        assert!(set_tunnel_enabled_in_file(&path, true).is_err());
+        assert_eq!(stdfs::read_to_string(&path).unwrap(), "token = [\n");
         let _ = stdfs::remove_dir_all(&dir);
     }
 

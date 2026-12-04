@@ -20,6 +20,7 @@ pub mod screen;
 pub mod server;
 pub mod skills;
 pub mod tools;
+pub mod tunnel;
 
 /// MCP server name, also the `/health` `server` field.
 pub const SERVER_NAME: &str = "pcms";

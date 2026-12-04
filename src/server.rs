@@ -73,6 +73,11 @@ pub struct AppState {
     pub request_semaphore: Arc<tokio::sync::Semaphore>,
     /// JSONL audit log (`[safety.audit]`, see `crate::audit`).
     pub audit: Arc<crate::audit::AuditLog>,
+    /// Provisioned public-tunnel hostname, once known. Added to a
+    /// configured Host allowlist (see
+    /// `crate::tunnel::effective_allowed_hosts`); never turns the
+    /// allowlist on by itself.
+    pub tunnel_hostname: Arc<std::sync::RwLock<Option<String>>>,
 }
 
 impl AppState {
@@ -90,7 +95,16 @@ impl AppState {
             &config.audit_file(),
             config.safety.audit.enabled,
         ));
+        // Seed from a previously provisioned identity so the Host
+        // allowlist accepts the tunnel hostname from the first
+        // request; the tunnel task refreshes it after provisioning.
+        let tunnel_hostname = if config.tunnel.enabled {
+            crate::tunnel::identity_hostname(&config)
+        } else {
+            None
+        };
         Self {
+            tunnel_hostname: Arc::new(std::sync::RwLock::new(tunnel_hostname)),
             config,
             redactor,
             audit,
@@ -163,7 +177,20 @@ async fn auth_middleware(
     // `pcms rotate-token` swaps it here via SIGHUP, so the next request
     // after a rotation is authorised against the new token.
     let token = state.redactor.token();
-    match auth::authorize(&path, req.headers(), &token, &state.config.allowed_hosts) {
+    let tunnel_hostname = if state.config.tunnel.enabled {
+        state
+            .tunnel_hostname
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    } else {
+        None
+    };
+    let allowed_hosts = crate::tunnel::effective_allowed_hosts(
+        &state.config.allowed_hosts,
+        tunnel_hostname.as_deref(),
+    );
+    match auth::authorize(&path, req.headers(), &token, &allowed_hosts) {
         Ok(()) => {
             state.auth_limiter.record_success(ip);
             // Concurrency bound, taken only after auth so unauthenticated
@@ -289,6 +316,13 @@ pub async fn run(state: AppState) -> Result<(), String> {
     // touching the listener or the registry.
     #[cfg(unix)]
     std::mem::drop(tokio::spawn(reload_token_on_sighup(state.clone())));
+    // Optional public tunnel (`[tunnel] enabled`): detached task,
+    // failure-isolated from the local listener (see `crate::tunnel`).
+    crate::tunnel::spawn(
+        state.config.clone(),
+        state.tunnel_hostname.clone(),
+        state.redactor.clone(),
+    );
     let mut backoff_idx = 0usize;
     loop {
         let started = Instant::now();

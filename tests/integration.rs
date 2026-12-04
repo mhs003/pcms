@@ -1768,6 +1768,55 @@ async fn cli_start_status_stop_cycle() {
     let _ = std::fs::remove_dir_all(&state_home);
 }
 
+#[test]
+fn cli_tunnel_status_and_disable_are_offline() {
+    // `tunnel status`/`disable` never touch the network: status reads
+    // config + persisted identity only, disable rewrites conf.toml.
+    // (`tunnel enable` provisions against the relay, so it is covered
+    // by unit tests + manual E2E, not this suite.)
+    let config_home = unique_dir("cli-tunnel-config");
+    let state_home = unique_dir("cli-tunnel-state");
+    let env = cli_env(&config_home, &state_home);
+    let conf_path = config_home.join("pcms").join("conf.toml");
+
+    let (ok, stdout, stderr) = run_cli_with_env(&["init"], &env);
+    assert!(ok, "pcms init failed: {stdout} {stderr}");
+    let mut conf = std::fs::read_to_string(&conf_path).unwrap();
+    assert!(conf.contains("[tunnel]"), "init template: {conf}");
+    assert!(conf.contains("# enabled = false"), "init template: {conf}");
+    // Pin to a free port: the template default (8765) may have a real
+    // server answering /health, which would flip the status line.
+    conf.push_str(&format!("host = \"127.0.0.1\"\nport = {}\n", free_port()));
+    std::fs::write(&conf_path, conf).unwrap();
+
+    let (ok, stdout, stderr) = run_cli_with_env(&["tunnel", "status"], &env);
+    assert!(ok, "tunnel status failed: {stdout} {stderr}");
+    assert!(stdout.contains("tunnel: disabled"), "{stdout}");
+    assert!(stdout.contains("not provisioned yet"), "{stdout}");
+    assert!(stdout.contains("https://opentunnel.xyz"), "{stdout}");
+    assert!(stdout.contains("hosted default"), "{stdout}");
+    assert!(stdout.contains("not running"), "{stdout}");
+
+    let (ok, stdout, stderr) = run_cli_with_env(&["tunnel", "disable"], &env);
+    assert!(ok, "tunnel disable failed: {stdout} {stderr}");
+    assert!(stdout.contains("Public tunnel disabled"), "{stdout}");
+    let conf = std::fs::read_to_string(&conf_path).unwrap();
+    assert!(conf.contains("[tunnel]\nenabled = false"), "{conf}");
+
+    // Help lists the tunnel subcommand; its own help lists the verbs.
+    let (ok, stdout, _) = run_cli_with_env(&["--help"], &env);
+    assert!(ok);
+    assert!(stdout.contains("tunnel"), "help: {stdout}");
+    let (ok, stdout, _) = run_cli_with_env(&["tunnel", "--help"], &env);
+    assert!(ok);
+    for verb in ["enable", "disable", "status"] {
+        assert!(stdout.contains(verb), "tunnel help: {stdout}");
+    }
+
+    let _ = std::fs::remove_dir_all(&config_home);
+    let _ = std::fs::remove_dir_all(&state_home);
+}
+
 #[tokio::test]
 async fn cli_stop_restart_refuse_unidentified_responding_server() {
     // A server started under one XDG home, addressed from another:

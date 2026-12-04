@@ -80,6 +80,7 @@ pub fn make_state(tag: &str) -> (AppState, PathBuf) {
         max_list_entries: 10_000,
         max_list_depth: 32,
         safety: Default::default(),
+        tunnel: Default::default(),
         config_dir: config_dir.clone(),
         state_dir: state_dir.clone(),
         home_dir: home_dir.clone(),

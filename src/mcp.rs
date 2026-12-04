@@ -342,6 +342,7 @@ mod tests {
                 max_list_entries: 10_000,
                 max_list_depth: 32,
                 safety: Default::default(),
+                tunnel: Default::default(),
                 config_dir: dir.clone(),
                 state_dir: dir.join("state"),
                 home_dir: "/home/test".into(),
@@ -364,6 +365,7 @@ mod tests {
                 &dir.join("state").join("audit.log"),
                 true,
             )),
+            tunnel_hostname: std::sync::Arc::new(std::sync::RwLock::new(None)),
         }
     }
 

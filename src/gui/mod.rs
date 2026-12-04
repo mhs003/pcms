@@ -6,8 +6,8 @@
 pub mod ui;
 
 use gpui::{
-    actions, div, prelude::*, px, size, App, Application, Bounds, ClickEvent, Context, FontWeight,
-    KeyBinding, Render, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    actions, div, prelude::*, px, size, App, Application, Bounds, ClickEvent, ClipboardItem,
+    Context, FontWeight, KeyBinding, Render, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use pcms::manager::{
     open_path, perform, snapshot, AutostartState, ManagerAction, ManagerSnapshot, ServerState,
@@ -166,6 +166,61 @@ impl ManagerApp {
             )
     }
 
+    fn message_callout(&self, cli_missing: bool) -> Option<Callout> {
+        if let Some(busy) = &self.busy {
+            Some(
+                Callout::new(Severity::Info, busy.clone())
+                    .description("Status refreshes automatically every two seconds."),
+            )
+        } else if let Some((success, message)) = &self.message {
+            Some(
+                Callout::new(
+                    if *success {
+                        Severity::Success
+                    } else {
+                        Severity::Error
+                    },
+                    if *success {
+                        "Action completed"
+                    } else {
+                        "Action failed"
+                    },
+                )
+                .description(message.clone()),
+            )
+        } else if cli_missing {
+            Some(
+                Callout::new(Severity::Warning, "pcms CLI not found")
+                    .description("Place pcms beside pcms-gui or install it on PATH."),
+            )
+        } else {
+            None
+        }
+    }
+
+    fn copy_button(
+        &self,
+        cx: &mut Context<Self>,
+        id: &'static str,
+        label: &'static str,
+        value: Option<String>,
+    ) -> Button {
+        let disabled = value.is_none() || self.busy.is_some();
+        Button::new(id, label)
+            .size(ButtonSize::Medium)
+            .variant(ButtonVariant::Outlined)
+            .disabled(disabled)
+            .on_click(
+                cx.listener(move |this, _: &ClickEvent, _: &mut Window, cx| {
+                    if let Some(value) = &value {
+                        cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                        this.message = Some((true, format!("Copied {value}")));
+                        cx.notify();
+                    }
+                }),
+            )
+    }
+
     fn status_color(&self) -> LabelColor {
         match self.snapshot.state {
             ServerState::Running => LabelColor::Success,
@@ -229,35 +284,7 @@ impl ManagerApp {
                 !config_ready || cli_missing || snapshot.autostart == AutostartState::Disabled,
             ));
 
-        let message = if let Some(busy) = &self.busy {
-            Some(
-                Callout::new(Severity::Info, busy.clone())
-                    .description("Status refreshes automatically every two seconds."),
-            )
-        } else if let Some((success, message)) = &self.message {
-            Some(
-                Callout::new(
-                    if *success {
-                        Severity::Success
-                    } else {
-                        Severity::Error
-                    },
-                    if *success {
-                        "Action completed"
-                    } else {
-                        "Action failed"
-                    },
-                )
-                .description(message.clone()),
-            )
-        } else if cli_missing {
-            Some(
-                Callout::new(Severity::Warning, "pcms CLI not found")
-                    .description("Place pcms beside pcms-gui or install it on PATH."),
-            )
-        } else {
-            None
-        };
+        let message = self.message_callout(cli_missing);
 
         div()
             .flex()
@@ -314,6 +341,22 @@ impl ManagerApp {
                     ))
                     .child(detail_row("Start at login", snapshot.autostart.label()))
                     .child(detail_row(
+                        "Tunnel",
+                        match &snapshot.tunnel {
+                            Some(tunnel) if tunnel.enabled => "Enabled".into(),
+                            Some(_) => "Disabled".into(),
+                            None => "—".into(),
+                        },
+                    ))
+                    .child(detail_row(
+                        "Public MCP URL",
+                        snapshot
+                            .tunnel
+                            .as_ref()
+                            .and_then(|tunnel| tunnel.mcp_url.clone())
+                            .unwrap_or_else(|| "—".into()),
+                    ))
+                    .child(detail_row(
                         "CLI",
                         snapshot
                             .cli_path
@@ -364,7 +407,7 @@ impl ManagerApp {
                                     .variant(ButtonVariant::Outlined)
                                     .on_click(cx.listener(
                                         |this, _: &ClickEvent, _: &mut Window, cx| {
-                                            this.tab = 1;
+                                            this.tab = 2;
                                             cx.notify();
                                         },
                                     )),
@@ -379,6 +422,98 @@ impl ManagerApp {
                     .size(LabelSize::Small)
                     .color(LabelColor::Muted),
                 ),
+            )
+    }
+
+    fn render_tunnel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let snapshot = self.snapshot.clone();
+        let config_ready = snapshot.config_exists && snapshot.state != ServerState::ConfigError;
+        let cli_missing = snapshot.cli_path.is_none();
+        let tunnel = snapshot.tunnel.clone();
+        let enabled = tunnel.as_ref().is_some_and(|tunnel| tunnel.enabled);
+        let message = self.message_callout(cli_missing);
+
+        let state_value = match &tunnel {
+            Some(tunnel) if tunnel.enabled => "Enabled".to_string(),
+            Some(_) => "Disabled".to_string(),
+            None => "—".to_string(),
+        };
+        let public_url = tunnel.as_ref().and_then(|tunnel| tunnel.public_url.clone());
+        let mcp_url = tunnel.as_ref().and_then(|tunnel| tunnel.mcp_url.clone());
+        let relay = match &tunnel {
+            Some(tunnel) => format!(
+                "{} ({})",
+                tunnel.api_url,
+                if tunnel.api_is_default {
+                    "hosted default"
+                } else {
+                    "self-hosted"
+                }
+            ),
+            None => "—".to_string(),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(
+                card()
+                    .child(card_title("Public tunnel"))
+                    .child(
+                        Label::new(
+                            "Publish this server at a stable public HTTPS hostname (OpenTunnel).                              Anyone who knows the URL can reach pcms; the bearer token is still                              required for every MCP request. TLS terminates inside pcms, so the                              relay never sees plaintext. Restart pcms after enabling or disabling                              if it is already running.",
+                        )
+                        .size(LabelSize::Small)
+                        .color(LabelColor::Muted),
+                    )
+                    .child(Divider::horizontal())
+                    .child(detail_row("Tunnel", state_value))
+                    .child(detail_row(
+                        "Public URL",
+                        public_url.clone().unwrap_or_else(|| {
+                            "not provisioned yet".into()
+                        }),
+                    ))
+                    .child(detail_row(
+                        "Public MCP URL",
+                        mcp_url.clone().unwrap_or_else(|| "—".into()),
+                    ))
+                    .child(detail_row("Relay API", relay))
+                    .child(detail_row("Server", snapshot.state.label().into()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(self.action_button(
+                                cx,
+                                "enable-tunnel",
+                                ManagerAction::TunnelEnable,
+                                ButtonVariant::TintedAccent,
+                                !config_ready || cli_missing || enabled,
+                            ))
+                            .child(self.action_button(
+                                cx,
+                                "disable-tunnel",
+                                ManagerAction::TunnelDisable,
+                                ButtonVariant::TintedError,
+                                !config_ready || cli_missing || !enabled,
+                            ))
+                            .child(self.copy_button(
+                                cx,
+                                "copy-tunnel-mcp-url",
+                                "Copy MCP URL",
+                                mcp_url,
+                            ))
+                            .child(self.copy_button(
+                                cx,
+                                "copy-tunnel-public-url",
+                                "Copy public URL",
+                                public_url,
+                            )),
+                    )
+                    .when_some(message, |this, message| this.child(message)),
             )
     }
 
@@ -454,10 +589,10 @@ impl ManagerApp {
 
 impl Render for ManagerApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = if self.tab == 1 {
-            self.render_logs(cx).into_any_element()
-        } else {
-            self.render_overview(cx).into_any_element()
+        let content = match self.tab {
+            1 => self.render_tunnel(cx).into_any_element(),
+            2 => self.render_logs(cx).into_any_element(),
+            _ => self.render_overview(cx).into_any_element(),
         };
 
         div()
@@ -498,7 +633,7 @@ impl Render for ManagerApp {
                     ),
             )
             .child(
-                TabBar::new("manager-tabs", ["Overview", "Logs"])
+                TabBar::new("manager-tabs", ["Overview", "Tunnel", "Logs"])
                     .selected(self.tab)
                     .on_select(usize_listener(cx, |this, tab, cx| {
                         this.tab = tab;

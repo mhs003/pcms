@@ -71,6 +71,10 @@ pub struct ManagerSnapshot {
     pub autostart: AutostartState,
     pub cli_path: Option<PathBuf>,
     pub logs: Vec<String>,
+    /// Public-tunnel state for the Tunnel tab and the Overview
+    /// quick reference. `None` when there is no usable config.
+    /// Never carries credentials (see `crate::tunnel::TunnelInfo`).
+    pub tunnel: Option<crate::tunnel::TunnelInfo>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +85,8 @@ pub enum ManagerAction {
     Restart,
     Enable,
     Disable,
+    TunnelEnable,
+    TunnelDisable,
 }
 
 impl ManagerAction {
@@ -92,6 +98,8 @@ impl ManagerAction {
             ManagerAction::Restart => "Restart",
             ManagerAction::Enable => "Enable at login",
             ManagerAction::Disable => "Disable at login",
+            ManagerAction::TunnelEnable => "Enable tunnel",
+            ManagerAction::TunnelDisable => "Disable tunnel",
         }
     }
 
@@ -103,6 +111,8 @@ impl ManagerAction {
             ManagerAction::Restart => Some(&["restart"]),
             ManagerAction::Enable => Some(&["enable"]),
             ManagerAction::Disable => Some(&["disable"]),
+            ManagerAction::TunnelEnable => Some(&["tunnel", "enable"]),
+            ManagerAction::TunnelDisable => Some(&["tunnel", "disable"]),
         }
     }
 }
@@ -391,6 +401,7 @@ pub fn snapshot() -> ManagerSnapshot {
             autostart,
             cli_path,
             logs: collect_logs(&fallback_state_dir),
+            tunnel: None,
         };
     }
 
@@ -411,6 +422,7 @@ pub fn snapshot() -> ManagerSnapshot {
                 autostart,
                 cli_path,
                 logs: collect_logs(&fallback_state_dir),
+                tunnel: None,
             };
         }
     };
@@ -448,6 +460,7 @@ pub fn snapshot() -> ManagerSnapshot {
         autostart,
         cli_path,
         logs: collect_logs(&cfg.state_dir),
+        tunnel: Some(crate::tunnel::info(&cfg)),
     }
 }
 
@@ -731,6 +744,20 @@ mod tests {
             parse_health_response("HTTP/1.1 401 Unauthorized\r\n\r\n{}"),
             None
         );
+    }
+
+    #[test]
+    fn tunnel_actions_delegate_to_cli() {
+        assert_eq!(
+            ManagerAction::TunnelEnable.cli_args(),
+            Some(&["tunnel", "enable"][..])
+        );
+        assert_eq!(
+            ManagerAction::TunnelDisable.cli_args(),
+            Some(&["tunnel", "disable"][..])
+        );
+        assert_eq!(ManagerAction::TunnelEnable.label(), "Enable tunnel");
+        assert_eq!(ManagerAction::TunnelDisable.label(), "Disable tunnel");
     }
 
     #[test]

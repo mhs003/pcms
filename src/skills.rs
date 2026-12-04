@@ -27,6 +27,8 @@ struct SkillContext {
     max_download_bytes: u64,
     max_shell_output_bytes: u64,
     max_process_output_bytes: u64,
+    tunnel_enabled: bool,
+    tunnel_mcp_url: Option<String>,
 }
 
 impl SkillContext {
@@ -44,6 +46,8 @@ impl SkillContext {
             max_download_bytes: config.max_download_bytes,
             max_shell_output_bytes: config.max_shell_output_bytes,
             max_process_output_bytes: config.max_process_output_bytes,
+            tunnel_enabled: config.tunnel.enabled,
+            tunnel_mcp_url: crate::tunnel::info(config).mcp_url,
         }
     }
 
@@ -63,6 +67,8 @@ impl SkillContext {
             max_download_bytes: 2 * 1024 * 1024 * 1024,
             max_shell_output_bytes: 1024 * 1024,
             max_process_output_bytes: 1024 * 1024,
+            tunnel_enabled: false,
+            tunnel_mcp_url: None,
         }
     }
 }
@@ -201,6 +207,7 @@ Use pcms to inspect and control this computer through MCP tools. Prefer the narr
 - Untracked process kills allowed: {allow_untracked}
 - Path allow roots: {path_allow}
 - Path deny roots: {path_deny}
+- Public tunnel: {tunnel_state}
 
 The bearer token is deliberately not included in this skill. Never print, copy, log, or commit it.
 
@@ -265,6 +272,10 @@ deny = []
 [safety.paths]
 allow = []
 deny = []
+
+[tunnel]
+enabled = false
+# api_url = "https://opentunnel.xyz"  # self-hosted relay override
 ```
 
 Configuration rules:
@@ -276,6 +287,7 @@ Configuration rules:
 - Read-only mode exposes read-class tools unless an explicit tool allow list says otherwise.
 - `unrestricted` shell mode is root-equivalent for anyone holding the token. Enable it only when that access level is intended.
 - Keep the audit log enabled unless the user explicitly accepts losing that record.
+- The public tunnel (`[tunnel]`, OpenTunnel) is off by default. Enabling it publishes pcms at a stable public HTTPS hostname; anyone who knows the URL can reach the server and the bearer token is still required. Never enable it without the user's explicit request.
 
 ## CLI
 
@@ -289,6 +301,7 @@ Configuration rules:
 - `pcms rotate-token` replaces the token, reloads it, verifies the old token is rejected, and prints the new token once.
 - `pcms enable --now` enables start-on-login and starts now. On Windows, registering the Task Scheduler task may require an elevated terminal (Run as administrator); a `schtasks` "Access is denied" failure means no login service was installed.
 - `pcms disable` stops and disables start-on-login.
+- `pcms tunnel enable` provisions the stable public hostname, enables the public tunnel, and prints the public and MCP URLs; `pcms tunnel disable` turns it off (the address is kept for re-enable); `pcms tunnel status` shows tunnel state. Restart pcms after enabling or disabling if it is running.
 - `pcms skills` prints this skill. Use `pcms skills --json` for the machine-readable bundle or `pcms skills --output <directory>` to write `pcms/SKILL.md` under that directory.
 
 ## Troubleshooting
@@ -337,6 +350,11 @@ Configuration rules:
         max_read_bytes = ctx.max_read_bytes,
         max_write_bytes = ctx.max_write_bytes,
         max_download_bytes = ctx.max_download_bytes,
+        tunnel_state = match (ctx.tunnel_enabled, &ctx.tunnel_mcp_url) {
+            (true, Some(url)) => format!("enabled, public MCP URL {}", code(url)),
+            (true, None) => "enabled, not provisioned yet".to_string(),
+            (false, _) => "disabled".to_string(),
+        },
     )
 }
 
@@ -368,6 +386,8 @@ mod tests {
         assert!(markdown.contains("# pcms\n"));
         assert!(markdown.contains("## Configuration"));
         assert!(markdown.contains("## CLI"));
+        assert!(markdown.contains("pcms tunnel enable"));
+        assert!(markdown.contains("Public tunnel: disabled"));
         assert!(!markdown.contains("token ="));
     }
 
