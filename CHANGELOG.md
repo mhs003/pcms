@@ -7,6 +7,16 @@ This file records releases of `pcms` from 0.7.0 onward.
 
 ## [Unreleased]
 
+## [0.16.1] — 2026-12-04
+
+### Changed
+
+- Removed the vendored `xattr` copy (`vendor/xattr`) and the
+  `[patch.crates-io]` entry. `xattr` is now used purely as a
+  crates.io dependency; `libc` is pinned below 0.2.190, whose
+  removal of `ENOATTR` on Linux is what `xattr 0.2.3` (pulled in
+  through GPUI) does not compile against.
+
 ## [0.16.0] — 2026-12-04
 
 ### Added
