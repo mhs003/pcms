@@ -7,6 +7,13 @@ This file records releases of `pcms` from 0.7.0 onward.
 
 ## [Unreleased]
 
+## [0.17.1] — 2026-12-05
+
+### Fixed
+
+- Removed stray repeated spaces inside the Tunnel tab's explanatory
+  text in `pcms-gui`.
+
 ## [0.17.0] — 2026-12-05
 
 ### Added

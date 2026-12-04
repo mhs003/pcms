@@ -462,7 +462,7 @@ impl ManagerApp {
                     .child(card_title("Public tunnel"))
                     .child(
                         Label::new(
-                            "Publish this server at a stable public HTTPS hostname (OpenTunnel).                              Anyone who knows the URL can reach pcms; the bearer token is still                              required for every MCP request. TLS terminates inside pcms, so the                              relay never sees plaintext. Restart pcms after enabling or disabling                              if it is already running.",
+                            "Publish this server at a stable public HTTPS hostname (OpenTunnel). Anyone who knows the URL can reach pcms; the bearer token is still required for every MCP request. TLS terminates inside pcms, so the relay never sees plaintext. Restart pcms after enabling or disabling if it is already running.",
                         )
                         .size(LabelSize::Small)
                         .color(LabelColor::Muted),
