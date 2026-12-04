@@ -23,8 +23,10 @@
 //!   a request with no `method` → -32600.
 //! * Tool results are returned as MCP content: dict results as a single
 //!   text content block containing the JSON **plus** `structuredContent`
-//!   (matching what the Python test harness reads); a tool failure is an
-//!   `isError: true` result carrying `{"error": ...}`, NOT a JSON-RPC error.
+//!   (matching what the Python test harness reads); a tool failure —
+//!   including a dict result carrying an `"error"` key — is an
+//!   `isError: true` result with the `{"error": ...}` payload unchanged,
+//!   NOT a JSON-RPC error.
 //! * A `notifications/*` request (no `id`) gets HTTP 202 with an empty body.
 
 use crate::server::AppState;
@@ -199,6 +201,8 @@ async fn tool_call(id: &Value, name: &str, args: &Value, state: &AppState) -> Rp
         Err(msg) => (false, error(id, -32602, msg)),
         Ok(None) => (false, error(id, -32602, format!("Unknown tool: {name}"))),
         Ok(Some(Ok(crate::tools::ToolOutcome::Dict(dict)))) => {
+            // A dict carrying an "error" key is a tool failure: same
+            // payload, but isError must say so.
             let ok = dict.get("error").is_none();
             (
                 ok,
@@ -207,7 +211,7 @@ async fn tool_call(id: &Value, name: &str, args: &Value, state: &AppState) -> Rp
                     serde_json::json!({
                         "content": [{"type": "text", "text": serde_json::to_string(&dict).unwrap_or_default()}],
                         "structuredContent": dict,
-                        "isError": false,
+                        "isError": !ok,
                     }),
                 ),
             )
@@ -482,6 +486,58 @@ mod tests {
         });
         let r = dispatch(&body, &state).await;
         assert_eq!(r.body.unwrap()["result"]["isError"], false);
+    }
+
+    #[tokio::test]
+    async fn error_dict_result_is_is_error_with_payload_unchanged() {
+        let state = test_state();
+        // Missing-file read: an {"error": ...} dict from the tool.
+        let missing = std::env::temp_dir().join("pcms-no-such-file-xyzzy.txt");
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": {"name": "read_file", "arguments": {"path": missing.to_string_lossy()}},
+        });
+        let r = dispatch(&body, &state).await;
+        let result = &r.body.unwrap()["result"];
+        assert_eq!(result["isError"], true, "{result}");
+        let err = result["structuredContent"]["error"].as_str().unwrap();
+        assert!(err.contains("Not found"), "{err}");
+        // Payload unchanged: text block is the same JSON dict.
+        let text: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text, result["structuredContent"]);
+    }
+
+    #[tokio::test]
+    async fn blocked_download_is_is_error() {
+        let state = test_state();
+        // Private/loopback download targets are blocked by default.
+        let dest = std::env::temp_dir().join("pcms-blocked-download-xyzzy.bin");
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": {"name": "download_file", "arguments": {
+                "url": "http://127.0.0.1:9/file",
+                "destination": dest.to_string_lossy(),
+            }},
+        });
+        let r = dispatch(&body, &state).await;
+        let result = &r.body.unwrap()["result"];
+        assert_eq!(result["isError"], true, "{result}");
+        assert!(result["structuredContent"]["error"].as_str().is_some());
+        assert!(!dest.exists());
+    }
+
+    #[tokio::test]
+    async fn successful_dict_result_is_not_is_error() {
+        let state = test_state();
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+            "params": {"name": "shell_exec", "arguments": {"command": "echo hi"}},
+        });
+        let r = dispatch(&body, &state).await;
+        let result = &r.body.unwrap()["result"];
+        assert_eq!(result["isError"], false, "{result}");
+        assert!(result["structuredContent"].get("error").is_none());
     }
 
     #[tokio::test]

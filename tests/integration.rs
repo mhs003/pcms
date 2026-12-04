@@ -676,6 +676,7 @@ async fn read_write_roundtrip_and_size() {
     let r = s
         .call("read_file", json!({"path": path.to_string_lossy()}))
         .await;
+    assert_eq!(r["isError"], false, "{r}");
     assert_eq!(sc(&r)["content"], "hello, file!");
     assert_eq!(sc(&r)["encoding"], "utf-8");
     assert_eq!(sc(&r)["size"], 12);
@@ -703,6 +704,36 @@ async fn read_binary_fallback() {
     assert_eq!(decoded, vec![0u8, 1, 2, 255, 254]);
 }
 
+#[tokio::test]
+async fn read_file_explicit_base64_encoding() {
+    let mut s = Server::spawn(&[]);
+    s.wait_health().await;
+    let dir = unique_dir("explicit-base64");
+    let path = dir.join("bin.dat");
+    // Binary bytes written via base64, read back with encoding="base64".
+    let r = s
+        .call(
+            "write_file",
+            json!({"path": path.to_string_lossy(), "content": "AAEC//5BAEI=", "base64_encoded": true}),
+        )
+        .await;
+    assert_eq!(sc(&r)["success"], true);
+    let r = s
+        .call(
+            "read_file",
+            json!({"path": path.to_string_lossy(), "encoding": "base64"}),
+        )
+        .await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(sc(&r)["encoding"], "base64");
+    assert_eq!(sc(&r)["content"], "AAEC//5BAEI=");
+    assert_eq!(
+        base64_decode(sc(&r)["content"].as_str().unwrap()),
+        vec![0u8, 1, 2, 255, 254, 65, 0, 66]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn base64_decode(s: &str) -> Vec<u8> {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.decode(s).unwrap()
@@ -719,6 +750,7 @@ async fn read_not_found_and_redaction() {
             json!({"path": format!("/tmp/{}/nope.txt", s.token)}),
         )
         .await;
+    assert_eq!(r["isError"], true, "{r}");
     let err = sc(&r)["error"].as_str().unwrap();
     assert!(err.contains("Not found"), "error: {err}");
     assert!(!err.contains(&s.token), "token leaked in error: {err}");
@@ -1205,6 +1237,7 @@ async fn download_ssrf_blocked_by_default() {
             json!({"url": format!("{base}small"), "destination": dest.to_string_lossy()}),
         )
         .await;
+    assert_eq!(r["isError"], true, "{r}");
     assert!(sc(&r)["error"].as_str().is_some(), "loopback: {r}");
     assert!(!dest.exists());
     assert!(!dir.join("sub").exists(), "parent must not be created");

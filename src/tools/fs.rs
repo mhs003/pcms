@@ -15,7 +15,9 @@
 //!   `utf-8` (and aliases), `ascii`, `latin-1`/`iso-8859-1`, and
 //!   `utf-16`/`utf-16-le`/`utf-16-be`. Any other name fails with
 //!   `LookupError: unknown encoding: <name>` — the same class Python
-//!   raises (`LookupError`) for an unknown codec.
+//!   raises (`LookupError`) for an unknown codec. `read_file` also
+//!   accepts `encoding = "base64"` as an explicit request for base64
+//!   output (the same shape as the binary fallback).
 //! * Base64: Python's `b64decode` with defaults silently discards
 //!   non-alphabet characters and then requires correct padding. This port
 //!   filters to the alphabet first, then decodes strictly; a padding or
@@ -210,6 +212,36 @@ fn read_capped<R: Read>(reader: R, max: u64) -> std::io::Result<Option<Vec<u8>>>
     }
 }
 
+/// Render read bytes for the requested `encoding`: decoded text, an
+/// explicit `encoding = "base64"` request (base64 output, same shape as
+/// the binary fallback), the base64 fallback when the bytes are not
+/// valid in the named codec, or `LookupError` for an unknown codec.
+fn read_content_dict(bytes: &[u8], encoding: &str, redactor: &Redactor) -> ToolResult {
+    let size = bytes.len() as u64;
+    if normalise_encoding(encoding) == "base64" {
+        return ok_dict(serde_json::json!({
+            "content": base64::engine::general_purpose::STANDARD.encode(bytes),
+            "encoding": "base64",
+            "size": size,
+        }));
+    }
+    match decode_text(bytes, encoding) {
+        Ok(text) => ok_dict(serde_json::json!({
+            "content": text,
+            "encoding": encoding,
+            "size": size,
+        })),
+        Err(DecodeFailure::Lookup) => {
+            err_dict(redactor.safe_error("LookupError", &format!("unknown encoding: {encoding}")))
+        }
+        Err(DecodeFailure::InvalidData) => ok_dict(serde_json::json!({
+            "content": base64::engine::general_purpose::STANDARD.encode(bytes),
+            "encoding": "base64",
+            "size": size,
+        })),
+    }
+}
+
 pub async fn read_file(args: &Value, state: &AppState) -> ToolResult {
     let path = arg_str(args, "path", "").to_string();
     if let Err(msg) =
@@ -269,22 +301,7 @@ pub async fn read_file(args: &Value, state: &AppState) -> ToolResult {
             }
             Err(e) => return err_dict(io_error_string(&redactor, &e, Some(&path))),
         };
-        let size = bytes.len() as u64;
-        match decode_text(&bytes, &encoding) {
-            Ok(text) => ok_dict(serde_json::json!({
-                "content": text,
-                "encoding": encoding,
-                "size": size,
-            })),
-            Err(DecodeFailure::Lookup) => err_dict(
-                redactor.safe_error("LookupError", &format!("unknown encoding: {encoding}")),
-            ),
-            Err(DecodeFailure::InvalidData) => ok_dict(serde_json::json!({
-                "content": base64::engine::general_purpose::STANDARD.encode(&bytes),
-                "encoding": "base64",
-                "size": size,
-            })),
-        }
+        read_content_dict(&bytes, &encoding, &redactor)
     })
     .await
     .map_err(|e| crate::tools::ToolError(format!("read_file failed: {e}")))?;
@@ -1197,6 +1214,39 @@ mod tests {
         assert!(none.is_empty());
         assert!(trunc);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_explicit_base64_encoding_roundtrips() {
+        let redactor = Redactor::new("/home/test", "/srv", "");
+        let bytes: [u8; 8] = [0, 1, 2, 255, 254, 65, 0, 66];
+        for encoding in ["base64", "Base64", "base-64"] {
+            let out = read_content_dict(&bytes, encoding, &redactor).unwrap();
+            let crate::tools::ToolOutcome::Dict(dict) = out else {
+                panic!("expected dict outcome");
+            };
+            assert_eq!(dict["encoding"], "base64", "{encoding}");
+            assert_eq!(dict["size"], 8, "{encoding}");
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(dict["content"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(decoded, bytes, "{encoding}");
+        }
+        // Text bytes requested as base64 come back base64, not text.
+        let out = read_content_dict(b"hello", "base64", &redactor).unwrap();
+        let crate::tools::ToolOutcome::Dict(dict) = out else {
+            panic!("expected dict outcome");
+        };
+        assert_eq!(dict["content"], "aGVsbG8=");
+        // Unknown codecs still fail with LookupError.
+        let out = read_content_dict(b"hello", "no-such-codec", &redactor).unwrap();
+        let crate::tools::ToolOutcome::Dict(dict) = out else {
+            panic!("expected dict outcome");
+        };
+        assert!(
+            dict["error"].as_str().unwrap().contains("LookupError"),
+            "{dict}"
+        );
     }
 
     #[test]

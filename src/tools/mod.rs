@@ -1,13 +1,13 @@
 //! MCP tools: one submodule per family. Each handler returns
-//! `Ok(ToolOutcome::Dict(dict))` for a successful tool result (including a
+//! `Ok(ToolOutcome::Dict(dict))` for a tool result dict (including a
 //! dict carrying an `"error"` key — the Python shape for almost every tool
 //! failure, spec §5) or `Err(ToolError)` for a tool failure that Python
-//! raises out of the tool: the MCP layer turns `Err` into an `isError`
-//! content block — never a JSON-RPC error. The one case that uses `Err`
-//! is `shell_exec` with a nonexistent `working_dir` (spec §5.1/§13 item
-//! 25: the `Popen` call sits outside the `try`, so the spawn failure
-//! propagates instead of becoming a `{"error": ...}` dict); the `isError`
-//! flag is what distinguishes it at the MCP layer.
+//! raises out of the tool. The MCP layer renders both failure shapes
+//! with `isError: true` and the `{"error": ...}` payload unchanged —
+//! never a JSON-RPC error. The one case that uses `Err` is `shell_exec`
+//! with a spawn failure (spec §5.1/§13 item 25: the `Popen` call sits
+//! outside the `try`, so the failure propagates instead of becoming a
+//! `{"error": ...}` dict in the tool body).
 //!
 //! `take_screenshot` is the only non-dict tool (spec §5.10): it returns
 //! `ToolOutcome::Screenshot`, rendered by the MCP layer as an image
@@ -58,8 +58,9 @@ pub fn ok_dict(v: Value) -> ToolResult {
     Ok(ToolOutcome::Dict(v))
 }
 
-/// Shorthand for the Python `{"error": ...}` dict result (a successful
-/// tool call whose content carries the error; `isError` stays false).
+/// Shorthand for the Python `{"error": ...}` dict result. The payload
+/// shape is unchanged, but the MCP layer renders a dict carrying an
+/// `"error"` key with `isError: true`.
 pub fn err_dict(msg: String) -> ToolResult {
     Ok(ToolOutcome::Dict(serde_json::json!({"error": msg})))
 }
@@ -320,7 +321,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "read_file",
-            description: "Read a file as text, with base64 fallback for binary files.\n\nFiles larger than max_read_bytes in conf.toml (default 50 MB) are rejected.",
+            description: "Read a file as text, with base64 fallback for binary files. Pass encoding=\"base64\" to always get base64 content.\n\nFiles larger than max_read_bytes in conf.toml (default 50 MB) are rejected.",
             input_schema: schema(
                 serde_json::json!({
                     "path": {"type": "string"},

@@ -236,18 +236,25 @@ pub(crate) fn run_shell_blocking(
     redactor: &Redactor,
 ) -> ShellRun {
     #[cfg(windows)]
-    let cmd = {
+    let (cmd, program) = {
         let mut c = Command::new("cmd.exe");
         c.arg("/C").arg(command);
-        c
+        (c, "cmd.exe")
     };
     #[cfg(not(windows))]
-    let cmd = {
+    let (cmd, program) = {
         let mut c = Command::new("sh");
         c.arg("-c").arg(command);
-        c
+        (c, "sh")
     };
-    run_command_blocking(cmd, timeout, working_dir, max_output_bytes, redactor)
+    run_command_blocking(
+        cmd,
+        program,
+        timeout,
+        working_dir,
+        max_output_bytes,
+        redactor,
+    )
 }
 
 /// Direct argv exec (no shell), same timeout/output-cap/tree-kill
@@ -262,11 +269,58 @@ pub(crate) fn run_argv_blocking(
 ) -> ShellRun {
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
-    run_command_blocking(cmd, timeout, working_dir, max_output_bytes, redactor)
+    run_command_blocking(
+        cmd,
+        &argv[0],
+        timeout,
+        working_dir,
+        max_output_bytes,
+        redactor,
+    )
+}
+
+/// Which path a spawn `NotFound` should blame. The OS reports the same
+/// error for a missing program and a missing `current_dir` (on Windows
+/// both are `ERROR_FILE_NOT_FOUND`), so the working directory is only
+/// blamed when it actually is not an existing directory; otherwise the
+/// program is. `None` means neither is known — fall back to the OS
+/// error text.
+fn spawn_not_found_blame<'a>(
+    program: Option<&'a str>,
+    working_dir: Option<&'a str>,
+    working_dir_is_dir: bool,
+) -> Option<&'a str> {
+    if let Some(dir) = working_dir {
+        if !working_dir_is_dir {
+            return Some(dir);
+        }
+    }
+    program
+}
+
+/// `FileNotFoundError` message for a spawn failure, naming the program
+/// or the working directory, whichever is actually missing.
+pub(crate) fn spawn_not_found_message(
+    redactor: &Redactor,
+    program: Option<&str>,
+    working_dir: Option<&str>,
+    err: &std::io::Error,
+) -> String {
+    let working_dir_is_dir = working_dir
+        .map(|dir| std::path::Path::new(dir).is_dir())
+        .unwrap_or(false);
+    match spawn_not_found_blame(program, working_dir, working_dir_is_dir) {
+        Some(path) => redactor.safe_error(
+            "FileNotFoundError",
+            &format!("[Errno 2] No such file or directory: '{path}'"),
+        ),
+        None => redactor.safe_error("FileNotFoundError", &err.to_string()),
+    }
 }
 
 fn run_command_blocking(
     mut cmd: Command,
+    program: &str,
     timeout: Duration,
     working_dir: Option<&str>,
     max_output_bytes: u64,
@@ -280,15 +334,11 @@ fn run_command_blocking(
         Ok(c) => c,
         Err(e) => {
             // Spawn failure (e.g. bad working_dir): Python's Popen raises
-            // FileNotFoundError here. Reproduce that class/message.
+            // FileNotFoundError here. Reproduce that class/message,
+            // blaming the program or the working directory, whichever
+            // is actually missing.
             let msg = if e.kind() == std::io::ErrorKind::NotFound {
-                match working_dir {
-                    Some(dir) => redactor.safe_error(
-                        "FileNotFoundError",
-                        &format!("[Errno 2] No such file or directory: '{dir}'"),
-                    ),
-                    None => redactor.safe_error("FileNotFoundError", &e.to_string()),
-                }
+                spawn_not_found_message(redactor, Some(program), working_dir, &e)
             } else {
                 crate::tools::io_error_string(redactor, &e, working_dir)
             };
@@ -548,6 +598,62 @@ mod tests {
             gate_command("echo hi | cat; id", &unrestricted).unwrap(),
             GatedCommand::Shell("echo hi | cat; id".to_string())
         );
+    }
+
+    #[test]
+    fn spawn_not_found_blames_the_missing_path() {
+        // Missing working_dir is blamed even when a program is named.
+        assert_eq!(
+            spawn_not_found_blame(Some("echo"), Some("/no/such/dir"), false),
+            Some("/no/such/dir")
+        );
+        // Existing working_dir: the program is the missing piece
+        // (the Windows misreport this fixes).
+        assert_eq!(
+            spawn_not_found_blame(Some("echo"), Some("/tmp"), true),
+            Some("echo")
+        );
+        // No working_dir: blame the program; neither known: no blame.
+        assert_eq!(
+            spawn_not_found_blame(Some("echo"), None, false),
+            Some("echo")
+        );
+        assert_eq!(spawn_not_found_blame(None, Some("/tmp"), true), None);
+        assert_eq!(spawn_not_found_blame(None, None, false), None);
+    }
+
+    #[test]
+    fn spawn_failure_names_program_not_existing_working_dir() {
+        let redactor = Redactor::new("/home/test", "/srv", "");
+        let dir = std::env::temp_dir();
+        let argv = vec!["pcms-no-such-program-xyzzy".to_string()];
+        match run_argv_blocking(
+            &argv,
+            Duration::from_secs(5),
+            Some(dir.to_str().unwrap()),
+            1024,
+            &redactor,
+        ) {
+            ShellRun::SpawnFailed(msg) => {
+                assert!(msg.contains("FileNotFoundError"), "{msg}");
+                assert!(msg.contains("pcms-no-such-program-xyzzy"), "{msg}");
+            }
+            ShellRun::Done(_) => panic!("missing program must fail to spawn"),
+        }
+        // And a missing working_dir is still blamed for a real program.
+        let argv = vec!["echo".to_string(), "hi".to_string()];
+        match run_argv_blocking(
+            &argv,
+            Duration::from_secs(5),
+            Some("/definitely/not/here/xyzzy"),
+            1024,
+            &redactor,
+        ) {
+            ShellRun::SpawnFailed(msg) => {
+                assert!(msg.contains("/definitely/not/here/xyzzy"), "{msg}");
+            }
+            ShellRun::Done(_) => panic!("missing working_dir must fail to spawn"),
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # ARCHITECTURE.md
 
-Design record for `pcms` 0.13.0: two Rust binaries from one crate.
+Design record for `pcms` 0.13.1: two Rust binaries from one crate.
 `pcms` is the CLI/server that exposes one PC's capabilities — shell,
 filesystem, background processes, system stats, screenshots, UI
 control, and file transfer — as 24 MCP tools over streamable HTTP,
@@ -31,7 +31,7 @@ Dependency direction: `main` → `cli` → `server` → `mcp` → `tools` →
 | Module | Owns | Must NOT depend on |
 |---|---|---|
 | `main` | Binary entry point only; calls `cli::run_cli` | Anything except `cli` |
-| `lib` | Module list; `SERVER_NAME` (`pcms`) and `VERSION` (`0.13.0`) constants | — |
+| `lib` | Module list; `SERVER_NAME` (`pcms`) and `VERSION` (`0.13.1`) constants | — |
 | `config` | `conf.toml` (TOML) loading, defaults, platform config/state-dir resolution (`dirs` crate), token generation, the `init` template, in-place token replacement (`rotate_token_in_file`); `config_path()` / `procs_file()` / `log_file()` paths | `server`, `cli`, `tools` |
 | `auth` | Pure auth decision: bearer-token check, Host allowlist, `/health` exemption | Everything (pure function over path + headers + token + allowlist) |
 | `redact` | Sanitiser: home → `~`, server dir (state dir) → `<server-dir>`, token → `<token>`, 500-char cap; also the live token store (`token()` / `set_token()`, swapped on SIGHUP) | Everything |
@@ -124,7 +124,7 @@ Wire contract (as implemented in `mcp.rs`):
 
 - `initialize` echoes the client's `protocolVersion` when present,
   else `2024-11-05`; capabilities are `{"tools": {}}`; `serverInfo`
-  is `{name: "pcms", version: "0.13.0"}`.
+  is `{name: "pcms", version: "0.13.1"}`.
 - `tools/list` returns the 24 tool definitions from `tools/mod.rs`.
 - `tools/call` validates required arguments first: unknown tool →
   `-32602 Unknown tool: <name>`; missing/invalid required argument →
@@ -132,11 +132,11 @@ Wire contract (as implemented in `mcp.rs`):
 - Unknown method → `-32601`; malformed JSON → `-32700` (HTTP 400);
   request with no `method` → `-32600`.
 - A tool failure is an `isError: true` result carrying
-  `{"error": ...}`, NOT a JSON-RPC error. Most tool failures are
-  instead a successful result whose dict carries an `"error"` key
-  (`isError` stays false); the exception is `shell_exec` with a
-  nonexistent `working_dir`, which is an `isError` result because the
-  spawn failure happens before the tool body runs.
+  `{"error": ...}`, NOT a JSON-RPC error. That includes the common
+  shape where the tool returns a dict carrying an `"error"` key: the
+  payload is unchanged, and `isError` is true. `shell_exec` spawn
+  failures (missing program or nonexistent `working_dir`, told apart
+  by checking the directory first) take the same path.
 - Dict results are returned as one text content block containing the
   JSON plus `structuredContent`. `take_screenshot` is the only
   non-dict tool: one JPEG image block plus one JSON text block, no
@@ -537,7 +537,7 @@ What the server does protect:
   directly to the public internet.
 - **`/health` is unauthenticated by design:** it answers liveness
   only (`{"status": "ok", "server": "pcms", "version":
-  "0.13.0"}`) and reveals nothing else.
+  "0.13.1"}`) and reveals nothing else.
 - **Logging discipline:** `server.log` rotates at 10 MiB × 5 backups
   and never contains the token (redaction); command text is logged
   raw, truncated to 200 chars — never put a secret in a command.

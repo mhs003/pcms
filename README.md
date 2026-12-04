@@ -4,7 +4,7 @@
 
 It serves Streamable HTTP at `/mcp`, requires a bearer token for every MCP request, and exposes an unauthenticated `/health` endpoint for local checks.
 
-Current version: **0.13.0**
+Current version: **0.13.1**
 
 ## Features
 
@@ -99,7 +99,7 @@ curl http://127.0.0.1:8765/health
 Expected health response:
 
 ```json
-{"server":"pcms","status":"ok","version":"0.13.0"}
+{"server":"pcms","status":"ok","version":"0.13.1"}
 ```
 
 Stop it with:
@@ -207,7 +207,7 @@ The `--output` form writes `pcms/SKILL.md` under the given directory. MCP client
 
 | Tool | Purpose |
 | --- | --- |
-| `read_file` | Read a text file, with base64 fallback for binary data. |
+| `read_file` | Read a text file, with base64 fallback for binary data (`encoding="base64"` forces base64). |
 | `write_file` | Write text or base64-decoded binary data. |
 | `edit_file` | Replace one exact text occurrence atomically. |
 | `list_directory` | List a directory, optionally recursively and paginated. |
@@ -224,7 +224,7 @@ The `--output` form writes `pcms/SKILL.md` under the given directory. MCP client
 | --- | --- |
 | `system_info` | Report OS, CPU, RAM, GPU, and server version. |
 | `get_agent_skills` | Return the current-machine Agent Skill bundle (`pcms/SKILL.md`). |
-| `disk_usage` | Report filesystem capacity and free space. |
+| `disk_usage` | Report filesystem capacity and free space, optionally only for the filesystem containing a path. |
 | `take_screenshot` | Capture the desktop as a resized JPEG. |
 | `click` | Click at screenshot coordinates. |
 | `move_mouse` | Move the cursor to screenshot coordinates. |

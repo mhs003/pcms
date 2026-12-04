@@ -188,6 +188,80 @@ pub async fn list_processes(args: &Value, state: &AppState) -> ToolResult {
     out
 }
 
+/// Normalise a path or mount point for `disk_usage` matching.
+///
+/// Windows `canonicalize` returns verbatim paths (`\\?\C:\...`,
+/// `\\?\UNC\server\share\...`) while `sysinfo` mount points are plain
+/// (`C:\`), so both sides go through this before comparing: strip the
+/// verbatim prefix (UNC verbatim becomes `\\server\share` form), turn a
+/// bare drive (`C:`) into its root (`C:\`), case-fold the drive letter,
+/// and use `/` as the separator for drive/UNC paths. Unix paths pass
+/// through unchanged (a backslash is a valid Unix filename character).
+fn normalize_mount_path(path: &str) -> String {
+    // Verbatim UNC: \\?\UNC\server\share\... -> \\server\share\...
+    // (the UNC marker itself is case-insensitive on Windows).
+    let stripped: String = if path.len() >= 8 && path[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+        format!(r"\\{}", &path[8..])
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    };
+    let bytes = stripped.as_bytes();
+    let is_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let is_unc = stripped.starts_with(r"\\");
+    if is_drive {
+        let drive = (bytes[0] as char).to_ascii_uppercase();
+        let rest = stripped[2..].replace('\\', "/");
+        if rest.is_empty() {
+            format!("{drive}:/")
+        } else if rest.starts_with('/') {
+            format!("{drive}:{rest}")
+        } else {
+            // Drive-relative (C:foo): treat as under the drive root.
+            format!("{drive}:/{rest}")
+        }
+    } else if is_unc {
+        stripped.replace('\\', "/")
+    } else {
+        stripped
+    }
+}
+
+/// True when normalised `target` is the normalised `mount` itself or
+/// lies under it on a path-segment boundary (`C:/foo` is not under a
+/// `C:/fo` mount; everything is under `/`).
+fn mount_contains(mount: &str, target: &str) -> bool {
+    let mount = normalize_mount_path(mount);
+    let target = normalize_mount_path(target);
+    // Compare without a trailing separator, except for roots (`/`,
+    // `C:/`) where the separator is the whole point.
+    let mount = mount.trim_end_matches('/');
+    let mount = if mount.is_empty() { "/" } else { mount };
+    if target == mount {
+        return true;
+    }
+    if mount.ends_with('/') {
+        // Root mount (/ or C:/ after trim C: handled below).
+        return target.starts_with(mount);
+    }
+    if mount.len() == 2 && mount.as_bytes()[1] == b':' {
+        // Drive root, trimmed from C:/ to C:.
+        return target.starts_with(&format!("{mount}/"));
+    }
+    target.starts_with(&format!("{mount}/"))
+}
+
+/// Index of the longest mount point containing `target`, if any
+/// (nested mounts: `/home` beats `/` for `/home/user`).
+fn best_mount_index<'a>(mounts: impl Iterator<Item = &'a str>, target: &str) -> Option<usize> {
+    mounts
+        .enumerate()
+        .filter(|(_, mount)| mount_contains(mount, target))
+        .max_by_key(|(_, mount)| normalize_mount_path(mount).len())
+        .map(|(i, _)| i)
+}
+
 /// `disk_usage`: every mounted filesystem, or only the one containing
 /// `path` (longest mount-point prefix match) when a path is given.
 pub async fn disk_usage(args: &Value, state: &AppState) -> ToolResult {
@@ -229,26 +303,41 @@ pub async fn disk_usage(args: &Value, state: &AppState) -> ToolResult {
                 .cmp(b["mount_point"].as_str().unwrap_or(""))
         });
         if let Some(path) = &path {
-            let target = std::fs::canonicalize(path).unwrap_or_else(|_| {
-                let p = std::path::PathBuf::from(path);
-                if p.is_absolute() {
-                    p
-                } else {
-                    std::env::current_dir().map(|cwd| cwd.join(&p)).unwrap_or(p)
-                }
-            });
-            // Longest mount-point prefix wins (nested mounts).
-            let best = entries
-                .iter()
-                .filter(|e| {
-                    let mount = e["mount_point"].as_str().unwrap_or("");
-                    target.starts_with(mount)
-                })
-                .max_by_key(|e| e["mount_point"].as_str().unwrap_or("").len())
-                .cloned();
+            // A bare drive (C:) is drive-relative on Windows, not the
+            // root; canonicalize would resolve it against the server's
+            // cwd on that drive. The caller means the drive root.
+            let bare_drive = {
+                let b = path.as_bytes();
+                b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+            };
+            let target = if bare_drive {
+                format!("{path}\\")
+            } else {
+                std::fs::canonicalize(path)
+                    .unwrap_or_else(|_| {
+                        let p = std::path::PathBuf::from(path);
+                        if p.is_absolute() {
+                            p
+                        } else {
+                            std::env::current_dir().map(|cwd| cwd.join(&p)).unwrap_or(p)
+                        }
+                    })
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            // Longest mount-point prefix wins (nested mounts), after
+            // normalising both sides (Windows verbatim prefixes, bare
+            // drives, drive-letter case, separators).
+            let best = best_mount_index(
+                entries
+                    .iter()
+                    .map(|e| e["mount_point"].as_str().unwrap_or("")),
+                &target,
+            )
+            .map(|i| entries[i].clone());
             return match best {
                 Some(entry) => crate::tools::ok_dict(serde_json::json!({
-                    "path": target.to_string_lossy(),
+                    "path": target,
                     "disks": [entry],
                 })),
                 None => crate::tools::err_dict(
@@ -298,6 +387,58 @@ mod tests {
         let info = build_info();
         let v = info["os_version"].as_str().unwrap();
         assert!(!v.is_empty(), "os_version must not be empty");
+    }
+
+    #[test]
+    fn disk_mount_matching_windows_paths() {
+        // canonicalize() on Windows yields verbatim paths; sysinfo
+        // mount points are plain. Both sides must normalise together.
+        assert!(mount_contains(r"C:\", r"\\?\C:\Users\bruce"));
+        assert!(mount_contains(r"C:\", r"C:\Users"));
+        assert!(mount_contains(r"C:\", "C:"));
+        assert!(mount_contains(r"c:\", r"C:\Users"));
+        assert!(mount_contains(r"C:\", r"c:\users"));
+        assert!(mount_contains("C:/", r"C:\Users"));
+        assert!(!mount_contains(r"D:\", r"\\?\C:\Users"));
+        // UNC: verbatim and plain forms are the same share.
+        assert!(mount_contains(
+            r"\\server\share\",
+            r"\\?\UNC\server\share\dir\file"
+        ));
+        assert!(mount_contains(r"\\server\share", r"\\server\share\dir"));
+        assert!(!mount_contains(r"\\server\share", r"\\server\share2\dir"));
+        // Segment boundary: C:\foo is not under mount C:\fo.
+        assert!(!mount_contains(r"C:\fo", r"C:\foo\bar"));
+        assert!(mount_contains(r"C:\fo", r"C:\fo\bar"));
+        assert!(mount_contains(r"C:\fo", r"C:\fo"));
+    }
+
+    #[test]
+    fn disk_mount_matching_unix_paths() {
+        assert!(mount_contains("/", "/home/user"));
+        assert!(mount_contains("/home", "/home/user"));
+        assert!(mount_contains("/home/", "/home/user"));
+        assert!(!mount_contains("/home", "/home2/user"));
+        assert!(!mount_contains("/home", "/etc"));
+        // Longest mount wins for nested mounts.
+        let mounts = ["/", "/home", "/home/user/data"];
+        assert_eq!(
+            best_mount_index(mounts.iter().copied(), "/home/user/data/x"),
+            Some(2)
+        );
+        assert_eq!(
+            best_mount_index(mounts.iter().copied(), "/home/user/x"),
+            Some(1)
+        );
+        assert_eq!(best_mount_index(mounts.iter().copied(), "/etc"), Some(0));
+        // Windows drive selection among several mounts.
+        let drives = [r"C:\", r"D:\", r"E:\"];
+        assert_eq!(
+            best_mount_index(drives.iter().copied(), r"\\?\D:\games"),
+            Some(1)
+        );
+        assert_eq!(best_mount_index(drives.iter().copied(), "e:"), Some(2));
+        assert_eq!(best_mount_index(drives.iter().copied(), r"F:\"), None);
     }
 
     #[test]

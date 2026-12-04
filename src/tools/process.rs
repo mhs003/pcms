@@ -275,6 +275,16 @@ pub async fn start_process(args: &Value, state: &AppState) -> ToolResult {
                 ));
             }
         };
+        let program = match &gated {
+            crate::tools::shell::GatedCommand::Shell(_) => {
+                if cfg!(windows) {
+                    "cmd.exe".to_string()
+                } else {
+                    "sh".to_string()
+                }
+            }
+            crate::tools::shell::GatedCommand::Argv(argv) => argv[0].clone(),
+        };
         let mut cmd = match &gated {
             crate::tools::shell::GatedCommand::Shell(command) => {
                 #[cfg(windows)]
@@ -333,13 +343,12 @@ pub async fn start_process(args: &Value, state: &AppState) -> ToolResult {
                 let _ = std::fs::remove_file(&err_path);
                 // Spawn failure IS caught here (unlike shell_exec, spec §5.6).
                 let msg = if e.kind() == std::io::ErrorKind::NotFound {
-                    match &working_dir {
-                        Some(dir) => redactor.safe_error(
-                            "FileNotFoundError",
-                            &format!("[Errno 2] No such file or directory: '{dir}'"),
-                        ),
-                        None => redactor.safe_error("FileNotFoundError", &e.to_string()),
-                    }
+                    crate::tools::shell::spawn_not_found_message(
+                        &redactor,
+                        Some(&program),
+                        working_dir.as_deref(),
+                        &e,
+                    )
                 } else {
                     io_error_string(&redactor, &e, working_dir.as_deref())
                 };

@@ -7,6 +7,27 @@ This file records releases of `pcms` from 0.7.0 onward.
 
 ## [Unreleased]
 
+## [0.13.1] — 2026-12-04
+
+### Fixed
+
+- `disk_usage` with a `path` now finds the containing filesystem on
+  Windows: mount matching normalises verbatim (`\\?\`) prefixes, bare
+  drives (`C:`), drive-letter case, and separators on both sides, and
+  matches the longest mount point on a path-segment boundary.
+- Spawn failures in `shell_exec` and `start_process` now name the
+  path that is actually missing — the program when the working
+  directory exists, the working directory when it does not — instead
+  of always blaming `working_dir`.
+- Tool failures returned as an `{"error": ...}` dict now carry
+  `isError: true` at the MCP layer (payload unchanged), instead of
+  looking like successful results.
+
+### Added
+
+- `read_file` accepts `encoding = "base64"` as an explicit request
+  for base64 content, the same shape as the binary fallback.
+
 ## [0.13.0] — 2026-12-04
 
 ### Added
