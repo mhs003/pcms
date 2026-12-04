@@ -46,6 +46,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "  [Environment]::SetEnvironmentVariable('Path', $newPath, 'User');" ^
   "  Write-Host \"Added $installDir to your user PATH (open a new terminal to use it).\";" ^
   "}" ^
+  "try {" ^
+  "  $startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs';" ^
+  "  New-Item -ItemType Directory -Force -Path $startMenu | Out-Null;" ^
+  "  $shortcutPath = Join-Path $startMenu 'Power Control Manager.lnk';" ^
+  "  $shell = New-Object -ComObject WScript.Shell;" ^
+  "  $shortcut = $shell.CreateShortcut($shortcutPath);" ^
+  "  $shortcut.TargetPath = Join-Path $installDir 'pcms-gui.exe';" ^
+  "  $shortcut.WorkingDirectory = $installDir;" ^
+  "  $shortcut.Description = 'Power Control Manager';" ^
+  "  $shortcut.Save();" ^
+  "  Write-Host \"Installed Start Menu shortcut $shortcutPath\";" ^
+  "} catch {" ^
+  "  Write-Warning \"Could not create Start Menu shortcut: $($_.Exception.Message)\";" ^
+  "}" ^
   "& (Join-Path $installDir 'pcms.exe') --version;"
 
 if errorlevel 1 (

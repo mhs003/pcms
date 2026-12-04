@@ -4,7 +4,7 @@
 
 It serves Streamable HTTP at `/mcp`, requires a bearer token for every MCP request, and exposes an unauthenticated `/health` endpoint for local checks.
 
-Current version: **0.15.0**
+Current version: **0.16.0**
 
 ## Features
 
@@ -31,12 +31,21 @@ curl -fsSL https://raw.githubusercontent.com/mhs003/pcms/master/install.sh | sh
 
 This installs `pcms` and `pcms-gui` into `~/.local/bin`. Set
 `PCMS_INSTALL_DIR` to choose another directory, or `PCMS_VERSION`
-to install a specific release instead of the latest.
+to install a specific release instead of the latest. On Linux it
+also installs a `Power Control Manager` desktop entry into
+`${XDG_DATA_HOME:-~/.local/share}/applications/`, pointing at the
+installed `pcms-gui`, so the manager appears in application
+launchers; if that file cannot be written it warns and the install
+still succeeds.
 
 Windows: download `install.bat` from this repository and run it.
-It installs both binaries into `%LOCALAPPDATA%\pcms\bin` and adds
-that directory to your user `PATH`. The same `PCMS_INSTALL_DIR`
-and `PCMS_VERSION` overrides apply.
+It installs both binaries into `%LOCALAPPDATA%\pcms\bin`, adds
+that directory to your user `PATH`, and creates a per-user Start
+Menu shortcut, `Power Control Manager`, pointing at the installed
+`pcms-gui.exe` (re-running the installer overwrites it; if the
+shortcut cannot be created it warns and the install still
+succeeds). The same `PCMS_INSTALL_DIR` and `PCMS_VERSION`
+overrides apply, and the shortcut follows `PCMS_INSTALL_DIR`.
 
 Keeping the two binaries side by side lets the manager find the CLI
 immediately; it also searches `PATH`.
@@ -99,7 +108,7 @@ curl http://127.0.0.1:8765/health
 Expected health response:
 
 ```json
-{"server":"pcms","status":"ok","version":"0.15.0"}
+{"server":"pcms","status":"ok","version":"0.16.0"}
 ```
 
 Stop it with:
@@ -178,6 +187,13 @@ stays in your editor.
 `pcms` found on `PATH`, so the CLI behaviour is unchanged. On macOS,
 the manager's start-on-login buttons install or remove a LaunchAgent
 that runs `pcms serve`.
+
+`pcms-gui --help` (or `-h`) and `pcms-gui --version` (or `-V`) print
+and exit without opening a window; any other argument prints usage
+to stderr and exits 2, also without opening a window. On Windows
+`pcms-gui` is a GUI-subsystem binary, so launching it from Explorer
+or the Start Menu opens no console window; the help/version/error
+output still appears in a terminal when run from one.
 
 ### Agent Skill
 

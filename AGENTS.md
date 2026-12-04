@@ -160,10 +160,10 @@ cargo run -- serve
 
 ## Repo layout
 
-- `Cargo.toml` — crate `pcms` 0.15.0, two binaries (`pcms`, `pcms-gui`) + library.
+- `Cargo.toml` — crate `pcms` 0.16.0, two binaries (`pcms`, `pcms-gui`) + library.
 - `src/main.rs` — thin `pcms` CLI/server binary; behaviour lives in the library.
-- `src/bin/pcms-gui.rs` — thin `pcms-gui` binary; running it opens the GPUI manager window. The GUI is never a `pcms` subcommand.
-- `install.sh` / `install.bat` — user-space installers that download the latest GitHub release, verify checksums, and install both binaries.
+- `src/bin/pcms-gui.rs` — thin `pcms-gui` binary; no args opens the GPUI manager window, `-h`/`--help` and `-V`/`--version` print and exit 0, other args exit 2 with usage (no window). Windows GUI-subsystem binary; only help/version/error paths attach/allocate a console. The GUI is never a `pcms` subcommand.
+- `install.sh` / `install.bat` — user-space installers that download the latest GitHub release, verify checksums, install both binaries, and register the manager launcher (Linux `.desktop` entry / Windows per-user Start Menu shortcut; failure warns, install still succeeds).
 - `assets/fonts/` — embedded Fira Code weights + OFL license for `pcms-gui`.
 - `src/gui/` — GPUI manager window and only the necessary UI components (medium buttons, labels, status display, tabs, theme); no text inputs or textareas.
 - `src/manager.rs` — GUI backend snapshots/actions; delegates lifecycle actions to the sibling/`PATH` `pcms` CLI and never exposes the token.

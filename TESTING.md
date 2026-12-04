@@ -27,7 +27,12 @@ step per kind, plus clippy/fmt (Linux and Windows), `cargo audit`
 | Soak (real binary) | `tests/stress.rs` | manual, see below | no (`#[ignore]`) | 1000 sequential pings against a spawned scratch server |
 
 The integration suite also asserts that the separate `pcms-gui`
-binary is built and that `pcms --help` has no `gui` subcommand. The
+binary is built, that `pcms --help` has no `gui` subcommand, and
+that `pcms-gui --help`/`-h`/`--version`/`-V` print and exit 0 and an
+unknown argument exits 2 — all without opening a window, so they
+run headlessly (including on Windows CI, where captured
+stdout/stderr pipes must not be replaced by a console). The GUI
+argument parser itself is unit-tested in `src/bin/pcms-gui.rs`. The
 manager backend's health parsing, file-URL escaping, and macOS
 LaunchAgent plist generation are unit-tested. Opening the actual GPUI
 window is a bounded manual smoke check against scratch XDG dirs, not

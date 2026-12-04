@@ -7,6 +7,39 @@ This file records releases of `pcms` from 0.7.0 onward.
 
 ## [Unreleased]
 
+## [0.16.0] — 2026-12-04
+
+### Added
+
+- `pcms-gui --help` / `-h` and `pcms-gui --version` / `-V` now print
+  and exit 0 without opening a window (previously the flags were
+  ignored and the window launched). Any other argument prints an
+  error plus usage to stderr and exits 2, also without a window.
+  Running `pcms-gui` with no arguments still opens the
+  Power Control Manager window, and the `pcms` CLI is unchanged.
+- `install.bat` now creates (or overwrites) a per-user Start Menu
+  shortcut, `Power Control Manager`, pointing at the installed
+  `pcms-gui.exe` with the install directory as its working
+  directory, so the manager appears in Start/search. It follows
+  `PCMS_INSTALL_DIR`; if the shortcut cannot be created the
+  installer warns and still succeeds.
+- `install.sh` on Linux now installs (or overwrites) a
+  `Power Control Manager` desktop entry at
+  `${XDG_DATA_HOME:-~/.local/share}/applications/power-control-manager.desktop`,
+  with `Exec` pointing at the installed `pcms-gui` (following
+  `PCMS_INSTALL_DIR`), so the manager appears in application
+  launchers. Failure warns and the install still succeeds.
+
+### Fixed
+
+- On Windows, `pcms-gui` is now a GUI-subsystem binary: launching
+  it from Explorer or the Start Menu no longer opens a blank
+  terminal window, and there is no console whose closing could
+  kill the GUI. `--help`/`--version`/error output still appears
+  when run from a terminal (the binary attaches to the parent
+  console for those paths only, allocating one if there is no
+  parent console; redirected output is left untouched).
+
 ## [0.15.0] — 2026-12-04
 
 ### Changed

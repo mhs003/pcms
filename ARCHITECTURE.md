@@ -1,6 +1,6 @@
 # ARCHITECTURE.md
 
-Design record for `pcms` 0.15.0: two Rust binaries from one crate.
+Design record for `pcms` 0.16.0: two Rust binaries from one crate.
 `pcms` is the CLI/server that exposes one PC's capabilities — shell,
 filesystem, background processes, system stats, screenshots, UI
 control, and file transfer — as 24 MCP tools over streamable HTTP,
@@ -31,7 +31,7 @@ Dependency direction: `main` → `cli` → `server` → `mcp` → `tools` →
 | Module | Owns | Must NOT depend on |
 |---|---|---|
 | `main` | Binary entry point only; calls `cli::run_cli` | Anything except `cli` |
-| `lib` | Module list; `SERVER_NAME` (`pcms`) and `VERSION` (`0.15.0`) constants | — |
+| `lib` | Module list; `SERVER_NAME` (`pcms`) and `VERSION` (`0.16.0`) constants | — |
 | `config` | `conf.toml` (TOML) loading, defaults, platform config/state-dir resolution (`dirs` crate), token generation, the `init` template, in-place token replacement (`rotate_token_in_file`); `config_path()` / `procs_file()` / `log_file()` paths | `server`, `cli`, `tools` |
 | `auth` | Pure auth decision: bearer-token check, Host allowlist, `/health` exemption | Everything (pure function over path + headers + token + allowlist) |
 | `redact` | Sanitiser: home → `~`, server dir (state dir) → `<server-dir>`, token → `<token>`, 500-char cap; also the live token store (`token()` / `set_token()`, swapped on SIGHUP) | Everything |
@@ -84,9 +84,31 @@ that was rejected.
 `pcms` is both the server and its own launcher: `serve` runs the
 server in the foreground, `start` spawns `serve` detached, and the
 rest of the CLI manages that process. `pcms-gui` is a separate GPUI
-manager binary; running it opens the manager window. It does not add
-a `gui` subcommand or change `pcms` CLI behaviour. There is no
+manager binary; running it with no arguments opens the manager
+window, `-h`/`--help` and `-V`/`--version` print and exit 0 without
+a window, and any other argument prints usage to stderr and exits
+2, also without a window (pure parser in `src/bin/pcms-gui.rs`,
+unit-tested, handled before GPUI starts). It does not add a `gui`
+subcommand or change `pcms` CLI behaviour. There is no
 daemon/supervisor process and no shell-script launcher.
+
+On Windows `pcms-gui` is a GUI-subsystem binary
+(`windows_subsystem = "windows"`), so Explorer/Start Menu launches
+create no console window. Only the help/version/error paths touch a
+console: if that stream has no valid handle they `AttachConsole` to
+the parent process, falling back to `AllocConsole` when there is no
+parent console; an already-valid handle (terminal inheritance or
+pipe/file redirection) is left untouched. This is declared directly
+as `extern "system"` Win32 calls in the GUI binary — no new
+dependency. The installers also register the manager with the OS
+launcher: `install.bat` creates/overwrites the per-user Start Menu
+shortcut `Power Control Manager.lnk` (WScript.Shell COM, target and
+working directory follow `PCMS_INSTALL_DIR`), and `install.sh` on
+Linux writes/overwrites
+`${XDG_DATA_HOME:-~/.local/share}/applications/power-control-manager.desktop`
+(`Exec` follows `PCMS_INSTALL_DIR`). Shortcut/desktop-entry failure
+warns but does not fail the install, since the binaries are already
+in place.
 
 - Why: the CLI stays small and scriptable, while the GUI can carry the
   GPUI dependency and present live status, controls, logs, and config
@@ -124,7 +146,7 @@ Wire contract (as implemented in `mcp.rs`):
 
 - `initialize` echoes the client's `protocolVersion` when present,
   else `2024-11-05`; capabilities are `{"tools": {}}`; `serverInfo`
-  is `{name: "pcms", version: "0.15.0"}`.
+  is `{name: "pcms", version: "0.16.0"}`.
 - `tools/list` returns the 24 tool definitions from `tools/mod.rs`.
 - `tools/call` validates required arguments first: unknown tool →
   `-32602 Unknown tool: <name>`; missing/invalid required argument →
@@ -558,7 +580,7 @@ What the server does protect:
   directly to the public internet.
 - **`/health` is unauthenticated by design:** it answers liveness
   only (`{"status": "ok", "server": "pcms", "version":
-  "0.15.0"}`) and reveals nothing else.
+  "0.16.0"}`) and reveals nothing else.
 - **Logging discipline:** `server.log` rotates at 10 MiB × 5 backups
   and never contains the token (redaction); command text is logged
   raw, truncated to 200 chars — never put a secret in a command.

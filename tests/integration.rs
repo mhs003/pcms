@@ -2979,4 +2979,39 @@ fn gui_is_a_separate_binary_and_cli_help_is_unchanged() {
             .any(|line| line.trim_start().starts_with("gui")),
         "pcms CLI must not gain a gui subcommand: {help}"
     );
+
+    // pcms-gui --help/--version print and exit 0 without opening a
+    // window (this test has no display); unknown args exit 2.
+    for flag in ["--help", "-h"] {
+        let output = Command::new(gui)
+            .arg(flag)
+            .output()
+            .expect("run pcms-gui help");
+        assert!(output.status.success(), "pcms-gui {flag}: {output:?}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("Power Control Manager"), "{text}");
+        assert!(text.contains("Usage: pcms-gui"), "{text}");
+    }
+    for flag in ["--version", "-V"] {
+        let output = Command::new(gui)
+            .arg(flag)
+            .output()
+            .expect("run pcms-gui version");
+        assert!(output.status.success(), "pcms-gui {flag}: {output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            format!("pcms-gui {}", env!("CARGO_PKG_VERSION"))
+        );
+    }
+    let output = Command::new(gui)
+        .arg("--bogus")
+        .output()
+        .expect("run pcms-gui unknown arg");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("unrecognized argument '--bogus'"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Usage: pcms-gui"), "{stderr}");
 }

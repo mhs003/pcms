@@ -92,6 +92,38 @@ for name in pcms pcms-gui; do
     echo "Installed $INSTALL_DIR/$name"
 done
 
+# On Linux, also install a desktop entry so the manager shows up in
+# application launchers. Idempotent (overwrites), respects
+# PCMS_INSTALL_DIR and XDG_DATA_HOME. A failure here only warns:
+# the binaries above are already installed.
+install_desktop_entry() {
+    data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+    apps_dir="$data_home/applications"
+    desktop_file="$apps_dir/power-control-manager.desktop"
+    # Desktop-entry Exec quoting: double-quote the path, escaping
+    # backslash, quote, dollar and backtick inside it.
+    exec_path="$(printf %s "$INSTALL_DIR/pcms-gui" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\$/\\$/g; s/`/\\`/g')" || return 1
+    mkdir -p "$apps_dir" || return 1
+    staged="$apps_dir/.power-control-manager.desktop.tmp.$$"
+    {
+        printf '%s\n' '[Desktop Entry]'
+        printf '%s\n' 'Type=Application'
+        printf '%s\n' 'Name=Power Control Manager'
+        printf '%s\n' 'Comment=Graphical manager for pcms'
+        printf 'Exec="%s"\n' "$exec_path"
+        printf '%s\n' 'Terminal=false'
+        printf '%s\n' 'Categories=Utility;'
+    } > "$staged" || { rm -f "$staged"; return 1; }
+    mv -f "$staged" "$desktop_file" || { rm -f "$staged"; return 1; }
+    echo "Installed $desktop_file"
+}
+
+if [ "$os" = "linux" ]; then
+    if ! install_desktop_entry; then
+        echo "warning: could not create the Power Control Manager desktop entry" >&2
+    fi
+fi
+
 "$INSTALL_DIR/pcms" --version || true
 
 case ":$PATH:" in
