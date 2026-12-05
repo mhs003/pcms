@@ -268,6 +268,11 @@ pub struct ShellSafetyConfig {
     /// Commands allowed in allowlist mode (basename match). An empty
     /// list denies every command.
     pub allowed_commands: Vec<String>,
+    /// Commands refused in every shell mode, even when they would
+    /// otherwise be allowed: deny wins over the allowlist and over
+    /// `unrestricted` mode. Empty (default) denies nothing. Matched
+    /// by basename, so `rm` also blocks `/usr/bin/rm`.
+    pub denied_commands: Vec<String>,
 }
 
 impl Default for ShellSafetyConfig {
@@ -278,6 +283,7 @@ impl Default for ShellSafetyConfig {
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
+            denied_commands: vec![],
         }
     }
 }
@@ -622,6 +628,11 @@ token = "{token}"
 # [safety.shell]
 # mode = "allowlist"
 # allowed_commands = [{allowed_commands}]
+# denied_commands = []  # refused in every mode, even unrestricted;
+# e.g. denied_commands = ["rm"] blocks rm (and /usr/bin/rm, sudo rm,
+# and rm after ; or &&) while everything else still runs. A block
+# list, not a sandbox: deletion is still possible via other tools
+# (python, mv, delete_file), so treat it as a guard rail.
 "#
     )
 }
@@ -1863,6 +1874,8 @@ mod tests {
         assert_eq!(cfg.safety.shell.mode, ShellMode::Unrestricted);
         // allowed_commands keeps its default when only mode is set.
         assert!(!cfg.safety.shell.allowed_commands.is_empty());
+        // denied_commands defaults to empty (deny nothing).
+        assert!(cfg.safety.shell.denied_commands.is_empty());
         let cfg = load_toml(
             &dir,
             "token = \"t\"\n[safety.shell]\nallowed_commands = []\n",

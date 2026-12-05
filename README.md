@@ -4,7 +4,7 @@
 
 It serves Streamable HTTP at `/mcp`, requires a bearer token for every MCP request, and exposes an unauthenticated `/health` endpoint for local checks.
 
-Current version: **0.17.1**
+Current version: **0.18.0**
 
 ## Features
 
@@ -335,6 +335,16 @@ The default `allowed_commands` are platform-native. On Unix they are a read-most
 mode = "allowlist"
 allowed_commands = ["ls", "cat", "echo"]  # Unix example; on Windows use e.g. ["hostname", "whoami", "ping"]
 ```
+
+You can also block specific commands in every mode with `denied_commands` — deny wins over the allowlist and over `unrestricted`, so this is how you allow everything except a few commands:
+
+```toml
+[safety.shell]
+mode = "unrestricted"
+denied_commands = ["rm"]
+```
+
+`rm` is matched by basename, so `/usr/bin/rm`, `sudo rm`, and `rm` after `;` or `&&` are blocked too, while `echo rm` (`rm` as an argument) still runs. This is a guard rail, not a sandbox: a denied command can still be reached indirectly (for example `sh -c rm`, `python -c`, or a script that calls it), and deletion is still possible through other tools such as `delete_file`.
 
 Other modes:
 

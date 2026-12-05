@@ -7,6 +7,16 @@ This file records releases of `pcms` from 0.7.0 onward.
 
 ## [Unreleased]
 
+## [0.18.0] — 2026-12-05
+
+### Added
+
+- `[safety.shell] denied_commands`: a block list for shell commands,
+  refused in every mode (deny wins over the allowlist and over
+  `unrestricted`). Matched by basename, including after `;` / `&&` /
+  `||` / `|` and behind `sudo` / `doas`; arguments are never checked.
+  Documented as a guard rail, not a sandbox.
+
 ## [0.17.1] — 2026-12-05
 
 ### Fixed

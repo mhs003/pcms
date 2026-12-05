@@ -3,6 +3,8 @@
 //! Default allowlist mode: no shell at all — the command is tokenized,
 //! shell metacharacters outside quotes are rejected, argv[0]'s basename
 //! must be in `allowed_commands`, and argv is exec'd directly.
+//! `denied_commands` refuses named commands in every mode, including
+//! `unrestricted` (deny wins over allowlist and unrestricted).
 //! `unrestricted` mode runs via `sh -c` on Linux (`cmd.exe /C` on
 //! Windows); `deny` mode always fails. Internal commands (screenshot
 //! capture) bypass the user gate via the direct-exec helper. Waits and
@@ -51,7 +53,7 @@ pub(crate) enum GatedCommand {
 /// `start_process` — both share this gate). Internal commands never
 /// pass through here.
 pub(crate) fn gate_command(command: &str, cfg: &ShellSafetyConfig) -> Result<GatedCommand, String> {
-    if let Some(gated) = gate_mode_shortcut(command, cfg) {
+    if let Some(gated) = gate_mode_shortcut(command, cfg, cfg!(windows)) {
         return gated;
     }
     check_allowed_argv(tokenize(command)?, cfg, cfg!(windows))
@@ -67,7 +69,7 @@ fn gate_command_with(
     cfg: &ShellSafetyConfig,
     windows_paths: bool,
 ) -> Result<GatedCommand, String> {
-    if let Some(gated) = gate_mode_shortcut(command, cfg) {
+    if let Some(gated) = gate_mode_shortcut(command, cfg, windows_paths) {
         return gated;
     }
     check_allowed_argv(tokenize_with(command, windows_paths)?, cfg, windows_paths)
@@ -78,14 +80,93 @@ fn gate_command_with(
 fn gate_mode_shortcut(
     command: &str,
     cfg: &ShellSafetyConfig,
+    windows_paths: bool,
 ) -> Option<Result<GatedCommand, String>> {
     match cfg.mode {
         ShellMode::Deny => Some(Err(
             "shell execution is disabled by [safety.shell] mode = \"deny\"".to_string(),
         )),
-        ShellMode::Unrestricted => Some(Ok(GatedCommand::Shell(command.to_string()))),
+        ShellMode::Unrestricted => {
+            if let Some(denied) = first_denied_in_shell_string(command, cfg, windows_paths) {
+                return Some(Err(format!(
+                    "command '{denied}' is denied by [safety.shell] denied_commands"
+                )));
+            }
+            Some(Ok(GatedCommand::Shell(command.to_string())))
+        }
         ShellMode::Allowlist => None,
     }
+}
+
+/// True iff `name` (a command token) is denied by `denied_commands`,
+/// matched by basename, so `/usr/bin/rm` matches `rm` (and
+/// `C:\\Windows\\System32\\rm.exe` matches `rm` in Windows mode).
+fn is_denied_command(name: &str, cfg: &ShellSafetyConfig, windows_paths: bool) -> bool {
+    let base = command_basename_with(name, windows_paths);
+    cfg.denied_commands.iter().any(|entry| {
+        command_names_equal(
+            &command_basename_with(entry, windows_paths),
+            &base,
+            windows_paths,
+        )
+    })
+}
+
+/// First denied command in a raw shell string, if any. Splits on shell
+/// operators (`;`, `&&`, `||`, `|`, `&`) outside quotes and checks the
+/// first token of each segment, skipping a leading `sudo`/`doas`.
+/// Arguments are never checked, so `echo rm` is allowed. This is a
+/// guard rail, not a sandbox: a denied command can still be reached
+/// indirectly (e.g. `sh -c rm`, `python -c`, a script that calls it).
+fn first_denied_in_shell_string(
+    command: &str,
+    cfg: &ShellSafetyConfig,
+    windows_paths: bool,
+) -> Option<String> {
+    let mut segments: Vec<&str> = Vec::new();
+    let mut start = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = command.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            ';' | '&' | '|' if !in_single && !in_double => {
+                segments.push(&command[start..i]);
+                // Skip the second char of && / ||.
+                if (c == '&' || c == '|') && chars.peek().map(|(_, n)| *n) == Some(c) {
+                    chars.next();
+                }
+                start = i + 1;
+                // Skip a second operator char already consumed above
+                // by moving start past it.
+                if (c == '&' || c == '|') && command[start..].starts_with(c) {
+                    start += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    segments.push(&command[start..]);
+    for segment in segments {
+        let mut tokens = segment.split_whitespace();
+        let Some(mut first) = tokens.next() else {
+            continue;
+        };
+        // Skip a privilege-escalation prefix: `sudo rm` is still rm.
+        if first == "sudo" || first == "doas" {
+            let Some(next) = tokens.next() else {
+                continue;
+            };
+            first = next;
+        }
+        let first = first.trim_matches(|c| c == '\'' || c == '"');
+        if is_denied_command(first, cfg, windows_paths) {
+            return Some(command_basename_with(first, windows_paths));
+        }
+    }
+    None
 }
 
 /// Allowlist check on already-tokenized argv: argv[0]'s basename
@@ -99,6 +180,11 @@ fn check_allowed_argv(
         return Err("empty command".to_string());
     };
     let base = command_basename_with(argv0, windows_paths);
+    if is_denied_command(argv0, cfg, windows_paths) {
+        return Err(format!(
+            "command '{base}' is denied by [safety.shell] denied_commands"
+        ));
+    }
     let allowed = cfg.allowed_commands.iter().any(|entry| {
         command_names_equal(
             &command_basename_with(entry, windows_paths),
@@ -586,6 +672,7 @@ mod tests {
         ShellSafetyConfig {
             mode: ShellMode::Allowlist,
             allowed_commands: vec!["echo".to_string()],
+            denied_commands: vec![],
         }
     }
 
@@ -692,6 +779,7 @@ mod tests {
         let cfg = ShellSafetyConfig {
             mode: ShellMode::Allowlist,
             allowed_commands: vec!["ping".to_string(), "findstr".to_string()],
+            denied_commands: vec![],
         };
         // Full .exe path matches by basename (case-insensitive).
         assert_eq!(
@@ -730,8 +818,44 @@ mod tests {
         let empty = ShellSafetyConfig {
             mode: ShellMode::Allowlist,
             allowed_commands: vec![],
+            denied_commands: vec![],
         };
         assert!(gate_command("echo hi", &empty).is_err());
+    }
+
+    #[test]
+    fn gate_denied_commands_win_over_allowlist_and_unrestricted() {
+        // Allowlist mode: denied wins over allowed, by basename.
+        let cfg = ShellSafetyConfig {
+            mode: ShellMode::Allowlist,
+            allowed_commands: vec!["echo".to_string(), "rm".to_string()],
+            denied_commands: vec!["rm".to_string()],
+        };
+        assert!(gate_command("rm -rf x", &cfg).is_err());
+        assert!(gate_command("/usr/bin/rm -rf x", &cfg).is_err());
+        assert!(gate_command("echo hi", &cfg).is_ok());
+        // Unrestricted mode: everything runs except denied commands,
+        // including after ; and behind sudo; arguments are not checked.
+        let unrestricted = ShellSafetyConfig {
+            mode: ShellMode::Unrestricted,
+            allowed_commands: vec![],
+            denied_commands: vec!["rm".to_string()],
+        };
+        assert!(gate_command("echo hi; rm -rf x", &unrestricted).is_err());
+        assert!(gate_command("sudo rm -rf x", &unrestricted).is_err());
+        assert!(gate_command("echo hi && rm x", &unrestricted).is_err());
+        assert_eq!(
+            gate_command("echo rm", &unrestricted).unwrap(),
+            GatedCommand::Shell("echo rm".to_string())
+        );
+        assert!(gate_command("echo hi | cat", &unrestricted).is_ok());
+        // Windows mode: .exe stripped, case-insensitive.
+        let win = ShellSafetyConfig {
+            mode: ShellMode::Unrestricted,
+            allowed_commands: vec![],
+            denied_commands: vec!["rm".to_string()],
+        };
+        assert!(gate_command_with(r"C:\Windows\System32\RM.EXE x", &win, true).is_err());
     }
 
     #[test]
@@ -739,11 +863,13 @@ mod tests {
         let deny = ShellSafetyConfig {
             mode: ShellMode::Deny,
             allowed_commands: vec!["echo".to_string()],
+            denied_commands: vec![],
         };
         assert!(gate_command("echo hi", &deny).is_err());
         let unrestricted = ShellSafetyConfig {
             mode: ShellMode::Unrestricted,
             allowed_commands: vec![],
+            denied_commands: vec![],
         };
         assert_eq!(
             gate_command("echo hi | cat; id", &unrestricted).unwrap(),
