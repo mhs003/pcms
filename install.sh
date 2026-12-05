@@ -42,10 +42,12 @@ else
 fi
 
 download() {
-    # Animated progress bar while downloading: curl's --progress-bar
-    # (which overrides -s for the meter) or wget's forced bar meter.
+    # Animated progress bar while downloading: curl's --progress-bar.
+    # NOTE: `-s` (silent) must NOT be passed: it suppresses the bar
+    # even with --progress-bar, so the flag is `-fSL`, not `-fsSL`.
+    # wget's forced bar meter is the equivalent on that path.
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --retry 3 --progress-bar -o "$2" "$1"
+        curl -fSL --retry 3 --progress-bar -o "$2" "$1"
     elif command -v wget >/dev/null 2>&1; then
         wget --progress=bar:force -O "$2" "$1"
     else

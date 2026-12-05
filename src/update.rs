@@ -220,10 +220,14 @@ async fn latest_tag(client: &reqwest::Client) -> Result<String, String> {
         .await
         .map_err(|e| format!("cannot reach GitHub ({e}); check the network and try again"))?;
     if !response.status().is_success() {
-        return Err(format!(
-            "GitHub returned {} for the latest release",
-            response.status()
-        ));
+        let status = response.status();
+        let mut message = format!("GitHub returned {status} for the latest release");
+        if status.as_u16() == 403 || status.as_u16() == 429 {
+            message.push_str(
+                " (GitHub's unauthenticated API limit is 60 requests/hour for this network address)",
+            );
+        }
+        return Err(message);
     }
     let value: serde_json::Value = response
         .json()
@@ -234,6 +238,34 @@ async fn latest_tag(client: &reqwest::Client) -> Result<String, String> {
         .and_then(|tag| tag.as_str())
         .ok_or_else(|| "GitHub's reply has no release tag".to_string())?;
     Ok(tag.strip_prefix('v').unwrap_or(tag).to_string())
+}
+
+/// Tag (without the leading `v`) from the final URL of a
+/// `https://github.com/<repo>/releases/latest` redirect, e.g.
+/// `https://github.com/mhs003/pcms/releases/tag/v0.20.0` -> `0.20.0`.
+fn parse_tag_from_final_url(final_url: &str) -> Option<String> {
+    let after = final_url.split("/releases/tag/").nth(1)?;
+    let tag = after.split(['/', '?', '#']).next()?;
+    if tag.is_empty() {
+        return None;
+    }
+    Some(tag.strip_prefix('v').unwrap_or(tag).to_string())
+}
+
+/// Latest release tag without touching the GitHub API: the
+/// `/releases/latest` web page redirects to `/releases/tag/<tag>`,
+/// and that redirect does not count against the API rate limit.
+/// Used when the API answers 403/429 (or is unreachable at all).
+async fn latest_tag_via_redirect(client: &reqwest::Client) -> Result<String, String> {
+    let url = format!("https://github.com/{REPO}/releases/latest");
+    let response = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("cannot reach GitHub ({e})"))?;
+    let final_url = response.url().to_string();
+    parse_tag_from_final_url(&final_url)
+        .ok_or_else(|| format!("GitHub redirected to an unexpected page: {final_url}"))
 }
 
 /// Download a URL to `dest`, showing the animated progress bar.
@@ -323,7 +355,19 @@ pub async fn cmd_update(check: bool, force: bool) -> ExitCode {
     };
     let latest = match latest_tag(&client).await {
         Ok(tag) => tag,
-        Err(message) => return die(&message),
+        Err(api_error) => match latest_tag_via_redirect(&client).await {
+            Ok(tag) => {
+                eprintln!(
+                    "note: {api_error}; resolved the latest release from github.com instead."
+                );
+                tag
+            }
+            Err(_) => {
+                return die(&format!(
+                    "{api_error}; try again later, or set a GitHub token to raise the limit"
+                ));
+            }
+        },
     };
     if latest == CURRENT_VERSION && !force {
         println!("pcms is already up to date ({CURRENT_VERSION}).");
@@ -432,6 +476,26 @@ mod tests {
         assert!(line.contains("4.9 KB / 9.8 KB"), "{line}");
         let line = progress_line("Downloading x", 100, None, 1);
         assert!(line.contains('/'), "{line}");
+    }
+
+    #[test]
+    fn redirect_tag_parsing() {
+        assert_eq!(
+            parse_tag_from_final_url("https://github.com/mhs003/pcms/releases/tag/v0.20.0"),
+            Some("0.20.0".to_string())
+        );
+        assert_eq!(
+            parse_tag_from_final_url("https://github.com/mhs003/pcms/releases/tag/0.19.0"),
+            Some("0.19.0".to_string())
+        );
+        assert_eq!(
+            parse_tag_from_final_url("https://github.com/mhs003/pcms"),
+            None
+        );
+        assert_eq!(
+            parse_tag_from_final_url("https://github.com/mhs003/pcms/releases/tag/"),
+            None
+        );
     }
 
     #[test]

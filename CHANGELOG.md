@@ -7,6 +7,13 @@ This file records releases of `pcms` from 0.7.0 onward.
 
 ## [Unreleased]
 
+## [0.20.1] — 2026-12-05
+
+### Fixed
+
+- `install.sh` actually shows the download progress bar now: `-s` (silent) was suppressing `--progress-bar` entirely, so the flag is `-fSL`, not `-fsSL`. Verified end to end in a scratch install dir.
+- `pcms update` no longer dies on `GitHub returned 403 Forbidden`: the unauthenticated API limit is 60 requests/hour per network address, so when the API answers 403/429 (or is unreachable) the command now resolves the latest release from the `github.com/.../releases/latest` redirect instead, which does not count against the API limit.
+
 ## [0.20.0] — 2026-12-05
 
 ### Added
