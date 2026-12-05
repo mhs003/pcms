@@ -2,7 +2,7 @@
 //!
 //! Subcommands: `init`, `start`, `status`, `logs`, `stop`, `serve`,
 //! `restart`, `rotate-token`, `enable [--now]`, `disable`, `skills`,
-//! `tunnel enable|disable|status`.
+//! `update [--check] [--force]`, `tunnel enable|disable|status`.
 //! No args prints help.
 //!
 //! Configuration comes from a single TOML file in the platform config
@@ -102,6 +102,22 @@ pub enum Commands {
     Tunnel {
         #[command(subcommand)]
         command: TunnelCommands,
+    },
+    /// Update pcms and pcms-gui to the latest GitHub release, with
+    /// an animated progress bar while downloading. Verifies each
+    /// download against its published `.sha256` and installs into the
+    /// user install directory (`~/.local/bin`, or
+    /// `%LOCALAPPDATA%\pcms\bin` on Windows); the config file is
+    /// never touched. A running server keeps the old version until
+    /// `pcms restart`. No update button exists in the GUI on purpose.
+    Update {
+        /// Only check whether an update is available; do not download
+        /// or install anything.
+        #[arg(long, conflicts_with = "force")]
+        check: bool,
+        /// Reinstall even when the latest version is already installed.
+        #[arg(long)]
+        force: bool,
     },
     /// Print the Agent Skill for using pcms on this machine.
     Skills {
@@ -1696,6 +1712,7 @@ pub async fn run_cli() -> ExitCode {
     match command {
         Commands::Init => cmd_init(),
         Commands::Disable => cmd_disable(),
+        Commands::Update { check, force } => crate::update::cmd_update(check, force).await,
         Commands::Skills { json, output } => cmd_skills(json, output),
         Commands::Serve => {
             let cfg = match load_config() {
@@ -1778,6 +1795,35 @@ mod tests {
         let path = dir.join("run.log");
         fs::write(&path, content).unwrap();
         path
+    }
+
+    #[test]
+    fn update_command_parses() {
+        let cli = Cli::try_parse_from(["pcms", "update"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Update {
+                check: false,
+                force: false
+            })
+        ));
+        let cli = Cli::try_parse_from(["pcms", "update", "--check"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Update {
+                check: true,
+                force: false
+            })
+        ));
+        let cli = Cli::try_parse_from(["pcms", "update", "--force"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Update {
+                check: false,
+                force: true
+            })
+        ));
+        assert!(Cli::try_parse_from(["pcms", "update", "--check", "--force"]).is_err());
     }
 
     #[test]

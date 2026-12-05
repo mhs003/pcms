@@ -7,6 +7,13 @@ This file records releases of `pcms` from 0.7.0 onward.
 
 ## [Unreleased]
 
+## [0.20.0] — 2026-12-05
+
+### Added
+
+- `pcms update`: self-update from the latest GitHub release, with an animated progress bar while downloading (`pcms` and `pcms-gui`, checksum-verified against the published `.sha256`, installed into the user install directory; the config is never touched). `--check` only reports an available update; `--force` reinstalls. A running server keeps the old version until `pcms restart`. No update button was added to the GUI.
+- Animated progress bars in the install scripts: `curl --progress-bar` / `wget --progress=bar:force` in `install.sh`, and a streaming `HttpClient` download with `Write-Progress` in `install.bat`.
+
 ## [0.19.0] — 2026-12-05
 
 ### Fixed

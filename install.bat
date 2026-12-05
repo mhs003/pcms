@@ -23,14 +23,35 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$version = $env:PCMS_VERSION;" ^
   "if ($version -eq 'latest') { $base = \"https://github.com/$repo/releases/latest/download\" } else { $base = \"https://github.com/$repo/releases/download/v\" + $version.TrimStart('v') };" ^
   "$tmp = Join-Path ([IO.Path]::GetTempPath()) ('pcms-install-' + [Guid]::NewGuid().ToString('N'));" ^
+  "function Download-WithProgress($uri, $outFile) {" ^
+  "  $name = [IO.Path]::GetFileName($outFile);" ^
+  "  $client = [System.Net.Http.HttpClient]::new();" ^
+  "  $response = $client.GetAsync($uri, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult();" ^
+  "  $response.EnsureSuccessStatusCode();" ^
+  "  $total = $response.Content.Headers.ContentLength;" ^
+  "  $stream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult();" ^
+  "  $file = [IO.File]::Create($outFile);" ^
+  "  $buffer = New-Object byte[] 81920;" ^
+  "  $downloaded = 0;" ^
+  "  try {" ^
+  "    while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {" ^
+  "      $file.Write($buffer, 0, $read);" ^
+  "      $downloaded += $read;" ^
+  "      if ($total) { $pct = [int](100 * $downloaded / $total); Write-Progress -Activity (\"Downloading $name\") -Status (\"$downloaded of $total bytes\") -PercentComplete $pct; }" ^
+  "      else { Write-Progress -Activity (\"Downloading $name\") -Status (\"$downloaded bytes\") -PercentComplete 0; }" ^
+  "    }" ^
+  "  } finally { $file.Close(); $stream.Close(); $response.Dispose(); $client.Dispose(); }" ^
+  "  Write-Progress -Activity (\"Downloading $name\") -Completed;" ^
+  "  Write-Host (\"Downloaded $name ($downloaded bytes)\");" ^
+  "}" ^
   "New-Item -ItemType Directory -Force -Path $tmp | Out-Null;" ^
   "New-Item -ItemType Directory -Force -Path $installDir | Out-Null;" ^
   "try {" ^
   "  foreach ($name in @('pcms', 'pcms-gui')) {" ^
   "    $asset = \"$name-windows-x86_64.exe\";" ^
   "    Write-Host \"Downloading $asset ($version)...\";" ^
-  "    Invoke-WebRequest -Uri \"$base/$asset\" -OutFile (Join-Path $tmp $asset);" ^
-  "    Invoke-WebRequest -Uri \"$base/$asset.sha256\" -OutFile (Join-Path $tmp \"$asset.sha256\");" ^
+  "    Download-WithProgress \"$base/$asset\" (Join-Path $tmp $asset);" ^
+  "    Download-WithProgress \"$base/$asset.sha256\" (Join-Path $tmp \"$asset.sha256\");" ^
   "    $expected = ((Get-Content (Join-Path $tmp \"$asset.sha256\") -Raw).Trim() -split '\s+')[0].ToLowerInvariant();" ^
   "    $actual = (Get-FileHash -Algorithm SHA256 (Join-Path $tmp $asset)).Hash.ToLowerInvariant();" ^
   "    if ($expected -ne $actual) { throw \"checksum mismatch for $asset\" };" ^

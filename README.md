@@ -4,7 +4,7 @@
 
 It serves Streamable HTTP at `/mcp`, requires a bearer token for every MCP request, and exposes an unauthenticated `/health` endpoint for local checks.
 
-Current version: **0.19.0**
+Current version: **0.20.0**
 
 ## Features
 
@@ -161,6 +161,7 @@ Client configuration formats differ. Keep the URL and bearer header, and adapt t
 | `pcms restart` | Stop, then start. |
 | `pcms serve` | Run in the foreground. |
 | `pcms rotate-token` | Replace the token, reload it without restarting, and verify the old token is rejected. |
+| `pcms update` | Update `pcms` and `pcms-gui` to the latest GitHub release, with an animated progress bar while downloading. `--check` only reports; `--force` reinstalls. The config is never touched; a running server keeps the old version until `pcms restart`. |
 | `pcms enable --now` | Enable start-on-login and start now. |
 | `pcms disable` | Stop and disable start-on-login. |
 | `pcms tunnel enable` | Provision and enable the public tunnel; print the public and MCP URLs. |

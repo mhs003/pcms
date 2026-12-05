@@ -42,10 +42,12 @@ else
 fi
 
 download() {
+    # Animated progress bar while downloading: curl's --progress-bar
+    # (which overrides -s for the meter) or wget's forced bar meter.
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --retry 3 -o "$2" "$1"
+        curl -fsSL --retry 3 --progress-bar -o "$2" "$1"
     elif command -v wget >/dev/null 2>&1; then
-        wget -q -O "$2" "$1"
+        wget --progress=bar:force -O "$2" "$1"
     else
         echo "error: curl or wget is required" >&2
         exit 1
