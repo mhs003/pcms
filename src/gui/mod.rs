@@ -10,7 +10,8 @@ use gpui::{
     Context, FontWeight, KeyBinding, Render, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use pcms::manager::{
-    open_path, perform, snapshot, AutostartState, ManagerAction, ManagerSnapshot, ServerState,
+    initial_snapshot, open_path, perform, snapshot, snapshot_light, AutostartState, ManagerAction,
+    ManagerSnapshot, ServerState,
 };
 use std::time::Duration;
 use ui::button::{Button, ButtonSize, ButtonVariant};
@@ -46,7 +47,10 @@ impl ManagerApp {
     fn new(cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(2)).await;
-            let snapshot = cx.background_executor().spawn(async { snapshot() }).await;
+            let snapshot = cx
+                .background_executor()
+                .spawn(async { snapshot_light() })
+                .await;
             if this
                 .update(cx, |app, cx| {
                     app.snapshot = snapshot;
@@ -60,7 +64,7 @@ impl ManagerApp {
         .detach();
 
         Self {
-            snapshot: snapshot(),
+            snapshot: initial_snapshot(),
             tab: 0,
             busy: None,
             message: None,
@@ -96,7 +100,7 @@ impl ManagerApp {
                 .background_executor()
                 .spawn(async move {
                     let result = perform(action);
-                    let snapshot = snapshot();
+                    let snapshot = snapshot_light();
                     (result, snapshot)
                 })
                 .await;

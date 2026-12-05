@@ -16,7 +16,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServerState {
@@ -330,6 +331,28 @@ fn launch_agent_plist(cli: &Path, state_dir: &Path) -> String {
     )
 }
 
+/// Autostart state costs a subprocess spawn (`systemctl` /
+/// `schtasks`) every time it is read, so snapshots cache it for
+/// 30 s. The home directory never changes within one GUI process,
+/// so the cache needs no key beyond the value and its age.
+fn autostart_state_cached(home: Option<&Path>) -> AutostartState {
+    static CACHE: OnceLock<Mutex<(Option<Instant>, AutostartState)>> = OnceLock::new();
+    let cache = CACHE
+        .get_or_init(|| Mutex::new((None, AutostartState::Unknown("loading\u{2026}".to_string()))));
+    if let Ok(guard) = cache.lock() {
+        if let (Some(when), state) = (&guard.0, &guard.1) {
+            if when.elapsed() < Duration::from_secs(30) {
+                return state.clone();
+            }
+        }
+    }
+    let state = autostart_state(home);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = (Some(Instant::now()), state.clone());
+    }
+    state
+}
+
 fn autostart_state(home: Option<&Path>) -> AutostartState {
     #[cfg(target_os = "macos")]
     {
@@ -376,6 +399,61 @@ fn autostart_state(home: Option<&Path>) -> AutostartState {
 /// Read the current manager state. This performs bounded local file and
 /// loopback-health checks and is intended to run off the GUI thread.
 pub fn snapshot() -> ManagerSnapshot {
+    snapshot_with(true)
+}
+
+/// Light snapshot: everything except the log tails. The GUI
+/// refreshes every two seconds, and re-reading up to 256 KiB of logs
+/// that often is pure waste when the Logs tab is not even visible.
+/// Log refreshes use the full [`snapshot`].
+pub fn snapshot_light() -> ManagerSnapshot {
+    snapshot_with(false)
+}
+
+/// Cheap initial snapshot for the first window frame: no config
+/// load, no health check, no subprocess, no logs. The background
+/// refresh replaces it within one tick, so the window opens
+/// immediately instead of blocking on the first full snapshot.
+pub fn initial_snapshot() -> ManagerSnapshot {
+    let cli_path = locate_cli();
+    let config_path = config::config_path().unwrap_or_else(|_| PathBuf::from("conf.toml"));
+    let config_exists = config_path.is_file();
+    let home = config::home_dir().ok();
+    let state_dir = home
+        .as_deref()
+        .map(config::state_dir)
+        .unwrap_or_else(|| PathBuf::from(".local/state/pcms"));
+    ManagerSnapshot {
+        state: if config_exists {
+            ServerState::Stopped
+        } else {
+            ServerState::ConfigMissing
+        },
+        detail: "Loading\u{2026}".to_string(),
+        pid: None,
+        health_version: None,
+        base_url: None,
+        mcp_url: None,
+        config_path,
+        config_exists,
+        state_dir,
+        posture: None,
+        autostart: AutostartState::Unknown("loading\u{2026}".to_string()),
+        cli_path,
+        logs: Vec::new(),
+        tunnel: None,
+    }
+}
+
+fn logs_for(include_logs: bool, state_dir: &Path) -> Vec<String> {
+    if include_logs {
+        collect_logs(state_dir)
+    } else {
+        Vec::new()
+    }
+}
+
+fn snapshot_with(include_logs: bool) -> ManagerSnapshot {
     let cli_path = locate_cli();
     let home = config::home_dir().ok();
     let config_path = config::config_path().unwrap_or_else(|_| PathBuf::from("conf.toml"));
@@ -384,7 +462,7 @@ pub fn snapshot() -> ManagerSnapshot {
         .as_deref()
         .map(config::state_dir)
         .unwrap_or_else(|| PathBuf::from(".local/state/pcms"));
-    let autostart = autostart_state(home.as_deref());
+    let autostart = autostart_state_cached(home.as_deref());
 
     if !config_exists {
         return ManagerSnapshot {
@@ -400,7 +478,7 @@ pub fn snapshot() -> ManagerSnapshot {
             posture: None,
             autostart,
             cli_path,
-            logs: collect_logs(&fallback_state_dir),
+            logs: logs_for(include_logs, &fallback_state_dir),
             tunnel: None,
         };
     }
@@ -421,7 +499,7 @@ pub fn snapshot() -> ManagerSnapshot {
                 posture: None,
                 autostart,
                 cli_path,
-                logs: collect_logs(&fallback_state_dir),
+                logs: logs_for(include_logs, &fallback_state_dir),
                 tunnel: None,
             };
         }
@@ -459,7 +537,7 @@ pub fn snapshot() -> ManagerSnapshot {
         posture: Some(crate::safety::posture_summary(&cfg)),
         autostart,
         cli_path,
-        logs: collect_logs(&cfg.state_dir),
+        logs: logs_for(include_logs, &cfg.state_dir),
         tunnel: Some(crate::tunnel::info(&cfg)),
     }
 }
@@ -683,10 +761,10 @@ pub fn open_path(path: &Path) -> ActionResult {
         }
     }
 
-    let mut child = match open_command(path)
+    let child = match open_command(path)
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
     {
         Ok(child) => child,
@@ -697,35 +775,11 @@ pub fn open_path(path: &Path) -> ActionResult {
             };
         }
     };
-
-    for _ in 0..60 {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let output = child.wait_with_output();
-                if status.success() {
-                    return ActionResult {
-                        success: true,
-                        message: format!("Opened {}.", path.display()),
-                    };
-                }
-                let detail = output
-                    .map(|output| output_message(&output))
-                    .unwrap_or_else(|_| format!("opener exited with {status}"));
-                return ActionResult {
-                    success: false,
-                    message: format!("Could not open {}: {detail}", path.display()),
-                };
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(error) => {
-                return ActionResult {
-                    success: false,
-                    message: format!("Could not open {}: {error}", path.display()),
-                };
-            }
-        }
-    }
-
+    // Do not wait for the opener: `xdg-open` / `open` / `start` may
+    // keep running (or keep its pipes open) for as long as the opened
+    // app lives, and waiting for it held the GUI busy for up to 3 s.
+    // The opener owns its own lifetime from here.
+    drop(child);
     ActionResult {
         success: true,
         message: format!("Opening {}…", path.display()),
@@ -758,6 +812,32 @@ mod tests {
         );
         assert_eq!(ManagerAction::TunnelEnable.label(), "Enable tunnel");
         assert_eq!(ManagerAction::TunnelDisable.label(), "Disable tunnel");
+    }
+
+    #[test]
+    fn snapshot_light_skips_logs() {
+        // No config in the test environment, so the state is
+        // ConfigMissing either way — the light snapshot just must
+        // not pay for log tails.
+        assert!(snapshot_light().logs.is_empty());
+    }
+
+    #[test]
+    fn autostart_cached_returns_the_same_value_twice() {
+        let first = autostart_state_cached(None);
+        let second = autostart_state_cached(None);
+        assert_eq!(first.label(), second.label());
+    }
+
+    #[test]
+    fn open_path_missing_file_errors() {
+        let result = open_path(Path::new("/definitely/not/here/pcms-gui-test.txt"));
+        assert!(!result.success);
+        assert!(
+            result.message.contains("does not exist"),
+            "{}",
+            result.message
+        );
     }
 
     #[test]

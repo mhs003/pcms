@@ -20,6 +20,48 @@ mod gui;
 
 use std::io::Write;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Set by the panic hook when the panic is a lost graphics surface.
+/// `main` uses it to tell a surface loss apart from any other panic
+/// after `catch_unwind` returns.
+static SURFACE_LOST: AtomicBool = AtomicBool::new(false);
+
+/// True iff a panic message is a lost graphics surface (Vulkan
+/// `ERROR_SURFACE_LOST_KHR` from the GPUI/blade renderer). The GUI
+/// cannot draw without a surface, so this is reported plainly
+/// instead of as a raw dependency panic.
+fn is_surface_lost_panic(message: &str) -> bool {
+    message.contains("ERROR_SURFACE_LOST_KHR") || message.contains("surface lost")
+}
+
+fn panic_message(info: &std::panic::PanicHookInfo<'_>) -> String {
+    if let Some(text) = info.payload().downcast_ref::<&str>() {
+        text.to_string()
+    } else if let Some(text) = info.payload().downcast_ref::<String>() {
+        text.clone()
+    } else {
+        String::new()
+    }
+}
+
+/// Install a panic hook that reports a lost graphics surface in
+/// plain language. Any other panic keeps the default hook (and its
+/// backtrace note) untouched.
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = panic_message(info);
+        if is_surface_lost_panic(&message) {
+            SURFACE_LOST.store(true, Ordering::SeqCst);
+            eprintln!(
+                "pcms-gui: the graphics surface was lost (Vulkan ERROR_SURFACE_LOST_KHR), so the window could not be drawn. Try restarting pcms-gui; if it keeps happening, check the display / Vulkan driver (for example, run under X11 instead of Wayland, or update the GPU driver)."
+            );
+        } else {
+            default_hook(info);
+        }
+    }));
+}
 
 /// What the command line asked for, decided before any window opens.
 #[derive(Debug, PartialEq, Eq)]
@@ -163,7 +205,14 @@ fn ensure_console(_error_stream: bool) {}
 fn main() -> ExitCode {
     match parse_args(std::env::args().skip(1)) {
         GuiArgs::Run => {
-            gui::run();
+            install_panic_hook();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(gui::run));
+            if result.is_err() {
+                if SURFACE_LOST.load(Ordering::SeqCst) {
+                    eprintln!("pcms-gui exited because its graphics surface was lost. Try restarting it; if it keeps happening, check the display / Vulkan driver.");
+                }
+                return ExitCode::from(1);
+            }
             ExitCode::SUCCESS
         }
         GuiArgs::Help => {
@@ -231,6 +280,16 @@ mod tests {
             parse(&["--version", "--help"]),
             GuiArgs::Error("--help".to_string())
         );
+    }
+
+    #[test]
+    fn surface_lost_panic_detection() {
+        assert!(is_surface_lost_panic(
+            "Aquire image error ERROR_SURFACE_LOST_KHR"
+        ));
+        assert!(is_surface_lost_panic("the graphics surface lost"));
+        assert!(!is_surface_lost_panic("index out of bounds"));
+        assert!(!is_surface_lost_panic(""));
     }
 
     #[test]

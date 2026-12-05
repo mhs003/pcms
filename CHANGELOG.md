@@ -7,6 +7,13 @@ This file records releases of `pcms` from 0.7.0 onward.
 
 ## [Unreleased]
 
+## [0.19.0] — 2026-12-05
+
+### Fixed
+
+- `pcms-gui` is much faster to use: opening the config file or log folder no longer waits up to 3 s for the opener to exit; the 2-second status refresh no longer re-reads the log tails or spawns `systemctl`/`schtasks` every tick (autostart state is cached for 30 s, logs are only re-read on an explicit refresh); and the first window frame no longer blocks on a full status snapshot.
+- A lost Vulkan graphics surface (`ERROR_SURFACE_LOST_KHR`) no longer crashes `pcms-gui` with a raw dependency panic: it now exits with a plain-language message pointing at the display / Vulkan driver.
+
 ## [0.18.0] — 2026-12-05
 
 ### Added
